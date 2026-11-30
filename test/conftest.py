@@ -64,3 +64,15 @@ def _no_confirm_start_date(monkeypatch):
     需要测起点行为的用例自己 monkeypatch 回来。"""
     from src.scholar import thresholds as TH
     monkeypatch.setattr(TH, "CONFIRM_START_DATE", None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fast_crossref(monkeypatch):
+    """Crossref 进程级节流/退避在测试里归零（公共池 1 req/s 的等待在单测里纯烧时间）。
+
+    节流行为本身由 test_crossref.py 的 test_crossref_paces_requests 用 fake clock 显式
+    验证（那里会自行把 _CR_MIN_INTERVAL 设回 1.1）。
+    """
+    from src.scholar import crossref as _cr
+    monkeypatch.setattr(_cr, "_CR_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(_cr, "_CR_BACKOFF", 0.0)

@@ -3,7 +3,7 @@
 > 本文件由 XLBDTranslator-dev 的 `scripts/notes_index.py` 自动部署(源文件在仓库 `docs/agents/scholar_notes_AGENTS.md`,勿直接改这份副本)。
 > 面向对象:在**任何项目**(尤其论文写作项目)中工作、需要检索/引用文献的 Claude agent。
 
-本目录是一个按月精选的文献库:Gmail Scholar 提醒 + PubMed + arXiv → LLM 方法学三态筛选 → 优先级排序 → top-5 强模型**全文精读**(句级角色标记 可引用证据/可反驳观点/方法论借鉴,聚合成 `highlights[]` 供工作流按用途调取,关联研究主线 MNAR / MA-GCT / EHR 缺失机制)。
+本目录是一个按周入库、按月回填的文献库:Gmail Scholar 提醒 + PubMed + arXiv → LLM 方法学三态筛选 → 优先级排序 → top-5 强模型**全文精读**(句级角色标记 可引用证据/可反驳观点/方法论借鉴,聚合成 `highlights[]` 供工作流按用途调取,关联研究主线 MNAR / MA-GCT / EHR 缺失机制)。
 
 ## 目录结构
 
@@ -12,13 +12,14 @@
 | `literature_index.json` | **机器可读总索引**(先查这个,再读原文) |
 | `INDEX.md` | 人读索引(统计 + 按月表格) |
 | `all_references.json` | **全局书目**(全库去重合并的 CSL-JSON,pandoc 直接挂;自动刷新,勿手改。只含 `duplicate_of==null` 的键——渲染月度 md 本身请仍用同月 references.json) |
-| `科研札记_YYYY-MM_全文精读.md` | **自动**月度札记(`series:"auto"`):Gmail/检索 → 三态筛选 → top-5 全文精读 |
-| `科研札记_YYYY-MM_手动精读.md` | **手动**深度精读(`series:"manual"`):人给 PDF,agent 亲读整本 + 脚本交叉核验,通读更彻底 |
+| `科研札记_<标签>_全文精读.md` | **自动**札记(`series:"auto"`):Gmail/检索 → 三态筛选 → top-5 全文精读。标签 = `YYYY-MM[-DD][-批次名]`(含 `YYYY-MM-主题`,如 2026-08-npjDM);其中 `YYYY-MM-DD`
+(周一日期)是周度 `ingest_notes.py` 的产物,2026-09 起的主力产线 |
+| `科研札记_<标签>_手动精读.md` | **手动**深度精读(`series:"manual"`):人给 PDF,agent 亲读整本 + 脚本交叉核验,通读更彻底。标签同上,多为 `YYYY-MM-DD-批次名` 或 `YYYY-MM-主题` |
 | `科研札记_YYYY-MM-DD-<BookSlug>_书籍精读.md` | **书籍**按章精读(`series:"book"`):整本教科书/工具书按目录切章 → 对研究问题分诊 → 只深读值得读的章 → 逐字引句 grep 回原文回验。句级证据带原书页码锚,引用须用定位符 `[@key, p. N]` |
-| `科研札记_YYYY-MM_{全文,手动}精读.references.json` | 该札记 CSL-JSON 参考文献(pandoc 可直接用) |
-| `科研札记_YYYY-MM_{全文,手动}精读.index.json` | 该札记结构化 sidecar(索引数据源,一般不用直接读) |
-| `科研札记_YYYY-MM_{全文,手动}精读.docx` | 样式化 Word 版(人读,agent 勿解析) |
-| `manual/YYYY-MM/*.paper.json` | 手动精读的中间 bundle(内部用,勿检索) |
+| `科研札记_<标签>_{全文,手动}精读.references.json` | 该札记 CSL-JSON 参考文献(pandoc 可直接用) |
+| `科研札记_<标签>_{全文,手动}精读.index.json` | 该札记结构化 sidecar(索引数据源,一般不用直接读;老 auto 月没有) |
+| `科研札记_<标签>_{全文,手动}精读.docx` | 样式化 Word 版(人读,agent 勿解析) |
+| `manual/<标签>/*.paper.json` | 手动精读的中间 bundle(内部用,勿检索) |
 | `books/<BookSlug>/` | 书籍精读的工作区(`book.manifest.json` 书目+目录+页偏移+分诊矩阵、`chNN.chapter.json` 章 bundle、`triage.md` 热力图;内部用,勿检索) |
 | `topics/<slug>.md` | **概念页**(按概念横切全库的活综述,见下) |
 | `topics/INDEX.md` | 概念页目录 |
@@ -75,8 +76,9 @@
   方法学库(篇数、来源、月份范围现算自索引),**只有有句级精读的那部分(约 40%)能进证据表**,
   有多少篇没读到全文,本页证据来自几篇独立来源、其中几篇只读到摘要,以及固定一句
   **库里没有 ≠ 文献里没有**(要确认「领域里有没有人做过」用 `scholar-search`,追引用链须
-  Semantic Scholar + OpenAlex 双路)。最后一行说明筛选配置是否通过召回认证(认证记录文件
-  不存在时显示「尚未经召回认证」)。
+  Semantic Scholar + OpenAlex 双路)。最后一行说明筛选配置是否通过召回认证(2026-11-30 起
+  build_topics/ask_notes 已把当前筛选指纹传进来:认证记录里存有**当前指纹**的通过记录才显示
+  已认证;文件不存在、指纹对不上都显示「尚未经召回认证」)。
 - **独立来源**:证据的 citekey 解析到 keeper(预印本与正式版合并后算一篇),撤稿不计,
   不按作者组合并(同一课题组的系列论文仍算多篇,会高估独立性)。
 - **证据不足不硬写**:概念页(固定判据:相似度 ≥ 0.55 的独立来源 < 3)与问答页(分布判据:
@@ -158,7 +160,7 @@ PYTHONPATH=. python scripts/build_topics.py --topic <上一步列出的 slug>...
 ```bash
 PYTHONPATH=. python scripts/lint_notes.py                     # 四项全跑(对撞要调 LLM,约 8 分钟)
 PYTHONPATH=. python scripts/lint_notes.py --skip-contradictions  # 只跑不花钱的三项(月度自动跑的形状)
-# 「派生物新鲜度」子项默认随跑(向量库/vault/时间线xlsx/书目 vs 索引;--skip-freshness 跳过)
+# 「派生物新鲜度」子项默认随跑(向量库/vault/时间线xlsx/书目/备份快照 vs 索引;--skip-freshness 跳过)
 PYTHONPATH=. python scripts/lint_notes.py --offline --skip-stale --skip-coverage  # 只补跑对撞
 PYTHONPATH=. python scripts/lint_notes.py --offline --dry-run    # 什么都不调用,只看候选统计
 PYTHONPATH=. python scripts/lint_notes.py --vault-dir ~/Documents/ScholarVault  # 显式指定 vault(见下「ack 写在哪」)
@@ -168,8 +170,9 @@ PYTHONPATH=. python scripts/lint_notes.py --vault-dir ~/Documents/ScholarVault  
 
 1. **☣️ 撤稿**(唯一联网项,~20 秒):全库 DOI 过一遍 OpenAlex 的 `is_retracted`,
    外加"标题以 RETRACTED/WITHDRAWN/撤稿/已撤回 开头"这个独立的第二信号(OpenAlex 的
-   结构化撤稿记录有已知覆盖缺口)。**读结论前先读它上面那行分母**——本库 2256 篇 keeper
-   里 358 篇压根没有 DOI,"0 篇撤稿"从来不等于"库是干净的"。命中时 CLI 退出码 1,
+   结构化撤稿记录有已知覆盖缺口)。**读结论前先读它上面那行分母**——本库相当一部分 keeper
+   压根没有 DOI(2026-08 实测 2256 篇里 358 篇;回填会补 DOI,这个数字随入库变化),"0 篇撤稿"从来不等于
+   "库是干净的"。命中且尚未在札记里打 ⚑ RETRACTED 标记时 CLI 退出码 1,
    **且这个 1 优先于报告落盘冲突的 2**(发现绝不能因为报告写不进磁盘而丢失)。
    命中的每一条会**分别**列出「已被概念页引用:X、Y」与「已被问答页引用:X、Y」
    (2026-09-17 起新增后者)——概念页引用意味着"这几页的论断可能建立在被撤销的
@@ -185,7 +188,7 @@ PYTHONPATH=. python scripts/lint_notes.py --vault-dir ~/Documents/ScholarVault  
    **主视野只有 `结论冲突` 与 `单篇内部自相矛盾` 两档**;`方法学分歧`/`适用范围限定`
    默认折进 `<details>`,因为**那一档不是待办,是 discussion / related work 的写作素材**
    ——"两篇的 F1 阈值 / 插补策略 / 多重比较校正不同"是文献的**永久属性**,没有任何操作
-   能让它下一轮消失。真实报告 13 条里 11 条是这一档,不折起来就把 2 条真待办埋掉了。
+   能让它下一轮消失。真实报告里这一档通常占绝大多数(2026-08 实测 13 条里 11 条),不折起来就把真待办埋掉了。
 
    **五档各自该怎么处置**(⚔️ 那一档此前是空的,补上):
 
@@ -207,41 +210,43 @@ PYTHONPATH=. python scripts/lint_notes.py --vault-dir ~/Documents/ScholarVault  
 3. **⏳ 陈旧论断**(纯计算):概念页论断中,支撑文献最新的一篇也已是 N 年前(默认 5)。
    **这不是判它错**——方法学论断本来就可能十年不变;它只回答"这条结论后来有没有被更新的
    工作推翻,我确认过吗"。展示**按撑着它的那篇老文献聚合**(不是按概念页平铺):
-   39 条背后只有 24 篇老论文(`lee2021Multiview` 一篇撑 4 条),**可执行单位是那 24 篇**
-   ——"给撑得最多的那几篇补一轮新文献"是一个下午能做完的事,"39 条论断"不是。
+   真实分布是长尾——少数几篇老论文各撑着多条(2026-08 实测 39 条/24 篇),**可执行单位
+   是那几篇**——"给撑得最多的那几篇补一轮新文献"是一个下午能做完的事,"N 条论断"不是。
    报告里直接给出集中度("其中 N 篇各撑着 ≥2 条,合计 M 条(X%),先补这几篇")与
    **执行命令**:`PYTHONPATH=. python scripts/search_pubs.py "<该篇的主题词>" --days 1825`
    (arXiv/PubMed 临时检索,不入库,命中会标注是否已在札记库;即 skill `scholar-search`)。
    ⚠️ **这一节的量是日历驱动的**:阈值是 `当前年 - --stale-years`,所以每年 1 月它自己
-   就会长一截(实测把年份往前推:2027 年 62 条/38 篇、2028 年 116 条、2031 年 353 条),
+   就会长一截(2026-08 以当年 39 条为基线往前推:2028 年 116 条、2031 年 353 条;基线随
+   年份自然上涨,2026-11 已是 61 条),
    而那次"新增"不是发现、是时钟走了一格——报告会自己在 delta 下面写一句
    「其中 N 条是因为陈旧阈值前移到 X 年才掉进来的,不是内容变化」。锚文献数上限
    `--stale-anchor-limit`(默认 20,`0` 不限),超出的收成一句"另有 N 篇"。
    已知局限:判据量的是论断的形状而不是风险(真正该问的是"这个概念库里 2022 年后有没有
    更新的候选证据"),那需要给 `find_stale_claims` 引入向量库依赖,尚未做。
 4. **🕳 覆盖缺口**(纯计算):已精读且高优先级、却连任何一页的**证据池**都没进过的论文。
-   **它们不等于"与这几个概念无关",更不等于"queries 漏了问题域"**——8 页当前全部触及
+   **它们不等于"与这几个概念无关",更不等于"queries 漏了问题域"**——各页当前全部触及
    各自 `max_evidence` 上限,所以"碰不到"的准确含义只是**没挤进任何一页的
    top-`max_evidence`**。名单分两档:最近 3 个月新入库的单列(多半只是还没排进前 N 名),
    其余那档才值得考虑要不要开新页。**入库月认 `YYYY-MM` 前缀**,所以
-   `2026-08-10`/`2026-08-np`/`2026-07-28-TFM` 这类手动批次桶(全库 199 条)不会再被当成
+   `2026-08-10`/`2026-08-np`/`2026-07-28-TFM` 这类手动批次桶(2026-08 实测 199 条,现已近千)不会再被当成
    "解析不出→当老条目"塞进"该开新页"那一档。"该开新页"那一档**按年份正序(最老优先)**
    ——年份倒序会让 `walker2009Evaluation` 这批最久没人碰的老文献永远排不进名单,
    而那批恰恰更可能是真缺口;`year` 晚于明年的(如索引里的 2045)标「元数据可疑」并沉底,
    **只标不改,不动索引数据**。判断某一篇是不是真缺口:对它手动跑一次
    `scripts/notes_search.py <该篇主题>` 看它在全库语义排名里的位置。
    各页证据厚度那张表带 `max_evidence` 列:标"饱和"的不算薄(只是复述配置),标"**薄**"的
-   才是真的"库里就这么多证据";**全部饱和时收成一句话不出表**(每月重印 8 行全标"饱和"
+   才是真的"库里就这么多证据";**全部饱和时收成一句话不出表**(每月重印十几行全标"饱和"
    的表是纯噪音)。已从 `config/topics.yaml` 下线的退役页单独标出,不再误报成
    "调用方没给 specs",也不算进"全部饱和"的分母。
 
 **报告的读法有四条要紧的**:
 
-- **先看顶部那行「本轮必须处理」**:只放硬信号(当前只有撤稿),没有就写"无"。
-  状态行下方的「🧭 派生物新鲜度」块每轮重算不结转(陈旧行带责任 job 与日志路径)。
-  它下面那行「本轮状态」一行两用——四项各自是 ✅ 本轮刚跑 还是 ⏸ 结转自 N 天前,
+- **先看顶部那行「本轮必须处理」**:只放硬信号(当前只有撤稿;本轮真跑时只数**未处置**的,
+  已打 ⚑ 的仍列在撤稿节里但不进这行),没有就写"无"。
+  紧跟其下的「本轮状态」一行两用——四项各自是 ✅ 本轮刚跑 还是 ⏸ 结转自 N 天前,
   **每项都带绝对日期和条数**(报告是磁盘上的静态文件,月度 launchd 挂了它也不会更新,
-  "刚跑"是相对谁说的必须写出来)。**✅ 只认"本轮真跑过"这件事本身,不从时间戳反推**
+  "刚跑"是相对谁说的必须写出来)。四节之前的「🧭 派生物新鲜度」块每轮重算不结转(陈旧行
+  带责任 job 与日志路径)。**✅ 只认"本轮真跑过"这件事本身,不从时间戳反推**
   ——同日先全跑再 `--offline` 窄跑时,撤稿那项写的是 ⏸ 结转自今天早些时候,不是 ✅。
 - 每一节都写着自己的扫描口径与分母,frontmatter 里对应计数是 `null` 而不是 `0`——
   **`null` 现在的语义是"从来没执行过"**(跑过一次就会一直结转下去)。
@@ -279,13 +284,13 @@ PYTHONPATH=. python scripts/lint_notes.py --vault-dir ~/Documents/ScholarVault  
 ack 生效后那条会被折叠进 `<details>` 而不再占主视野,**不是不再显示**:内容一变 ID 就变、
 会重新展开(内容变了就是新问题,该重问)。**折叠对结转来的那一节同样生效**——月度自动化
 固定跑 `--skip-contradictions`,对撞那节年年都是结转的,首版的 ack 在那个节奏下永远不
-生效(实测 12 个月一次都没折叠上)。ack 的 ID 若一条都没对上,报告顶部会列出来并说明
+生效(实测 12 个月一次都没折叠上)。ack 的 ID 哪一条没对上,报告顶部就逐条列出来(最多 20 个)并说明
 三种可能(抄错 / 原文变了 / 那一节本轮跳过且结转不到),不再静默丢弃。
 
 **ack 让待办往前走,不只是不占版面**:孤儿那节的 `--orphan-limit`(默认 25)是在**分完
 ack 之后**才截断的,所以把列出的 25 篇处理掉,下一轮后面 25 篇会顶上来;小标题写
-「共 208 篇 · 已确认 25 · 待办 183 · 本节列出前 25 · 队列里还有 158 篇没列」,
-顶部状态行也跟着写「缺口 · 208 篇 · 待办 183」——**数字会随你干活而变小**。
+「共 N 篇 · 已确认 K · 待办 N-K · 本节列出前 25 · 队列里还有 M 篇没列」(2026-08 实测
+N=208,现已涨到近三百),顶部状态行也跟着写「缺口 · N 篇 · 待办 N-K」——**数字会随你干活而变小**。
 
 ⚠️ **概念页一被重合成,那一页上的陈旧 ack 会全部失效并重新报成"新增"**。这是设计如此
 不是 bug:陈旧论断的 ID 是 `sha1(概念页 slug + 论断文本)[:8]`,而月度 `--affected-by`
@@ -293,7 +298,7 @@ ack 之后**才截断的,所以把列出的 25 篇处理掉,下一轮后面 25 �
 但你会看到"我明明 ack 过的一整页又全冒出来了"。对撞那节的 `pid` 同理(哈希两侧句子原文),
 孤儿那节**不受影响**(ID 就是 citekey,除非改 citekey——那要扫派生物,见 `scholar-identity-keys`)。
 
-**ID 可以是任意字符**(不含空白与反引号):库里 2343 个 citekey 有 40 个含非 ASCII 字符,
+**ID 可以是任意字符**(不含空白与反引号):库里有一批 citekey 含非 ASCII 字符(2026-08 实测 2343 个里 40 个,现已近百),
 其中 `куксенко2024Аналіз`、`đorđević2025Optimization`、`周立基于深度学习的…` 首字符就不是
 ASCII。ID 在文本里靠**反引号/空白定界**识别,不靠字符白名单——所以照抄报告里印的那一串
 一定管用。代价:`- ack: 我确认过了` 这种没写 ID 的行会被当成 ID(库里真有纯中文 citekey,
@@ -328,13 +333,16 @@ PYTHONPATH=. python scripts/ask_notes.py --list            # 已归档的问答
 PYTHONPATH=. python scripts/ask_notes.py --verify          # 自检引用是否仍可追溯(死键/失锚)
 ```
 
-- **同一个问题再问一次是原地更新那一页**(slug 由问题文本决定;空白、标点、全半角、
-  零宽字符全部归一化,不掺日期),不会堆出第二份答案。`first_asked_at` 会保留,
+- **同一个问题再问一次是原地更新那一页**(slug 由问题文本决定;空白、**白名单内的**标点(中英两套,全/半角标点等价;
+  `< > = + # % / ^ &` 等保留)、零宽字符全部归一化,字母不分大小写,不掺日期),不会堆出第二份答案。
+  **全角字母与数字不折半角**——`ＭＮＡＲ` 与 `MNAR` 是两页,从 PDF 复制问题时留意。`first_asked_at` 会保留,
   `generated_at` 前进。少打一个问号不会另开一页。
 - **问之前会先查重**:与已归档问题接近的会提示你,附 slug、路径与**直接可粘的更新命令**
-  (`ask_notes.py "<那一页自己的问题>" --slug <slug>`（**换个问法覆盖那一页没有路径**：slug 占用检查按问题身份比对，新问法必然被拒退 2）)。查重走**语义**(embedding),Ollama 不可用时
-  降级回词面重合**并明说降级了**——词面档实测漏的正是"三个月后换个说法再问一次"那一档
-  (0.10~0.17 全漏),纯英文短问题(`AI vs ML?`)分词后为空、永远不响。`--no-dedup-check` 关掉。
+  (`ask_notes.py "<那一页自己的问题>" --slug <slug>`（**换个问法覆盖那一页没有路径**：slug 占用检查按问题身份比对，新问法必然被拒退 2）)。查重走**语义**(embedding)。注意 ask_notes 一启动就先探活
+  Ollama,连不上直接退 3、**不会**进入查重(`find_similar_questions` 里"降级回词面重合并
+  明说"只在探活成功后、查重那次 embed 偶发失败时才出现)。词面档的已知盲区:真正换个
+  说法的重问 0.10~0.17 全漏,纯英文短问题(`AI vs ML?`)分词后为空、永远不响——别指望它。
+  `--no-dedup-check` 关掉。
 - **`--slug` 不会静默覆盖别人**:那个 slug 上已经躺着另一个问题时直接报错退 2,
   既不覆盖那一页,也不会把它的答案当"上一版"喂给这次的 prompt。
 - `-q/--query` 是**额外检索词**,不改变问题本身:证据召回是每个 query 各检索一次后合并,
@@ -344,12 +352,18 @@ PYTHONPATH=. python scripts/ask_notes.py --verify          # 自检引用是否�
   `E31` 这类编号也会被回译成 `[@citekey]`**(越界的直接删掉并计数)。理由是编号只是
   本次召回的内部序号,页面被摘去写稿后就完全失去意义。
 - 证据召回是**窄而深**(默认 28 条 / 单篇最多 3 条),不是概念页那种横扫全库:
-  一个具体问题要的是把最相关那几篇挖到第 2、第 3 句。首版照抄概念页的 40/4,
-  实测退化成「40 篇各 1 句」,把答案真正依据的那篇原始文献漏在了 ○ 里。
-- ⚠️ **归档问答不在向量库里**,`notes_search.py` 搜不到它们。**概念页也不在**——
-  这是 P1 就欠下的一笔已知欠账(`embed_store.sync_store` 的删除语义要求**每一个**调用方
-  都把这类内容传进去,漏传的那个会在下次同步时整批删掉),不是问答这一层单独的取舍。
-  找旧问答的三条路:`topics/qa/INDEX.md` 目录页、Obsidian 的 `02-主题/问答/`、
+  一个具体问题要的是把最相关那几篇挖到第 2、第 3 句。首版照抄概念页那套
+  「每篇先取第 1 条再取第 2 条」的轮次制(首稿取 40/4),实测退化成「40 篇各 1 句」,
+  把答案真正依据的那篇原始文献漏在了 ○ 里(概念页默认如今是 60/4)。
+- 归档问答与概念页**不进主向量库**(`embed_store.sync_store` 的删除语义要求**每一个**
+  调用方都把这类内容传进去,漏传的那个会在下次同步时整批删掉),`results`/`--cite` 里
+  不会出现它们。但自 2026-11-26 起二者进**独立的二阶合成向量库**(`synthesis_embeddings.sqlite3`,
+  ask_notes / build_topics 收尾同步;`notes_embed.py` 仅在显式 `--synthesis` 时同步它,
+  普通/默认运行只同步主库),`evidence_status != "ok"` 的页——存根与
+  forced 强制合成页——都不入库):`notes_search.py` 在 **dense/hybrid 且拿到查询向量**时
+  附带查它(sparse 模式没有向量、不查),顶部打一行「📎 库内已有相关概念页/问答」(top-2,≥0.55),
+  JSON 给 `related_syntheses`(`--cite` 提前返回、不打这行)。
+  找旧问答:看那行 📎、`topics/qa/INDEX.md` 目录页、Obsidian 的 `02-主题/问答/`、
   或者直接再问一次(查重会把旧的那页指给你)。
 - `com.xlbd.scholar-vault` 的 WatchPaths 现在盯 `literature_index.json` **和**
   `topics/`、`topics/qa/` 三条——归档问答落盘 qa/ 会在节流窗口(约 2 分钟)后自动
@@ -419,7 +433,7 @@ PYTHONPATH=. python scripts/ask_notes.py --reask-all --dry-run          # 每页
 
 ## 索引 schema(`papers[]` 每条)
 
-`citekey, citekey_source("zotero"|"fallback"|"unknown"|"missing"——missing=占位键勿引用), series("auto"自动流水线|"manual"手动深读|"book"书籍按章精读), doi, arxiv_id, title, title_zh, authors[], year, month("YYYY-MM"), journal, url, priority_tier("high"|"mid"|"low"), priority_rank, priority_score, decision("INCLUDE"|"MAYBE"), one_line(一句话用处), bucket[], role(筛选角色,非句级), confidence, flags[], has_full_text_reading, reading_source, tag_counts{role计数:citable/refutable/method}, highlights[](句级可调取,见下), note_file, note_line, note_heading, references_json, dedup_key, duplicate_of(非 null=重复条目,检索时应过滤), duplicate_months[]`
+`citekey, citekey_source("zotero"|"fallback"|"unknown"|"missing"——missing=占位键勿引用), series("auto"自动流水线|"manual"手动深读|"book"书籍按章精读), doi, arxiv_id, title, title_zh, authors[], year, month(标签 `YYYY-MM[-DD][-批次名]`,含 `YYYY-MM-主题`;取前 7 位折回自然月), journal, url, priority_tier("high"|"mid"|"low"), priority_rank, priority_score, decision("INCLUDE"|"MAYBE"), one_line(一句话用处), bucket[], role(筛选角色,非句级), confidence, flags[], has_full_text_reading, reading_source, tag_counts{role计数:citable/refutable/method}, highlights[](句级可调取,见下), note_file, note_line, note_heading, references_json, dedup_key, duplicate_of(非 null=重复条目,检索时应过滤), duplicate_months[];书籍/章节条目另有 entry_type("book"|"chapter"), isbn, book_key, publisher, edition, editors, container_title, chapter_number, page_range(文章条目不带)`
 
 **`highlights[]`——句级取证的核心**:每项 `{role, tag, section, text}`。`role` 是按**对后续工作流的用途**的三分:
 `citable`(可引用证据:含数字/效应量/可溯源结果)、`refutable`(可反驳观点:作者主张/可质疑处,写 critique 的靶子;手动精读还含对抗核验的纠错条)、`method`(方法论借鉴:可迁移的方法思路)。`tag` 是对应的中文原标记,`section` 是精读分节名(溯源用)。**书籍条目的 highlights 额外带 `pages`**(原书页码锚,如 "247"/"241-259"),写作时据此产出 pandoc 定位符 `[@key, p. 247]`;专著的 `section` 形如 `Ch.7 · pp.151-184 · <章名> · <分节>`,可直接溯源到章。工作流按 role 跨全库直取句子,无需打开 md。历史条目的 role 由旧标记规则近似映射(方法学创新→method、重要发现→citable、研究背景→丢弃),新精读由 LLM/subagent 直接精确产出。
@@ -431,8 +445,9 @@ PYTHONPATH=. python scripts/ask_notes.py --reask-all --dry-run          # 每页
 只有 `scripts/notes_query.py --cite`(手动取证)会产出定位符,自动生成的页面丢了
 这层信息——现已补齐,首次重合成/重问就会带出来。
 
-顶层还有 `months{}`(按**文件 stem** 键,含 month/series)、`citekey_collisions[]`(撞键警告,见下)与
-`title_near_duplicates[]`(疑似同文待人工确认,见下)。
+顶层还有 `months{}`(按**文件 stem** 键,含 month/series)、`citekey_collisions[]`(撞键警告,见下)、
+`title_near_duplicates[]`(疑似同文待人工确认,见下)与 `stale_inline_citekeys[]`
+(duplicate 行内键与 keeper 不一致的清单,修复走 `notes_index.py --fix-inline-citekeys`)。
 
 **keeper 规则**(依次比较):`series:"manual"`(手动深读)恒为 keeper(即使月份晚于自动版)→ **书目更全者**
 (authors/doi/journal 三项中非空的更多)→ 月份更早 → 优先级更高。所以按 `duplicate_of == null` 过滤后,
@@ -443,7 +458,7 @@ PYTHONPATH=. python scripts/ask_notes.py --reask-all --dry-run          # 每页
 > 合并等于把完好记录换成残条。series 仍是第一顺位——正文内容比元数据完整度重要。
 
 **判重三层**(并查集合成簇,保证传递性;每簇按 keeper 规则选权威):
-1. 精确身份键:`dedup_key`(**doi: > arxiv: > 场地原生 id > 规范标题 > id:兜底**)+ 规范化标题二级键;
+1. 精确身份键:`dedup_key`(**doi: > arxiv: > isbn:(书籍/章,2026-08-25 加,编著章为 isbn:<isbn>:ch<NN>) > 场地原生 id > 规范标题 > id:兜底**)+ 规范化标题二级键;
 2. 人工确认对:`dedup_overrides.json` 的 `merge[[keyA,keyB],…]`,无条件合并;
 3. 标题相似度:IDF 加权余弦 ≥ **0.70** 且无身份冲突(双方都有 DOI/arXiv id 而不同、
    首作者姓氏不同、年份差 >3 → 一律不合并)时自动合并,捕获**改写题名**的漏网重复
@@ -460,7 +475,9 @@ base62 串,`.lower()` 会把两个仅大小写不同的 id 折成同一个键 �
 标 `duplicate_of` 后被下游一律过滤 = **静默吞篇**。故 PMLR 小写归一、OpenReview 原样保留
 (2026-08-15 修正;`dedup_overrides.json` 里 3 个 `openreview:` 键同步改回原始大小写)。
 
-url 变体由 `urlsplit + parse_qs` 拆开后匹配,不依赖参数顺序或路径形状:`?x=1` 无扩展名、
+url 变体由 `urlsplit + parse_qs` 拆开后匹配,不依赖 query 参数顺序:PMLR 看 vNNN 之后任一 slug
+形态的路径段;OpenReview 只认 path 末段为 forum/pdf/attachment/references/revisions 的 `?id=`
+(group/search/venue 页的 `?id=` 是会场名/检索词,不认)。`?x=1` 无扩展名、
 `?noteId=…&id=…` 换序、`attachment?id=`、`references/pdf?id=`、附件 `xxx-supp.pdf`、
 以及 PMLR 官方 GitHub 镜像 `raw.githubusercontent.com/mlresearch/vNNN/…` 全部认得。
 抽不出时静默退回 `title:` 键——正好回到这一层要解决的问题,所以宁可放宽也别漏。
@@ -470,7 +487,8 @@ arXiv/PubMed**(0 篇有 PMLR 落点);剩下 8 篇在任何外部库里都不存�
 正经标识符**。排在 arXiv id 之后:预印本记录没有 PMLR url、正刊记录没有 arXiv id,两者本就
 拿不到同一个键,那是人工裁决层的职责。
 
-⚠️ **改键梯规则后必须 `--full` 重建**。增量重建按 md 的 mtime/size 判断是否重解析,**不看代码
+⚠️ **改键梯规则后必须 `--full` 重建**。增量重建按 md 与 sidecar(.index.json)/references(.references.json)
+三者的 mtime/size 判断是否重解析(只写 sidecar 不动 md 的回填路径因此也能触发),**不看代码
 版本**,规则改了却不动文件的月份会沿用旧键。
 
 sidecar 里的 `dedup_key` 是落盘时的快照,**磁盘上的值永不回写**——两条读取路径一律经
@@ -500,7 +518,8 @@ sidecar 里的 `dedup_key` 是落盘时的快照,**磁盘上的值永不回写**
 已知误伤:真实"某月 1 日出版"降为月精度、真实元旦降为年精度(全库量级约 29 条与 2-3 条),
 只丢渲染用的月/日,**年份永不丢**,检索与身份键完全不受影响。
 
-一次性存量迁移:`scripts/normalize_pub_dates.py`(有 DOI 的回查 Crossref 拿真实精度,其余走启发式;
+一次性存量迁移:`scripts/normalize_pub_dates.py`(仅 [[Y,1,1]] 且有 DOI 的回查 Crossref 拿真实精度,
+其余——含所有 [[Y,M,1]]——走启发式;
 默认 dry-run,`--apply` 需带 `--i-know-this-is-a-one-shot-migration`)。**跑完别再跑**——
 此后新入库的论文带真实 precision,其中不乏确实是某月 1 日出版的,重跑会误截。
 
@@ -523,7 +542,8 @@ sidecar 里的 `dedup_key` 是落盘时的快照,**磁盘上的值永不回写**
 与年份。改键前**先跑 `--apply --dry-run`** 看一遍将要生成的新键,确认后再去掉 `--dry-run`。
 三道闸(任何一道不过就跳过并点名,绝不拼垃圾键、绝不留下半改状态):
 1. 原 citekey 必须能拆出「姓+4 位年」,否则拿不到标题实词尾巴 —— 库里真实存在 23 个拆不出的
-   (`molaeiFederated` 无年、`куксенко2024Аналіз` 西里尔),而无年 citekey 正是 PMLR 常态
+   (`molaeiFederated` 一类无年键;西里尔键 `куксенко2024Аналіз` 能拆出年、但过不了第二道
+   pandoc 字符校验,同样跳过),而无年 citekey 正是 PMLR 常态
    (`publication_date` 缺失时兜底键的 year 为空);
 2. 新键必须过 pandoc 合法字符校验(否则引用会在非法字符处被截断/解析不到 = 静默失效);
 3. `_rename_citekey_in_note` 对 md + references.json + sidecar **先全量预检、再全量写盘,
@@ -532,7 +552,8 @@ sidecar 里的 `dedup_key` 是落盘时的快照,**磁盘上的值永不回写**
    - `"ok"` 三处都改到位;
    - `"refused"` 磁盘零改动(预检不过,或写盘失败但已回滚干净);
    - `"partial"` 写盘失败**且回滚也失败** → 磁盘半改,单列清单、优先展示、必须人工核对三处。
-   两个调用方(`fix_citekey_collisions` / `audit_citekeys_vs_pmlr.py --apply`)按三态分流:
+   三个调用方(`fix_citekey_collisions` / `audit_citekeys_vs_pmlr.py --apply` /
+   `notes_index.py --fix-inline-citekeys --apply`)按三态分流:
    `refused` 与 `partial` 都非零退出/告警,但只有 `refused` 能说「磁盘未改动」;
    `partial` 时新键**已落在 md 上**,`fix_citekey_collisions` 必须把它计入 `all_keys`,
    否则同组下一条会拿到同一个新键 —— 修撞键的工具反而在磁盘上新造一个撞键。
@@ -540,21 +561,46 @@ sidecar 里的 `dedup_key` 是落盘时的快照,**磁盘上的值永不回写**
    sidecar 没同步 → 下次重建把 md 改回旧值,撞键永远修不掉。加预检后这个状态一度只是从
    预检阶段挪到了写盘阶段,故补了回滚与三态。)
 
-⚠️ **改键还有两个不会自己跟上的派生物**——三处写完不等于全库一致:
-- **向量库 `embeddings.sqlite3`**:三级 chunk 的 id 都内嵌 citekey(`p:<citekey>` /
-  `ab:<citekey>` / `h:<citekey>:<role>:<hash12>`),`chunks` 表另有
+⚠️ **改键还有三个不会自己跟上的派生物**——三处写完不等于全库一致:
+- **topics/ 与 topics/qa/ 页面**:正文 `[@旧键]` 指向已注销键、`_lint.md` 的孤儿 ID 失效。
+  改键收尾会按页列清单并给出 `build_topics.py --affected-by <新键…>` 刷新命令;
+  `--fix-inline-citekeys` 路径(旧键注销)会就地改名页面引用。
+- **向量库 `embeddings.sqlite3`**:四级 chunk 的 id 都内嵌 citekey(`p:<citekey>` /
+  `ab:<citekey>` / `ch:<citekey>:<NN>`(专著按章) / `h:<citekey>:<role>:<hash12>:<seq>`),
+  `chunks` 表另有
   `citekey` / `year` 两列,是语义检索结果回传给写作侧的**唯一身份来源**。库一旧,
   `notes_search --cite` 就输出磁盘上已不存在的键(pandoc 渲染成 `(key?)`),而索引驱动的
   `notes_query` 输出的是新键——同一篇论文,两条取证 CLI 互相矛盾,粘进同一篇稿子就有一半
   引用挂不上书目。digest 的语义近邻注入吃的也是这两列,陈旧库会把旧键旧年份喂进 LLM 裁决。
 - **已渲染的 docx**:人读/传阅成品,正文里写死了 citekey,读者据此回查会查不到。
-  注意手动精读那份**不能靠 `read_pdf.py regen` 重渲染**——它从 `manual/<month>/*.bundle`
-  重算兜底键,而 bundle 没经过改键,重跑会把新键顶回旧键。只能定点改或人工确认。
+  手动精读那份**可以**用 `read_pdf.py regen --month <月>` 重渲染——`_reuse_citekeys` 按
+  dedup_key 沿用 sidecar 里的现键(见上),不会把改过的键顶回。两种异常分开:
+  本月 `.index.json` **丢失** = 键会被重算顶回(当首月处理,不报错,别把 regen 当安全);
+  存在但**读不出/结构损坏** = 拒绝本轮重建、退出码非 0(2026-11-30 起,回执会点名)。
 
-两条改键路径(`fix_citekey_collisions` / `audit_citekeys_vs_pmlr.py --apply`)收尾都会调
-`notes_index.announce_rekey_side_effects()`:列出受影响月份的过期 docx,并 best-effort
-刷索引 + 跑 `sync_store`(失败只 warning 并打出 `PYTHONPATH=. python scripts/notes_embed.py`,
-绝不改变改键本身的成败)。判据是「新键是否落到磁盘上」(OK **与** PARTIAL 都算),不是 renamed 计数。
+三条改键路径(`fix_citekey_collisions` / `audit_citekeys_vs_pmlr.py --apply` /
+`notes_index.py --fix-inline-citekeys --apply`)收尾都会调
+`notes_index.announce_rekey_side_effects()`(`--fix-inline-citekeys` 只在 suffix-keeper 形态
+真正改到 keeper 时调):列出受影响月份的过期 docx 与 topics/qa 页面的旧键引用清单
+(给 `build_topics.py --affected-by` 刷新命令;`--fix-inline-citekeys` 路径旧键已注销,
+会**就地改名**页面引用),并 best-effort
+刷索引 + 跑 `sync_store`(失败只 warning + 系统通知并打出 `PYTHONPATH=. python scripts/notes_embed.py`,
+不改变改键本身的成败,但调用方会以退出码 1 收场)。判据是「新键是否落到磁盘上」(OK **与**
+PARTIAL 都算),不是 renamed 计数。
+
+**第三条改键路径:`notes_index.py --fix-inline-citekeys`**(2026-09-04 起;`_global_pass`
+发现 duplicate 行内键与 keeper 不一致时,finalize/索引回执都会点名并给出这条命令)。
+它修两种形态:
+- **stale-dup**:duplicate 所在月的 md/references/sidecar **凡存在者**(老 auto 月无 sidecar,
+  只改两处)`[@旧键]` → keeper 键
+  (典型成因:手动精读升级周 digest 摘要级条目时,feed 年份或截断标题让基键没被继承);
+- **suffix-keeper**:keeper 所在月的 `<基键><消歧后缀>` → `<基键>`(后缀是 b…z 等 1–3 位
+  小写字母,b 只是典型例;基键回归规范态,此前的
+  `[@基键]` 引用自动恢复;vector/topics 派生物收尾同步)。
+默认 dry-run 只出计划,`--apply` 落盘。注意退出码:`partial`(半改)与向量同步失败退 1,
+但 `refused`(预检不过、磁盘未动)在这条 CLI 只打印告警、**可退 0**——自动化别拿退出码
+当「已修复」的证据,看计划是否清空。别手改这三处——漏掉 `.references.json` 会让
+下一次重建把旧键读回来。
 
 向量库的兜底自愈有两层,别只依赖其中一层:
 - `scripts/ingest_notes.py` 周度入库收尾会同步。它在「本周无新论文」时**也会走**——
@@ -585,7 +631,7 @@ distinct 时以 merge 为准。
 看过多少遍都不减少,真正的新增待确认项被淹没。2026-08-14 一次性裁决 16 对(2 合并 14 判异),
 `title_near_duplicates[]` 归零。
 
-## 精读分节里的「实验方法」(2026-08-16 起全库都有)
+## 精读分节里的「实验方法」(2026-08-16 回填后基本都有)
 
 分节 `heading` 是自由文本,渲染/解析/索引/嵌入/查询全链路无白名单,所以加节不影响任何存量条目。
 新增的 **「实验方法」** 节按"他人照着能复现"整理:数据集/队列与划分(比例、分层、防泄漏)、预处理、
@@ -594,7 +640,8 @@ distinct 时以 merge 为准。
 原则:空就说空,不省略、不推测填补。可移植做法打〔方法论借鉴〕,具体数字/配置打〔可引用证据〕。
 
 **存量已于 2026-08-16 全部回填**(223 篇,`scripts/backfill_methods.py`)——原先"存量不回填"的
-方针已废止,手动精读现在**每一篇都有这一节**,可以放心按它取方法学证据。
+方针已废止,手动精读**绝大多数都有这一节**(2026-11-30 实测 615 篇中 608 篇;缺的 7 篇是
+2026-08 月 6 篇 + 2026-11-Hernan疫苗 1 篇),按它取方法学证据前先确认该节存在。
 
 回填是重读 PDF 的独立链路,不是 `regen`(regen 只按现有 bundle 重建札记、不重读原文):
 
@@ -621,11 +668,13 @@ PYTHONPATH=. python scripts/read_pdf.py regen --month 2026-07         # 必须�
 条目上还有一把阅读深度量尺:`reading_depth, fulltext_chars(真正喂进 LLM 的正文字符数),
 fulltext_chars_raw(抽取到的原始正文长度), fulltext_truncated`。
 
-`reading_depth` **四态**(与仓库 `src/scholar/schema.py` 的字段注释逐字一致,全库只此一份定义):
+`reading_depth` **四态**(与仓库 `src/scholar/schema.py` 的字段注释逐字一致)+ 极少数 manual
+自由文本脏值(2026-11-30 实测 3 条:`full` / `manual-full-text` / `full_23_pages_two_window_read`,
+按 chunked 对待;schema 无取值校验、索引原样透传):
 
 | 值 | 含义 |
 |---|---|
-| `chunked` | manual 全部 + 开关打开后的 auto |
+| `chunked` | manual 全部(含上述脏值) + book + 开关打开后的 auto |
 | `single-call` | auto 单跳 |
 | `unknown-legacy` | 仅 auto 存量条目(由回填写入) |
 | 键缺失 / null | 只可能出现在 `has_full_text_reading == false` 的非精读条目上 |
@@ -652,21 +701,25 @@ jq -r '.papers[] | select(.duplicate_of == null and .has_full_text_reading)
        | [(.reading_depth // "MISSING"), .series, .citekey] | @tsv' literature_index.json | sort | uniq -c
 
 # 只要读得最彻底的(manual 深读 + 开关打开后的 auto 分块精读)
-jq -r '.papers[] | select(.duplicate_of == null and .reading_depth == "chunked")
+jq -r '.papers[] | select(.duplicate_of == null and (.reading_depth == "chunked"
+       or (.series == "manual" and .reading_depth != null)))
        | [.citekey, .month, .title] | @tsv' literature_index.json
 ```
 
 ## 裁决与精读的「来源」字段(2026-10-13 起,谁做的判断/谁读的)
 
-条目上有两组来源键,回答「这条裁决/这份精读**实际**是哪个模型做的」。**缺失 / None = 未知**
-(老 sidecar、老 digest、md 降级解析的 43 个月都没有这些键),与 `fulltext_truncated` 同一套
-「缺失≠false」口径——不要把 None 当成某个默认模型,也不要按时间线去猜。
+条目上有两组来源键,回答「这条裁决/这份精读**实际**是哪个模型做的」。**缺失 / None = 未知**,与 `fulltext_truncated` 同一套「缺失≠false」口径——不要把 None
+当成某个默认模型,也不要按时间线去猜。(老 sidecar、老 digest、md 降级解析的 43 个月原本
+没有这些键;WO-3 回填(2026-10-13)后 `decision_source`/`provenance_origin` 已全库都有,
+老 digest 条目补了 `decision_model` 等**请求值**且 `decision_model_verified=false`;md 解析
+月份仍没有 `decision_provider` 与任何 `closeread_*` 键。)
 
 | 键 | 含义 |
 |---|---|
-| `decision_source` | `digest`(filter-v3 流水线)/ `manual`(手动精读)/ `manual_pick`(用户在 digest 候选里手选,覆盖了 LLM 判断)/ `keyword_fallback`(LLM 失败后关键词兜底) |
+| `decision_source` | `digest`(filter 流水线 LLM 裁决)/ `manual`(手动精读)/ `manual_pick`(用户在 digest 候选里手选,覆盖了 LLM 判断)/ `keyword_fallback`(关键词兜底;含黑名单预过滤与显式白名单两种 stage,黑名单是 LLM 前的
+确定性预过滤)/ `promotion-scan-2026-08-08`(2026-08-08 复审升级 MAYBE→INCLUDE,WO-3 回填)/ `unknown-legacy`(来源不可考,WO-3 回填,**不按时间线猜**) |
 | `decision_provider` / `decision_model` | 实际应答的 provider / 模型。`decision_model` = 应答方自报的模型 id,取不到退回**请求值** |
-| `decision_model_verified` | `true` = `decision_model` 是应答方自报值;`false` = 只是请求值(回退链换人后可能不准);None = 无裁决 |
+| `decision_model_verified` | `true` = `decision_model` 是应答方自报值;`false` = 只是请求值(回退链换人后可能不准);None = **没有可记的模型**(手选/确定性阶段,不等于无裁决——manual 均无可记模型,146 条是显式 None、469 条是键缺失,但都有 INCLUDE);键缺失(老 md 解析月)与 None 同样按未知处理 |
 | `decision_prompt_version` / `decision_at` | 裁决 prompt 指纹(如 `filter-v3@08540624`)/ 裁决日期 |
 | `closeread_provider` / `closeread_model` / `closeread_model_verified` | 精读同上;分块深读取**汇总步**那次调用 |
 | `closeread_prompt_version` / `closeread_at` | 精读 prompt 指纹(`closeread-single` / `closeread-chunked` / `manual-synth` + `@md5前8位`)/ 精读日期 |
@@ -702,7 +755,7 @@ jq -r '.papers[] | select(.duplicate_of == null)
        | [$p.citekey, .section, .text] | @tsv' literature_index.json
 
 # 【句级调取】某篇的所有"可反驳靶子"(写 critique 用)
-jq -r '.papers[] | select(.citekey == "mesinovic2026Retracted")
+jq -r '.papers[] | select(.citekey == "mesinovic2025Dynagraph")
        | .highlights[] | select(.role == "refutable") | .text' literature_index.json
 
 # 【句级调取】全库"方法论借鉴"灵感库
@@ -713,7 +766,7 @@ jq -r '.papers[] | select(.duplicate_of == null)
 # 定位并阅读某篇的精读原文
 grep -nF '[@xu2026Development]' 科研札记_2026-05_全文精读.md   # 拿行号后 Read 该节
 
-# 配书目:直接用全局书目(已全库去重合并,含全文精读+手动精读两系列)
+# 配书目:直接用全局书目(已全库去重合并,含全文精读+手动精读+书籍精读三系列)
 jq -r '.citekey_collisions' literature_index.json               # 必须为 [] 才能安全引用
 pandoc draft.md --citeproc --bibliography=all_references.json -o draft.docx
 # (按 role 取证 → 写稿 → 出稿的完整写作流:skill `scholar-write`;检索 CLI:scripts/notes_query.py)
@@ -721,25 +774,27 @@ pandoc draft.md --citeproc --bibliography=all_references.json -o draft.docx
 # 体检:索引是否落后于札记(数量不一致→先跑 scripts/notes_index.py)
 # 注意口径要对齐:months 按文件 stem 键,含 auto+manual 两系列,不能直接对 wc -l 全文精读
 ls 科研札记_*_全文精读.md | wc -l; jq '[.months[] | select(.series=="auto")] | length' literature_index.json
+# 两数应相等;months 另含 manual+book 两系列,不能拿 wc -l 全文精读 直接对 papers 总数
 ```
 
 ## ⚠️ citekey 注意事项(重要)
 
 - 多数 citekey 是 **headless 兜底键**(`作者姓+年+标题词`,`citekey_source: "fallback"`),**不是** Zotero/Better BibTeX 权威键。跨系统对账(Zotero、他人书目)一律以 **DOI / dedup_key** 为论文身份,citekey 只在「本索引 + 对应月 references.json」闭包内有效。
-- `citekey_collisions` 非空 = 不同论文共用同一键,合并书目时同键**只保留 keeper 那篇**(另一篇引不到);在 XLBDTranslator-dev 仓库跑 `python scripts/notes_index.py --fix-collisions` 自动改键(保最早月不动,后出现者加 b/c 后缀,md+references.json 同步改)后再合并。
+- `citekey_collisions` 非空 = 不同论文(双方都是 keeper)共用同一键;`build_all_references` 会把该键**整键剔除**、两篇都渲染成 `???`(不是只留一篇)。在 XLBDTranslator-dev 仓库跑 `python scripts/notes_index.py --fix-collisions` 自动改键(保最早月不动,后出现者加 b/c 后缀,md+references.json 同步改;**无 dry-run,一跑就落盘**)后重建再合并。
 - **升级为权威键的路径**(人在时做):按索引 DOI 批量导入 Zotero → BBT 生成正式 citekey → 论文 md 里 `sed` 替换旧键 → bibliography 换 BBT 自动导出。
 
 ## 可拷贝到论文项目 CLAUDE.md 的片段
 
 ```markdown
 ## 文献库
-精选文献札记库(按月,含全文精读)在:
+精选文献札记库(按周入库、按月回填,含全文精读)在:
 `/Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev/output/scholar_notes/`
 找文献四步法:1) jq 查该目录 literature_index.json(过滤 duplicate_of==null),
-或按 role 取证 `python scripts/notes_query.py <关键词> --role citable|refutable|method`;
+或按 role 取证 `python /Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev/scripts/notes_query.py <关键词> --role citable|refutable|method`;
 2) 按 note_file+citekey grep 定位札记原文精读节;3) 正文引用 [@citekey];
 4) 书目挂该目录 all_references.json(全库已去重合并;先确认 citekey_collisions 为空)。
-要读原文 PDF:`python scripts/locate_pdf.py <citekey|DOI|arXiv号|标题>` 直接给出本地路径
-(Zotero→札记索引→Spotlight 三级回退;退出码 1=本地没有,需去下载)。
+要读原文 PDF:`python /Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev/scripts/locate_pdf.py <citekey|DOI|arXiv号|标题>` 直接给出本地路径
+(citekey 文件名直命中→Zotero→札记索引→Spotlight 四级回退;退出码 1=本地没有高置信匹配,
+需去下载;两个脚本都按自身位置定位仓库,cwd 无关)。
 详细配方读该目录的 AGENTS.md。⚠️ citekey 是兜底键,跨系统对账以 DOI 为准。
 ```

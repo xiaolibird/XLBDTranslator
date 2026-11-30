@@ -75,7 +75,7 @@ def main() -> int:
     ap.add_argument("--skip-stale", action="store_true", help="跳过陈旧论断检查")
     ap.add_argument("--skip-coverage", action="store_true", help="跳过覆盖缺口统计")
     ap.add_argument("--skip-freshness", action="store_true",
-                    help="跳过派生物新鲜度子项（向量库/vault/时间线xlsx/书目 vs 索引；"
+                    help="跳过派生物新鲜度子项（向量库/vault/时间线xlsx/书目/备份快照 vs 索引；"
                          "纯计算不联网。跳过时报告里整块缺席、frontmatter 整键缺席——"
                          "它每轮重算，不走四节的结转机制）")
     ap.add_argument("--grace-seconds", type=int, default=None,

@@ -1360,11 +1360,14 @@ def test_qa_module_has_no_unused_imports():
 
 
 def test_docstring_is_honest_about_the_vector_store_debt():
-    """B9：把"不进向量库"写成经过权衡的独立取舍，但概念页本来也不在向量库里
-    （`embed_store.py` 里一个 `topic` 字样都没有）——这是沿用 P1 的已知欠账，
-    不是这一轮做的新决定。"""
+    """B9（2026-11-30 更新口径）：不进**主**向量库的原因（sync_store 的删除语义）必须
+    写明；二阶合成库（synthesis_store）上线后要说清 notes_search 能搜到它——
+    旧的「搜不到」口径不许悄悄回来。"""
     doc = Q.__doc__ or ""
-    assert "欠账" in doc and "概念页" in doc
+    assert "主向量库" in doc                       # 说清是「主库」而不是所有向量库
+    assert "sync_store" in doc                     # 为什么不进主库：删除语义
+    assert "synthesis_embeddings" in doc           # 二阶合成库已上线且可被搜到
+    assert "搜不到" not in doc
 
 
 # ---------------------------------------------------------------------------

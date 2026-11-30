@@ -2781,3 +2781,24 @@ def test_retracted_papers_are_dropped_from_the_global_bibliography(tmp_path):
     ids = {x["id"] for x in build_all_references(index, tmp_path)}
     assert "good2024" in ids
     assert "bad2024" not in ids
+
+
+def test_must_do_line_counts_only_unhandled_when_fresh():
+    """本轮真跑撤稿时，「本轮必须处理」只数**未处置**的——已打 ⚑ 的命中会列在撤稿节
+    里但不是待办。曾有一版数 hits（含已标记），实测报告顶部写「撤稿 2 篇」而两条
+    都已处置、真实待办 0。"""
+    scan = L.RetractionScan(n_papers=10, n_with_doi=8, n_resolved=8, hits=[
+        L.RetractionHit(citekey="flagged2024", doi="10.1/x", title="已标记的那篇",
+                        signal="openalex-flag", acknowledged=True),
+        L.RetractionHit(citekey="fresh2024", doi="10.2/y", title="未标记的那篇",
+                        signal="openalex-flag", acknowledged=False),
+    ])
+    head = _render(retraction=scan, now=_T1).split("<!-- LINT-SECTION", 1)[0]
+    assert "本轮必须处理" in head and "撤稿 1 篇" in head
+
+    # 全部已标记 → 无待办
+    scan_all_acked = L.RetractionScan(n_papers=10, n_with_doi=8, n_resolved=8, hits=[
+        L.RetractionHit(citekey="flagged2024", doi="10.1/x", title="已标记的那篇",
+                        signal="openalex-flag", acknowledged=True)])
+    head2 = _render(retraction=scan_all_acked, now=_T1).split("<!-- LINT-SECTION", 1)[0]
+    assert "**本轮必须处理**：无" in head2

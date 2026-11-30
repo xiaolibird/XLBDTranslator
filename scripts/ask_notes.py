@@ -315,7 +315,11 @@ def _run_one(question: str, slug: str, *, qa_dir: Path, index: dict, titles: Dic
     print("   证据 {} 条 / {} 篇（相似度 {:.2f}~{:.2f}）".format(
         len(evidences), n_papers, evidences[-1].score, evidences[0].score))
 
-    ctx = COV.build_context(index, certification_path=repo_path("config/filter_eval/certification.json"))
+    # 当前筛选指纹接到覆盖说明（此前没传，认证行永远显示「尚未经召回认证」）
+    from src.scholar.workflow import filter_prompt_version
+    _fp = filter_prompt_version(settings) if settings is not None else None
+    ctx = COV.build_context(index, certification_path=repo_path("config/filter_eval/certification.json"),
+                            current_filter_fingerprint=_fp)
     suff = COV.qa_dynamic_verdict(spec, store, embed_client, ctx.keeper_of)
     ctx.sufficiency = suff
     d = suff.detail

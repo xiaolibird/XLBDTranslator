@@ -88,6 +88,43 @@ id 必须覆盖每一条输入记录。
 """
 
 
+def filter_prompt_fingerprint(template: str, research_interests: str) -> str:
+    """从给定模板算裁决指纹：模板声明的版本标签 + (模板内容 + 纳入/排除维度 + 研究方向)
+    md5 前 8 位。纯函数，供实例方法与模块级入口共用。
+
+    A-G/X1-X7 与 research_interests 已从模板正文移出，改成 {{INCLUSION_DIMS}}/
+    {{EXCLUSION_DIMS}}/{{RESEARCH_INTERESTS}} 占位符，单独对模板取 md5 会导致换研究方向
+    （只改 config/research_profile.yaml）后指纹不变——审计记录里区分不出换方向前后的裁决。
+    故把三者一并拼进 md5 输入，指纹随 profile 变化。
+    """
+    m = re.search(r'<!--\s*version:\s*(.+?)\s*-->', template)
+    label = m.group(1) if m else "unversioned"
+    fingerprint_input = "\x00".join([
+        template,
+        get_inclusion_dims(),
+        get_exclusion_dims(),
+        research_interests,
+    ])
+    digest = hashlib.md5(fingerprint_input.encode('utf-8')).hexdigest()[:8]
+    return "{}@{}".format(label, digest)
+
+
+def filter_prompt_version(settings: ScholarSettings) -> str:
+    """模块级入口（2026-11-30）：概念页/问答页的覆盖说明要拿「当前筛选指纹」去比对
+    召回认证记录（coverage.load_certification），此前只有 ScholarWorkflow 的方法、而那两个
+    CLI 不该为算个 md5 构建 Gmail 客户端——于是没接线，认证行永远显示「尚未经召回认证」。
+
+    实例侧走 ScholarWorkflow._get_filter_prompt_version（经 _get_filter_prompt_template
+    的缓存，模板只读一次、warning 只打一次）；本入口供不构建 workflow 的 CLI 用。
+    """
+    if FILTER_PROMPT_FILE.exists():
+        template = FILTER_PROMPT_FILE.read_text(encoding='utf-8')
+    else:
+        logger.warning("裁决 prompt 模板缺失 ({})，使用内嵌兜底模板".format(FILTER_PROMPT_FILE))
+        template = FILTER_PROMPT_FALLBACK
+    return filter_prompt_fingerprint(template, settings.processing.research_interests)
+
+
 class ScholarWorkflow:
     """
     Scholar Digest 工作流
@@ -824,25 +861,15 @@ class ScholarWorkflow:
         return self._filter_prompt_template
 
     def _get_filter_prompt_version(self) -> str:
-        """裁决 prompt 版本标识：模板声明的版本标签 + (模板内容 + 纳入/排除维度 + 研究方向) md5 前 8 位。
+        """裁决 prompt 版本标识（算法见 filter_prompt_fingerprint 的 docstring）。
 
-        A-G/X1-X7 与 research_interests 已从模板正文移出，改成 {{INCLUSION_DIMS}}/
-        {{EXCLUSION_DIMS}}/{{RESEARCH_INTERESTS}} 占位符，单独对模板取 md5 会导致换研究方向
-        （只改 config/research_profile.yaml）后指纹不变——审计记录里区分不出换方向前后的裁决。
-        故把三者一并拼进 md5 输入，指纹随 profile 变化。
+        经 _get_filter_prompt_template 的**实例缓存**取模板：模板只读一次、缺失 warning
+        只打一次；版本指纹与后续 _build_filter_prompt 用的是同一次读取的模板内容
+        （R1 敌意审：直读文件会让指纹与实际 prompt 之间出现模板漂移窗口）。
         """
         if self._filter_prompt_version is None:
-            template = self._get_filter_prompt_template()
-            m = re.search(r'<!--\s*version:\s*(.+?)\s*-->', template)
-            label = m.group(1) if m else "unversioned"
-            fingerprint_input = "\x00".join([
-                template,
-                get_inclusion_dims(),
-                get_exclusion_dims(),
-                self.settings.processing.research_interests,
-            ])
-            digest = hashlib.md5(fingerprint_input.encode('utf-8')).hexdigest()[:8]
-            self._filter_prompt_version = "{}@{}".format(label, digest)
+            self._filter_prompt_version = filter_prompt_fingerprint(
+                self._get_filter_prompt_template(), self.settings.processing.research_interests)
         return self._filter_prompt_version
 
     def _library_neighbors(self, papers: List[PaperSegment], k: int = 3,

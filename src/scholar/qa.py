@@ -35,25 +35,27 @@
 
 ## 已知局限（写在这里，也写在报告与文档里）
 
-**归档的问答不进向量库**，因此 `notes_search.py` 搜不到它们。**这与概念页一致——
-两层合成产物都暂不进向量库，是一笔已知欠账，不是这一层单独做的取舍**
-（`embed_store.py` 里一个 `topic` 字样都没有，P1 就欠着）。
+**归档问答不进主向量库**（`embeddings.sqlite3`），`notes_search.py` 的 `results`/`--cite`
+里不会出现它们，**与概念页一致**。原因：`embed_store.sync_store` 的语义是"index 推导出
+完整的期望 chunk 集，不在期望集里的旧 id 一律删除"，合成产物要进主库就得让**每一个**
+`sync_store` 调用方（周度 ingest、月度 backfill、`notes_embed.py`、手动 read_pdf）都把
+它们一起传进去，否则任何一个没传的调用方都会在下一次同步时把这批 chunk 整批删掉。
 
-欠着的原因：`embed_store.sync_store` 的语义是"index 推导出完整的期望 chunk 集，
-不在期望集里的旧 id 一律删除"，合成产物要进库就得让**每一个** `sync_store` 调用方
-（周度 ingest、月度 backfill、`notes_embed.py`、手动 read_pdf）都把它们一起传进去，
-否则任何一个没传的调用方都会在下一次同步时把这批 chunk 整批删掉。
+2026-11-26 起走了当初记下的折中方案：qa 与概念页进**独立的二阶合成向量库**
+（`synthesis_embeddings.sqlite3`，`synthesis_store.py`；ask_notes / build_topics 收尾
+同步，notes_embed 仅显式 --synthesis 时同步，evidence_status 非 ok 的页不入库）。
+`notes_search.py` 在 dense/hybrid 且拿到查询向量时附带查它（sparse 不查、--cite 不打），
+在结果顶部打一行「📎 库内已有相关概念页/问答」（top-2，≥0.55），JSON 输出给
+`related_syntheses`。主库的删除语义因此一行没碰。
 
-折中方案（**只记录，本轮不实现**）：给 qa + 概念页开一个**独立的小向量库**，
-几十上百页全量重建只要几秒，不必碰 `sync_store` 一行代码，也就不承担它的删除语义。
-
-替代的发现路径有三条，都不依赖向量库：
-  1. `topics/qa/INDEX.md` 目录页（按最近更新排序，带问题全文）；
-  2. vault `02-主题/问答/`——Obsidian 全文搜索 + 关系图，citekey 已转成 wiki 链接，
+不依赖向量库的发现路径：
+  1. `notes_search.py` 顶部那行「📎」（查得准不如直接看召回）；
+  2. `topics/qa/INDEX.md` 目录页（按最近更新排序，带问题全文）；
+  3. vault `02-主题/问答/`——Obsidian 全文搜索 + 关系图，citekey 已转成 wiki 链接，
      per-paper 笔记因此能反向看到"哪几次问答引用了我"。归档落盘 qa/ 后
      `com.xlbd.scholar-vault`（WatchPaths 含 `topics/qa/`）会在节流窗口后自动同步进
      Obsidian；怀疑没触发时手动跑一次 `scripts/sync_vault.py`；
-  3. **问之前先查重**（`find_similar_questions`）：新问题与已归档问题算相似度，
+  4. **问之前先查重**（`find_similar_questions`）：新问题与已归档问题算相似度，
      像的先提示"你三个月前问过这个，在 <slug>"。这条最直接地兑现了"探索复合"——
      它拦住的正是"同一个问题被问第四次"。
 """
@@ -206,7 +208,9 @@ def normalize_question(question: str) -> str:
 
 
 def question_key(question: str) -> str:
-    """问题的**身份口径**：归一化后再丢掉全部标点/空白并小写。
+    """问题的**身份口径**：归一化后丢掉**白名单内的**标点（_KEY_DROP_RE，中英两套、
+    全/半角标点等价；`< > = + # % / ^ &` 等语义符号保留）与空白并小写。字母小写，
+    但**不做 NFKC**：全角字母/数字不折半角（`ＭＮＡＲ` 与 `MNAR` 是两个 key）。
 
     `qa_slug`、`find_similar_questions` 的排除、`write_qa_page` 的 slug 占用校验、
     `previous_answer` 的串题防护，四处必须走同一个函数——否则「同一个问题再问一次
@@ -1694,7 +1698,7 @@ def recheck_gaps(gaps: Sequence[str], *, store=None, embed_client=None,
     `zhang2026Newonset` 就是本页自己的 E4/E18/E20，「库里可能有」指回同一页下面 30 行。
 
     命中判定**同时覆盖句级证据与概念页**：只查句级会漏掉"库里有一整页在讲"这种
-    最该被拦住的情形（概念页不在向量库里，见模块 docstring 的已知欠账）。
+    最该被拦住的情形（概念页不在主向量库里，但走二阶合成库与 `topic_vectors`）。
 
     成本：全部 gap **一次批量 embedding**（概念页向量可由 `topic_vectors` 预先算好
     传进来），不到一秒。拿不到 embedding 就**不回查**（返回空），绝不拿词面重合
@@ -2287,8 +2291,9 @@ def render_qa_index(qa_dir) -> str:
     L = ["# 问答归档", "",
          "由 `scripts/ask_notes.py` 生成。每页是一次检索合成的问答，论断均锚定到札记库的"
          "句级证据；同一个问题再问一次会**原地更新**对应页面，不会堆出第二份答案。", "",
-         "⚠️ 归档问答**不在向量库里**，`notes_search.py` 搜不到它们（原因见 "
-         "`src/scholar/qa.py` 模块 docstring 的「已知局限」）。找旧问答就看这一页、"
+         "⚠️ 归档问答**不进主向量库**（`results`/`--cite` 里没有它们），但 `notes_search.py` "
+         "会在顶部打一行「📎 库内已有相关概念页/问答」（二阶合成库，原因见 "
+         "`src/scholar/qa.py` 模块 docstring）。找旧问答就看这一页、看那行 📎、"
          "或在 Obsidian 的 `02-主题/问答/` 里全文搜。", ""]
     if not pages:
         L += ["（还没有归档过任何问答。）", ""]

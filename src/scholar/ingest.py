@@ -58,16 +58,28 @@ def dedup_key(meta: PaperMetadata) -> str:
 def enrich_segments(segs: Sequence[PaperSegment], email: str,
                     ts_url: str, max_workers: int = 4,
                     openalex_title: bool = False) -> Tuple[int, int, int]:
-    """Crossref 标题检索补 DOI/作者 + arXiv id 补作者 + PubMed 补摘要 + translation-server 权威解析。
+    """元数据补全三级 + translation-server 权威解析。
 
-    `openalex_title=True` 时，Crossref 未命中且无 DOI/arXiv 的条目再按标题查 OpenAlex
-    （判据见 title_lookup.confident_title_hit）；额度耗尽整批熔断、只记日志不抛错。
+    Crossref 侧每篇的顺序（2026-11-30 起，公共池 1 req/s 之下先省后准）：
+      ① URL 里自带 DOI 的出版商链接（doi_from_url 白名单）先**直取**——零联网；
+      ② 有 DOI（直取或既有）走 `crossref_by_doi` **精确**补全（enrich_metadata_by_doi，
+         带标题一致性护栏：DOI 指向的论文对不上本地标题就不采用）；
+      ③ 两者都没命中才按标题模糊检索（crossref_lookup，相似度 ≥0.85 才采用）。
+      URL 直取的 DOI 只在「标题明确不符」（mismatch）时移出再走 ③；404（该 DOI 不在
+      Crossref，DataCite 等注册机构即如此）与网络/429 故障（unavailable）一律保留
+      候选 DOI 再走 ③ 补字段——线路故障不是可疑证据（R1 敌意审 MAJOR）。
+    其后仍是 arXiv id 补作者 → OpenAlex 按标题（`openalex_title=True` 时，额度耗尽整批
+    熔断）→ PubMed 补摘要 → translation-server 权威解析。
+
+    Crossref 的全部请求经 crossref 模块的进程级节流（1.1s 间隔、跨线程串行、429 退避
+    重试），4-worker 并行不再触发公共池限速。
 
     4-worker 分片并行（同 resolve_citekeys 的模板）：每篇 1-2 次 Crossref 往返全串行时，
     周批 30-50 篇要纯等 1-3 分钟、按月回填/作者语料批（99 篇）5-10 分钟级。每个 worker
     持独立 client、只动自己分片里的 seg（各 seg 互不依赖），计数按分片返回后求和。
     """
-    from .crossref import enrich_metadata
+    from .crossref import enrich_metadata, enrich_metadata_by_doi
+    from .doi_from_url import doi_from_url
     from .academic_search import enrich_from_arxiv, enrich_abstract_from_pubmed
     from .fulltext import ipv4_client
     from .translation_server import resolve_batch
@@ -79,7 +91,7 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
     if not seg_list:
         return 0, 0, 0
     oa_exhausted = threading.Event()
-    oa_counts = {"hit": 0, "unanswered": 0}
+    oa_counts = {"hit": 0, "unanswered": 0, "url_doi": 0, "cr_doi": 0, "cr_title": 0}
     oa_lock = threading.Lock()
 
     def _enrich_batch(batch) -> Tuple[int, int, int]:
@@ -87,12 +99,44 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
         with ipv4_client(timeout=30) as xc:
             for seg in batch:
                 hit = False
-                try:
-                    hit = enrich_metadata(seg.metadata, email=email, client=xc)
-                    if hit:
-                        cr += 1
-                except Exception as e:
-                    logger.debug("Crossref enrich 失败 [{}]: {}", seg.paper_id, e)
+                # ① 出版商 URL 自带 DOI：直取（站点白名单见 doi_from_url）
+                url_doi = False
+                if not seg.metadata.doi:
+                    udoi = doi_from_url(getattr(seg.metadata, "url", None))
+                    if udoi:
+                        seg.metadata.doi = udoi
+                        url_doi = True
+                        with oa_lock:
+                            oa_counts["url_doi"] += 1
+                # ② 有 DOI 走精确补全（标题护栏在 enrich_metadata_by_doi 里）。
+                # 四态语义（R1 敌意审 MAJOR）：只有「标题明确不符」才是可疑 DOI；
+                # 404（非 Crossref 注册，如 DataCite）与网络/429 故障都不是删除证据。
+                by_doi_state = None
+                if seg.metadata.doi:
+                    try:
+                        by_doi_state = enrich_metadata_by_doi(seg.metadata, email=email, client=xc)
+                        if by_doi_state == "verified":
+                            hit = True
+                            cr += 1
+                            with oa_lock:
+                                oa_counts["cr_doi"] += 1
+                    except Exception as e:
+                        by_doi_state = "unavailable"
+                        logger.debug("Crossref by-doi enrich 失败 [{}]: {}", seg.paper_id, e)
+                # ③ 标题模糊检索兜底
+                if not hit:
+                    if url_doi and by_doi_state == "mismatch":
+                        # 唯一会移出 URL DOI 的情形：Crossref 查到的作品与本地标题
+                        # 明确不符。404/网络失败一律保留候选 DOI 再走标题补字段。
+                        seg.metadata.doi = None
+                    try:
+                        if enrich_metadata(seg.metadata, email=email, client=xc):
+                            hit = True
+                            cr += 1
+                            with oa_lock:
+                                oa_counts["cr_title"] += 1
+                    except Exception as e:
+                        logger.debug("Crossref enrich 失败 [{}]: {}", seg.paper_id, e)
                 if not hit and seg.metadata.arxiv_id:
                     try:
                         if enrich_from_arxiv(seg.metadata, client=xc):
@@ -131,6 +175,10 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
     cr = sum(r[0] for r in results)
     ax = sum(r[1] for r in results)
     pm = sum(r[2] for r in results)
+    if cr:
+        logger.info("  Crossref 补全：{} 篇（按 DOI 精确 {} + 按标题 {}{}）".format(
+            cr, oa_counts["cr_doi"], oa_counts["cr_title"],
+            "；URL 直取 DOI {} 篇".format(oa_counts["url_doi"]) if oa_counts["url_doi"] else ""))
     if pm:
         logger.info("  PubMed 补摘要：{} 篇（原本无摘要，避免精读空转）".format(pm))
     if openalex_title and (oa_counts["hit"] or oa_counts["unanswered"]):

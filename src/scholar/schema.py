@@ -396,10 +396,13 @@ class CloseReading(BaseModel):
     synthesis_provenance: Optional[Dict[str, Any]] = Field(
         None, description="分层汇总溯源：层/组/源块映射、每次调用的应答者与回退事实")
     # reading_depth 四态（与 AGENTS.md 逐字一致，不得有第二套定义）：
-    #   'chunked'        = manual 全部 + 开关打开后的 auto
+    #   'chunked'        = manual 全部 + book + 开关打开后的 auto
     #   'single-call'    = auto 单跳
     #   'unknown-legacy' = 仅 auto 存量条目（由回填写入）
     #   缺失 / None      = 只可能出现在 has_full_text_reading == false 的非精读条目上
+    # 无 Literal/validator（刻意）：2026-08 批次有 3 条 manual 是自由文本脏值
+    # （full / manual-full-text / full_23_pages_two_window_read），索引原样透传、
+    # 按 chunked 对待；AGENTS.md 的配方用 (chunked 或 manual 且非空) 兜住它们。
     reading_depth: Optional[str] = Field(None, description="阅读深度：single-call / chunked / unknown-legacy")
 
 

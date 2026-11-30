@@ -177,6 +177,10 @@ def main() -> int:
 
     cfg = repo_path(args.config)
     settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
+    # 覆盖说明里「筛选配置是否通过召回认证」要拿当前指纹比对认证记录
+    # （coverage.load_certification 无指纹直接判未认证），此前没接线、永远显示「尚未认证」
+    from src.scholar.workflow import filter_prompt_version
+    filter_fp = filter_prompt_version(settings)
     notes_dir = repo_path(settings.processing.notes_dir)
     index_path = notes_dir / INDEX_NAME
     db_path = notes_dir / DB_NAME
@@ -411,6 +415,7 @@ def main() -> int:
                     model=args.model, dry_run=args.dry_run,
                     force_synthesize=args.force_synthesize,
                     certification_path=repo_path("config/filter_eval/certification.json"),
+                    filter_fingerprint=filter_fp,
                 )
             except T.TopicError as e:
                 r = T.TopicResult(slug=spec.slug, status="failed", error=str(e))

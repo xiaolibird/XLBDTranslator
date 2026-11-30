@@ -1735,3 +1735,133 @@ def test_receipt_truncates_huge_broken_list(tmp_path, capsys):
 # ---------------- 台账批（2026-09-04）：元数据退化回执 / 草稿五态 ----------------
 # 上面 test_thin_metadata_predicate 等已覆盖 _print_attention；本节补 ingest_pdf 侧的状态判定，
 # 放在本文件是因为 _stub_ingest_env 在 test_pdf_ingest 里，这里用独立的最小打桩。
+
+
+def test_rebuild_month_refuses_when_sidecar_unreadable(tmp_path, monkeypatch):
+    """R2 敌意审 BLOCKER：sidecar 存在但读不出时，regen 必须拒绝本轮重建
+    （refused → 退出码非 0），而不是照常重建、把已修正的键顶回 bundle 旧元数据。"""
+    import scripts.read_pdf as RP
+    notes = tmp_path / "notes"
+    mdir = notes / "manual" / "2026-11"
+    mdir.mkdir(parents=True)
+    (notes / "科研札记_2026-11_手动精读.index.json").write_text("{ 这不是 JSON", encoding="utf-8")
+    # 一个最简单的 final bundle，让采集过得了「有 final」那一关
+    import json as _json
+    bundle = {"schema_version": 1, "status": "final", "month": "2026-11",
+              "paper_id": "x" * 32,
+              "segment": {"segment_id": 1, "paper_id": "x" * 32,
+                          "metadata": {"paper_id": "x" * 32, "title": "T"},
+                          "original_abstract": "abs"},
+              "close_reading_final": {"from_full_text": True, "source": "manual-pdf",
+                                      "sections": [{"heading": "研究问题",
+                                                    "sentences": [{"text": "t", "tag": None}]}]},
+              "cross_check_report": {"corrected": [], "added": [], "verified_count": 1}}
+    (mdir / ("x" * 16 + ".paper.json")).write_text(_json.dumps(bundle), encoding="utf-8")
+    from src.scholar.schema import ScholarSettings
+    settings = ScholarSettings()
+    settings.processing.notes_dir = str(notes)
+    r = RP._rebuild_month(notes, "2026-11", settings, sync_topics=False)
+    assert r.get("refused") is True
+    assert str(r.get("reason") or "").startswith("sidecar_unreadable")
+
+
+def test_rebuild_month_refuses_structurally_broken_sidecar(tmp_path):
+    """R1' 复审 MAJOR：可解析但结构损坏的 sidecar（合法 JSON `[]`、`{"papers": {}}`）
+    不能被当成「没有旧键」照常重建——同样拒绝。"""
+    import scripts.read_pdf as RP
+    for bad in ["[]", '{"papers": {}}', '{"papers": ["not a dict"]}']:
+        notes = tmp_path / "notes"
+        mdir = notes / "manual" / "2026-11"
+        mdir.mkdir(parents=True, exist_ok=True)
+        (notes / "科研札记_2026-11_手动精读.index.json").write_text(bad, encoding="utf-8")
+        import json as _json
+        bundle = {"schema_version": 1, "status": "final", "month": "2026-11",
+                  "paper_id": "x" * 32,
+                  "segment": {"segment_id": 1, "paper_id": "x" * 32,
+                              "metadata": {"paper_id": "x" * 32, "title": "T"},
+                              "original_abstract": "abs"},
+                  "close_reading_final": {"from_full_text": True, "source": "manual-pdf",
+                                          "sections": [{"heading": "研究问题",
+                                                        "sentences": [{"text": "t", "tag": None}]}]},
+                  "cross_check_report": {"corrected": [], "added": [], "verified_count": 1}}
+        (mdir / ("x" * 16 + ".paper.json")).write_text(_json.dumps(bundle), encoding="utf-8")
+        from src.scholar.schema import ScholarSettings
+        settings = ScholarSettings()
+        settings.processing.notes_dir = str(notes)
+        r = RP._rebuild_month(notes, "2026-11", settings, sync_topics=False)
+        assert r.get("refused") is True, bad
+        assert str(r.get("reason") or "").startswith("sidecar_unreadable"), bad
+
+
+def test_broken_sidecar_rejection_does_not_crash_index(tmp_path):
+    """终审 MAJOR-1：结构损坏的 sidecar 被拒绝后，回执路径里的 update_index
+    会再读它——build_month_entries 必须把结构非法纳入「退回 md 解析」保护，
+    不能对非 dict 行裸抛 AttributeError。"""
+    import scripts.read_pdf as RP
+    from src.scholar.notes_index import update_index
+    notes = tmp_path / "notes"
+    mdir = notes / "manual" / "2026-11"
+    mdir.mkdir(parents=True)
+    (notes / "科研札记_2026-11_手动精读.index.json").write_text(
+        '{"papers": ["not a dict"]}', encoding="utf-8")
+    import json as _json
+    bundle = {"schema_version": 1, "status": "final", "month": "2026-11",
+              "paper_id": "x" * 32,
+              "segment": {"segment_id": 1, "paper_id": "x" * 32,
+                          "metadata": {"paper_id": "x" * 32, "title": "T"},
+                          "original_abstract": "abs"},
+              "close_reading_final": {"from_full_text": True, "source": "manual-pdf",
+                                      "sections": [{"heading": "研究问题",
+                                                    "sentences": [{"text": "t", "tag": None}]}]},
+              "cross_check_report": {"corrected": [], "added": [], "verified_count": 1}}
+    (mdir / ("x" * 16 + ".paper.json")).write_text(_json.dumps(bundle), encoding="utf-8")
+    from src.scholar.schema import ScholarSettings
+    settings = ScholarSettings()
+    settings.processing.notes_dir = str(notes)
+    r = RP._rebuild_month(notes, "2026-11", settings, sync_topics=False)
+    assert r.get("refused") is True
+    # 回执路径（_report_final）会再调 update_index：不得抛异常
+    idx = update_index(notes)
+    assert isinstance(idx, dict)
+
+
+def test_sidecar_error_after_prior_write_reports_written_count(tmp_path, monkeypatch):
+    """R1' MINOR/终审：前一轮已写盘、后一轮 sidecar 变坏时，回执必须报真实写盘篇数
+    （不是固定 0），并给已写内容补索引收尾。"""
+    import scripts.read_pdf as RP
+    import json as _json
+    notes = tmp_path / "notes"
+    mdir = notes / "manual" / "2026-11"
+    mdir.mkdir(parents=True)
+
+    def _bundle(pid):
+        return {"schema_version": 1, "status": "final", "month": "2026-11", "paper_id": pid,
+                "segment": {"segment_id": 1, "paper_id": pid,
+                            "metadata": {"paper_id": pid, "title": "T"},
+                            "original_abstract": "abs"},
+                "close_reading_final": {"from_full_text": True, "source": "manual-pdf",
+                                        "sections": [{"heading": "研究问题",
+                                                      "sentences": [{"text": "t", "tag": None}]}]},
+                "cross_check_report": {"corrected": [], "added": [], "verified_count": 1}}
+    (mdir / ("x" * 16 + ".paper.json")).write_text(_json.dumps(_bundle("x" * 32)), encoding="utf-8")
+
+    state = {"n": 0}
+
+    def fake_write_notes(segments, citekeys, **kw):
+        state["n"] += 1
+        # 第一次写盘：另丢一份 bundle（触发提交前重查进入下一轮）并弄坏 sidecar
+        (mdir / ("y" * 16 + ".paper.json")).write_text(_json.dumps(_bundle("y" * 32)), encoding="utf-8")
+        (notes / "科研札记_2026-11_手动精读.index.json").write_text("[]", encoding="utf-8")
+        return {"note_path": str(notes / "n.md"), "docx_path": None, "sidecar_ok": True}
+
+    monkeypatch.setattr(RP, "_passage_embed_fn", lambda settings: None)
+    import src.scholar.notes as NT
+    monkeypatch.setattr(NT, "write_notes", fake_write_notes)
+    from src.scholar.schema import ScholarSettings
+    settings = ScholarSettings()
+    settings.processing.notes_dir = str(notes)
+    r = RP._rebuild_month(notes, "2026-11", settings, sync_topics=False)
+    assert state["n"] == 1                     # 只写盘了一轮
+    assert r.get("refused") is True
+    assert r.get("papers") == 1                # 报真实写盘篇数，不是固定 0
+    assert r.get("index") is not None          # 已写内容补了索引收尾

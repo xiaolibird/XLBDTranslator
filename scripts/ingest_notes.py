@@ -253,8 +253,10 @@ def main() -> int:
     if not segs:
         print("该窗口没有入选论文。" if not gated_empty
               else "该窗口的入选论文都还没有确认保留（待确认 / 已丢弃），本轮不入库。", file=sys.stderr)
-        # 与「无新论文」同理（_refresh_index_and_vectors 文档）：本批为空 ≠ 向量库不用动
-        if gated_empty and not (args.no_index or args.list_only or args.dry_run):
+        # 与「无新论文」同理（_refresh_index_and_vectors 文档）：本批为空 ≠ 向量库不用动。
+        # 两种空批都刷：digest 窗口零入选、入选都还没确认——索引/向量库可能因改键等
+        # 入库之外的原因变旧。曾有一版只刷 gated_empty（挡掉了零入选的空周）。
+        if not (args.no_index or args.list_only or args.dry_run):
             _refresh_index_and_vectors(settings)
         return 1
 

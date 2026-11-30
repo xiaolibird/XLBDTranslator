@@ -693,6 +693,9 @@ def _mute_enrichers(monkeypatch):
     import src.scholar.crossref as CR
     import src.scholar.academic_search as AS
     monkeypatch.setattr(CR, "enrich_metadata", lambda meta, email="", client=None: False)
+    # by-doi 路径也必须静音：带 DOI 的 segment 会先走它，不静音就会真实出网
+    monkeypatch.setattr(CR, "enrich_metadata_by_doi",
+                        lambda meta, email="", client=None: "unavailable")
     monkeypatch.setattr(AS, "enrich_from_arxiv", lambda meta, client=None: False)
     monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: None)
 
@@ -862,3 +865,124 @@ def test_gate_emptied_window_still_refreshes_index(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.sys, "argv", ["ingest", "--config", str(_r3_env(tmp_path)), "--auto"])
     assert mod.main() == 1
     assert len(calls) == 1
+
+
+# ---------------- enrich 三级顺序：URL 直取 DOI → 按 DOI 精确 → 标题兜底 ----------------
+
+def _enrich_seg(i, *, url=None, doi=None):
+    meta = PaperMetadata(paper_id="p%d" % i, title="Some Clinical Title %d" % i,
+                         authors=["A Author"], doi=doi, url=url)
+    return PaperSegment(segment_id=i, paper_id=meta.paper_id,
+                        original_abstract="abstract body", metadata=meta)
+
+
+@pytest.fixture
+def _enrich_mocks(monkeypatch):
+    """enrich_segments 的外部依赖全 mock：不发网络、不做 TS 解析。
+
+    返回一个 dict，调用方可改写 by_doi/title 的行为再跑 enrich_segments。
+    """
+    import contextlib
+    from src.scholar import crossref as CR, fulltext as FT, translation_server as TS
+    from src.scholar import academic_search as AS
+    calls = {"by_doi": [], "title": []}
+    monkeypatch.setattr(FT, "ipv4_client", lambda **k: contextlib.nullcontext())
+    monkeypatch.setattr(TS, "resolve_batch", lambda *a, **k: {})
+    monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: None)
+    monkeypatch.setattr(AS, "enrich_from_arxiv", lambda *a, **k: False)
+
+    def _by_doi(meta, email="", client=None):
+        calls["by_doi"].append(meta.doi)
+        return calls.get("by_doi_ret", "verified")
+
+    def _title(meta, email="", client=None):
+        calls["title"].append(meta.doi)
+        if not meta.doi:
+            meta.doi = "10.9999/from-title"
+        return True
+
+    monkeypatch.setattr(CR, "enrich_metadata_by_doi", _by_doi)
+    monkeypatch.setattr(CR, "enrich_metadata", _title)
+    return calls
+
+
+def test_enrich_url_doi_then_by_doi_skips_title(_enrich_mocks):
+    """URL 自带 DOI：直取（真函数）→ by_doi 命中 → 不再做标题检索。"""
+    seg = _enrich_seg(1, url="https://link.springer.com/article/10.1186/s12882-026-05534-4")
+    cr, ax, ts = ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert cr == 1
+    assert seg.metadata.doi == "10.1186/s12882-026-05534-4"
+    assert _enrich_mocks["by_doi"] == ["10.1186/s12882-026-05534-4"]
+    assert _enrich_mocks["title"] == []          # 精确命中就不再走标题
+
+
+def test_enrich_url_doi_unproven_is_reverted_before_title(_enrich_mocks):
+    """URL 直取的 DOI 被判定标题明确不符（mismatch）：清掉再走标题检索，
+    不把可疑 DOI 焊进身份键。404/网络故障走另外两条保留分支（见下）。"""
+    _enrich_mocks["by_doi_ret"] = "mismatch"
+    seg = _enrich_seg(2, url="https://journals.sagepub.com/doi/full/10.1177/20503121261510268")
+    cr, ax, ts = ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert cr == 1
+    assert _enrich_mocks["by_doi"] == ["10.1177/20503121261510268"]
+    assert _enrich_mocks["title"] == [None]      # 进标题路径时 DOI 已被清掉
+    assert seg.metadata.doi == "10.9999/from-title"
+
+
+def test_enrich_url_doi_404_is_kept(_enrich_mocks):
+    """Crossref 404（DataCite 等合法非 Crossref DOI）：URL DOI 保留，走标题补字段。
+    R1 敌意审 MAJOR：404 不是可疑证据。"""
+    _enrich_mocks["by_doi_ret"] = "not_found"
+    seg = _enrich_seg(4, url="https://doi.org/10.1234/datacite-work")
+    ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert _enrich_mocks["by_doi"] == ["10.1234/datacite-work"]
+    assert _enrich_mocks["title"] == ["10.1234/datacite-work"]   # DOI 带进标题路径
+    assert seg.metadata.doi == "10.1234/datacite-work"           # 未被清掉
+
+
+def test_enrich_url_doi_network_failure_is_kept(_enrich_mocks):
+    """网络/429 耗尽：DOI 保留（线路故障不是可疑证据）。"""
+    _enrich_mocks["by_doi_ret"] = "unavailable"
+    seg = _enrich_seg(5, url="https://link.springer.com/article/10.1007/s10618-020-00724-6")
+    ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert seg.metadata.doi == "10.1007/s10618-020-00724-6"
+
+
+def test_enrich_existing_doi_survives_by_doi_miss(_enrich_mocks):
+    """既有 DOI（feed/TS 给的）by_doi 未命中：保留不清，走标题检索补字段。"""
+    _enrich_mocks["by_doi_ret"] = "unavailable"
+    seg = _enrich_seg(3, doi="10.9999/preexisting")
+    ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert _enrich_mocks["by_doi"] == ["10.9999/preexisting"]
+    assert _enrich_mocks["title"] == ["10.9999/preexisting"]
+    assert seg.metadata.doi == "10.9999/preexisting"
+
+
+def test_zero_intake_window_also_refreshes_index(tmp_path, monkeypatch):
+    """R1 敌意审：digest 窗口**零入选**（不是闸门挂起）的空批也必须刷索引+向量库。
+    此前 `if gated_empty and …` 把这条路排除了——向量库要等 watcher 或下周。"""
+    mod, calls = _cli_with_spy(tmp_path, monkeypatch, [])     # 窗口里一篇入选都没有
+    monkeypatch.delenv("SCHOLAR_NO_CONFIRM", raising=False)
+    monkeypatch.setattr(mod.sys, "argv",
+                        ["ingest", "--config", str(_r3_env(tmp_path)), "--auto", "--no-confirm"])
+    rc = mod.main()
+    assert rc == 1                       # 空窗退出码语义不变
+    assert len(calls) == 1               # 但索引+向量同步照跑
+
+
+def test_enrich_url_doi_mismatch_then_title_failure_stays_none(_enrich_mocks, monkeypatch):
+    """mismatch 清除 URL DOI 后，标题检索也失败：DOI 保持 None（不复活）。"""
+    from src.scholar import crossref as CR
+    _enrich_mocks["by_doi_ret"] = "mismatch"
+    # 标题路径这次真的失败（不给新 DOI、返回 False）
+    monkeypatch.setattr(CR, "enrich_metadata", lambda meta, email="", client=None: False)
+    seg = _enrich_seg(6, url="https://journals.sagepub.com/doi/full/10.1177/20503121261510268")
+    ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert seg.metadata.doi is None
+
+
+def test_enrich_existing_doi_mismatch_not_cleared(_enrich_mocks):
+    """既有非 URL DOI 在 mismatch 时不清（只有 URL 直取的候选才可被清除）。"""
+    _enrich_mocks["by_doi_ret"] = "mismatch"
+    seg = _enrich_seg(7, doi="10.9999/preexisting")
+    ING.enrich_segments([seg], "x@y.z", ts_url="")
+    assert seg.metadata.doi == "10.9999/preexisting"

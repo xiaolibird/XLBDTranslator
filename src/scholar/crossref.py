@@ -10,6 +10,8 @@ Scholar 邮件解析出的作者常把标题片段混入作者列表，且普遍
 """
 import html
 import re
+import threading
+import time
 from datetime import date
 from typing import List, Dict, Any, Optional
 
@@ -25,6 +27,68 @@ CROSSREF_API = "https://api.crossref.org/works"
 # 门槛取高：正确匹配的标题相似度≈1.0，错配普遍≤0.3，鸿沟极大。
 # 宁可漏增强（保留原始元数据）也绝不用错误论文覆盖（污染文献库比脏作者更糟）。
 _TITLE_MATCH_THRESHOLD = 0.85
+
+# ---- 进程级节流 + 瞬态重试（2026-11-30）-------------------------------------
+# Crossref 公共池限额（实测响应头）：x-rate-limit-limit: 1 / x-rate-limit-interval: 1s /
+# x-concurrency-limit: 1。旧实现对 api.crossref.org 的请求由 enrich_segments 的 4 个
+# worker 背靠背发出、失败即弃，当天周批 41 次请求 21 次被 429，5 篇因此缺 DOI、
+# 1 篇被按标题的兜底检索错配成 figshare 数据集 DOI（身份键与全文抓取一路错下去）。
+# 现在全部 Crossref 调用（lookup / by_doi）满足两条限额：请求级串行 + 最小间隔；
+# 41 篇的周批约多花 45 s，换「不丢元数据、不靠错配兜底」。间隔取 1.1s 略高于
+# 公共池 1 req/s（mailto 礼貌池更宽，但按最保守口径走，正确性优先）。
+# 串行的实现要点（R1 敌意审 BLOCKER）：只在「启动间隔」上加锁不够——请求在锁外发出，
+# 慢请求（单请求超时 30 s）期间下一个 worker 照样并发。故另用 _CR_REQUEST_LOCK 把
+# 「节流等待 + client.get()」整个包进锁里，响应返回/异常后才释放；退避睡眠放在请求
+# 锁外，免得无谓阻塞其它 worker。_CR_LOCK 只管 _CR_LAST 的读写，不与请求锁嵌套。
+_CR_MIN_INTERVAL = 1.1
+_CR_LOCK = threading.Lock()          # _CR_LAST 的读写锁（不嵌进请求锁）
+_CR_REQUEST_LOCK = threading.Lock()  # 请求级串行：pace+get 同锁
+_CR_LAST = [0.0]
+_SLEEP_FN = time.sleep            # 测试可替换（fake clock）
+_NOW_FN = time.monotonic
+_CR_ATTEMPTS = 3                  # 429/5xx/网络瞬态的退避重试次数
+_CR_BACKOFF = 2.0                 # 首次退避秒数，指数递增
+_CR_TRANSIENT = {429, 500, 502, 503, 504}
+
+
+def _cr_pace() -> None:
+    """进程级节流：距上次请求不足最小间隔就等到够。"""
+    with _CR_LOCK:
+        wait = _CR_LAST[0] + _CR_MIN_INTERVAL - _NOW_FN()
+        if wait > 0:
+            _SLEEP_FN(wait)
+        _CR_LAST[0] = _NOW_FN()
+
+
+def _cr_get(client: httpx.Client, url: str, params: Dict[str, Any]) -> httpx.Response:
+    """请求锁内「节流 + GET」（并发 1），锁外做 429/5xx/网络瞬态的退避重试。
+    重试用尽后把响应/异常原样交给调用方（raise_for_status 与「失败即弃」的既有语义
+    保持在调用方，行为形状不变）。"""
+    resp = None
+    for i in range(_CR_ATTEMPTS):
+        err = None
+        with _CR_REQUEST_LOCK:
+            _cr_pace()
+            try:
+                resp = client.get(url, params=params)
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                resp = None
+                err = e
+        # 锁外：退避/判定。请求已结束（或已异常），其它 worker 可以放行。
+        if err is not None:
+            if i >= _CR_ATTEMPTS - 1:
+                raise err
+            logger.warning("  Crossref 网络瞬态（{}），退避重试 {}/{}: {}".format(
+                type(err).__name__, i + 1, _CR_ATTEMPTS - 1, url.split("/works")[0]))
+            _SLEEP_FN(_CR_BACKOFF * (2 ** i))
+            continue
+        if resp.status_code in _CR_TRANSIENT and i < _CR_ATTEMPTS - 1:
+            logger.warning("  Crossref HTTP {}，退避重试 {}/{}: {}".format(
+                resp.status_code, i + 1, _CR_ATTEMPTS - 1, url.split("/works")[0]))
+            _SLEEP_FN(_CR_BACKOFF * (2 ** i))
+            continue
+        return resp
+    return resp  # 用尽后原样交回（429 会经 raise_for_status 走既有 warning 分支）
 
 
 def _norm_title(t: str) -> str:
@@ -142,7 +206,7 @@ def crossref_lookup(
         params = {"query.bibliographic": title, "rows": rows}
         if email:
             params["mailto"] = email
-        resp = c.get(CROSSREF_API, params=params)
+        resp = _cr_get(c, CROSSREF_API, params)
         resp.raise_for_status()
         items = (resp.json().get("message") or {}).get("items") or []
         return best_match(items, title)
@@ -162,11 +226,19 @@ def crossref_by_doi(
     email: str = "",
     client: Optional[httpx.Client] = None,
     timeout: float = 15.0,
+    status_out: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """按 DOI 直查 Crossref（works/{doi}），返回规范元数据 dict；404/异常返回 None（不抛出）。
+    """按 DOI 直查 Crossref（works/{doi}），返回规范元数据 dict；失败返回 None（不抛出）。
 
     DOI 是精确标识，无需标题相似度门槛（与 crossref_lookup 的按标题模糊检索不同）。
+    `status_out`（可选）回写失败原因："ok" / "not_found"（404）/ "error"（网络、5xx、
+    429 重试用尽）。调用方必须区分这两类失败：404 只说明该 DOI 不在 Crossref
+    （DataCite 等注册机构的合法 DOI 即如此），"error" 只说明线路有问题——
+    都不是「DOI 可疑」的证据（R1 敌意审 MAJOR）。
+    DOI 作为 URL path 段要转义：suffix 合法地含 ? # 等字符（DOI 规范允许），
+    直接拼接会被当成查询/片段截断。
     """
+    from urllib.parse import quote
     doi = (doi or "").strip().replace("https://doi.org/", "").strip("/")
     if not doi:
         return None
@@ -174,13 +246,19 @@ def crossref_by_doi(
     c = client or ipv4_client(timeout=timeout)
     try:
         params = {"mailto": email} if email else {}
-        resp = c.get("{}/{}".format(CROSSREF_API, doi), params=params)
+        resp = _cr_get(c, "{}/{}".format(CROSSREF_API, quote(doi, safe="/")), params)
         if resp.status_code == 404:
+            if status_out is not None:
+                status_out["status"] = "not_found"
             return None
         resp.raise_for_status()
         item = (resp.json() or {}).get("message")
+        if status_out is not None:
+            status_out["status"] = "ok"
         return parse_crossref_work(item) if item else None
     except Exception as e:
+        if status_out is not None:
+            status_out["status"] = "error"
         logger.warning("  ⚠️ Crossref DOI 直查失败（{}）: {}".format(doi, e))
         return None
     finally:
@@ -191,19 +269,12 @@ def crossref_by_doi(
                 pass
 
 
-def enrich_metadata(
-    meta: PaperMetadata,
-    email: str = "",
-    client: Optional[httpx.Client] = None,
-) -> bool:
-    """用 Crossref 规范元数据就地覆盖 meta 的脏/缺字段。返回是否命中增强。
+def _apply_hit(meta: PaperMetadata, hit: Dict[str, Any]) -> None:
+    """用 Crossref 规范元数据就地覆盖 meta 的脏/缺字段（enrich_metadata 系列共用）。
 
     覆盖：authors（规范作者）、doi、journal、volume、issue、pages、publication_date。
     仅在 Crossref 有值时覆盖，避免用空值抹掉已有信息。
     """
-    hit = crossref_lookup(meta.title, email=email, client=client)
-    if not hit:
-        return False
     if hit.get("authors"):
         meta.authors = hit["authors"]
     if hit.get("doi") and not meta.doi:
@@ -218,4 +289,79 @@ def enrich_metadata(
         meta.pages = hit["pages"]
     if hit.get("publication_date") and not meta.publication_date:
         meta.publication_date = hit["publication_date"]
+
+
+def enrich_metadata(
+    meta: PaperMetadata,
+    email: str = "",
+    client: Optional[httpx.Client] = None,
+) -> bool:
+    """按标题查 Crossref 并用规范元数据就地覆盖脏/缺字段。返回是否命中增强。"""
+    hit = crossref_lookup(meta.title, email=email, client=client)
+    if not hit:
+        return False
+    _apply_hit(meta, hit)
     return True
+
+
+def _titles_consistent(local: str, remote: str,
+                        threshold: float = _TITLE_MATCH_THRESHOLD) -> bool:
+    """by-doi 护栏的判据：Jaccard 达标，或一侧标题是另一侧的**前缀**。
+
+    邮件解析的标题常在 100 字符处截断（「…assessment by intensive care physici」），
+    与 Crossref 全文标题的 token Jaccard 只有 0.7x——DOI 本就是精确标识，护栏的职责
+    只是挡「DOI 指向完全不同的作品」（URL 里抠出的 DOI 截断/错配），不是重做一遍
+    标题检索；前缀关系（归一化后、短侧 ≥ 20 字符防巧合）即视为同一篇。
+    任一侧为空 = 无从判，放行（调用方拿不到更硬的证据）。
+    归一化用 Unicode 感知的字母数字保留（与 _citekey_utils._norm_title 同法）：
+    只保留 [a-z0-9] 会把两个完全不同的中文标题同时抹成空串而放行——非空冲突证据
+    被主动抹掉（R1 敌意审 MINOR）。
+    """
+    a = "".join(ch for ch in (local or "").lower() if ch.isalnum())
+    b = "".join(ch for ch in (remote or "").lower() if ch.isalnum())
+    if not (local or "").strip() or not (remote or "").strip():
+        return True                     # 原始标题为空：无从判
+    if not a or not b:
+        return False                    # 非空但归一化后不可比（如纯标点）：保守拒绝
+    if title_similarity(local, remote) >= threshold:
+        return True
+    if a == b:
+        return True                     # 归一后逐字相同：同文（中文标题 Jaccard 为 0 也兜住）
+    # 前缀判据的短侧长度分档：ASCII 标题 ≥20 字符防巧合；含 CJK 的标题 ≥10 字即足够长
+    # （中文 12 字的「缺失机制的可识别性研究」这类截断前缀不该被英文阈值误拒）。
+    has_cjk = any("一" <= ch <= "鿿" for ch in a + b)
+    return min(len(a), len(b)) >= (10 if has_cjk else 20) and (a.startswith(b) or b.startswith(a))
+
+
+def enrich_metadata_by_doi(
+    meta: PaperMetadata,
+    email: str = "",
+    client: Optional[httpx.Client] = None,
+) -> str:
+    """按 meta.doi 精确查 Crossref（works/{doi}），就地覆盖规范字段；返回四态之一：
+
+    - "verified"   命中且标题护栏通过，字段已覆盖。
+    - "mismatch"   命中但 DOI 指向的论文与本地标题明确不符（可疑 DOI）。
+    - "not_found"  Crossref 404——该 DOI 不在 Crossref（DataCite 等注册机构的合法
+                   DOI 即如此），**不是**可疑证据。
+    - "unavailable" 网络/5xx/429 重试用尽——线路问题，**不是**可疑证据。
+    后三态都不改 meta 的任何字段（DOI 也不清）；是否回退、是否清除由调用方按态决定
+    （enrich 侧：只有 mismatch 才移出 URL 直取的可疑 DOI；not_found/unavailable
+    一律保留，R1 敌意审 MAJOR）。
+    """
+    doi = (meta.doi or "").strip()
+    if not doi:
+        return "unavailable"
+    status: Dict[str, str] = {}
+    hit = crossref_by_doi(doi, email=email, client=client, status_out=status)
+    if not hit:
+        return "not_found" if status.get("status") == "not_found" else "unavailable"
+    local_title = (meta.title or "").strip()
+    remote_title = (hit.get("title") or "").strip()
+    if not _titles_consistent(local_title, remote_title):
+        logger.warning(
+            "  ⚠️ DOI {} 指向论文的标题与本地不符（{}… vs {}…），不采用，回退标题检索".format(
+                doi, local_title[:30], remote_title[:30]))
+        return "mismatch"
+    _apply_hit(meta, hit)
+    return "verified"

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """派生物新鲜度检查（freshness）：把「忘了同步派生物」从靠记忆变成会报警。
 
-纯计算、不联网、不花钱。四个子项，各自比对「派生物记录的源版本戳」与「源的当前
+纯计算、不联网、不花钱。五个子项，各自比对「派生物记录的源版本戳」与「源的当前
 版本戳」：
 
   embed  向量库 embeddings.sqlite3 的 meta.source_generated_at vs 索引 generated_at

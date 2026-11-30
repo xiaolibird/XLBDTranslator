@@ -830,12 +830,9 @@ class ScholarEmailParser:
         return None
     
     def _extract_doi_from_url(self, url: str) -> Optional[str]:
-        """从 URL 中提取 DOI"""
-        if url and 'doi.org' in url:
-            parsed = urlparse(url)
-            if parsed.path:
-                return parsed.path.lstrip('/')
-        return None
+        """从 URL 中提取 DOI（doi.org 短链 + 已知出版商形态；规则与回验见 doi_from_url 模块）"""
+        from .doi_from_url import doi_from_url
+        return doi_from_url(url)
     
     def reset_counter(self):
         """重置片段计数器"""

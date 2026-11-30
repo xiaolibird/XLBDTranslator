@@ -24,6 +24,7 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
+from typing import Optional, Tuple
 
 try:                                    # Windows 无 fcntl：锁降级为不加锁（见 _RebuildLock）
     import fcntl
@@ -357,22 +358,14 @@ def _home_pdfs_best_effort(notes_dir: Path, month: str, reading_dir: str = "") -
         print("   ⚠️ PDF 归位步骤异常（不影响归档）: {}: {}".format(type(e).__name__, e))
 
 
-def _reuse_citekeys(notes_dir: Path, month: str, segments) -> dict:
-    """按 dedup_key 沿用上一轮 sidecar 里的 citekey，返回 {paper_id: citekey|None}。
+def _reuse_citekeys(notes_dir: Path, month: str, segments) -> Tuple[dict, Optional[str]]:
+    """按 dedup_key 沿用上一轮 sidecar 里的 citekey。
 
-    为什么必须沿用：finalize/regen 是**整月重建**，此前 citekeys 全传 None，
-    write_notes 会对每篇现算 `_fallback_citekey(metadata)`。于是任何在札记侧做过的
-    改键（如 audit_citekeys_vs_pmlr.py 按 PMLR 官方 slug 修正复姓/年份，实测 22 篇）
-    都会在下一次 regen 被 bundle 里的旧元数据顶回去——bundle 里根本没有 citekey 字段，
-    它不是身份、只是每次现算的派生量。沿用的锚点用 dedup_key（doi/arxiv/场地 id/标题），
-    与索引侧同一套键梯，故 bundle 元数据变动不影响匹配。
-
-    两侧撞键都拒绝沿用（宁可退回 fallback 让 used 集合去消歧，也不能让两篇共用一个键）：
-      - 旧 sidecar 里同一 dedup_key 出现多次（历史撞键态）；
-      - **本批 segments 里同一 dedup_key 出现多次**（同 DOI 的 PDF 改标题重 ingest
-        会产出两个 paper_id、两份 bundle）。此时若都命中映射就会拿到同一个显式键，
-        而 write_notes 对显式键不做查重（notes.py 的消歧循环只处理 None），
-        结果是一份 md 里两篇同 citekey —— 静默撞键。
+    返回 `(mapping, error)`：mapping = {paper_id: citekey|None}；error = None 表示
+    sidecar 不存在（首月，正常）或读取成功，否则是**读取失败**的描述。
+    调用方（_rebuild_month）必须在写盘前检查 error：存在即**拒绝本轮重建**
+    （refused → 退出码非 0）。此前读失败只 log/notify 后照常重建，于是旧键被顶回
+    而命令 exit 0——自动权限模式的 agent 会把「键已被顶回」当成功（R2 敌意审 BLOCKER）。
     """
     from src.scholar._citekey_utils import recompute_entry_key
     from src.scholar.ingest import dedup_key as seg_dedup_key
@@ -380,23 +373,32 @@ def _reuse_citekeys(notes_dir: Path, month: str, segments) -> dict:
     out = {seg.paper_id: None for seg in segments}
     sidecar = notes_dir / "科研札记_{}_手动精读.index.json".format(month)
     if not sidecar.exists():
-        return out
+        return out, None
     try:
-        rows = (json.loads(sidecar.read_text(encoding="utf-8")) or {}).get("papers") or []
-    except Exception as e:                      # 坏 sidecar 不该挡住重建
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        # 结构校验（R1' 复审 MAJOR）：可解析但结构损坏的 sidecar 同样必须拒绝——
+        # 合法 JSON `[]` 被 `or {}` 吞成空 dict、`{"papers": {}}` 让 rows 变空，
+        # 都会被当成「没有旧键」而照常重算顶回。根必须 dict、papers 必须 list、
+        # 每行必须 dict；任一不符即视为 sidecar_unreadable。
+        if not isinstance(raw, dict) or not isinstance(raw.get("papers"), list):
+            raise ValueError("sidecar 结构非法（根须为 dict 且 papers 须为 list）")
+        rows = raw["papers"]
+        if any(not isinstance(r, dict) for r in rows):
+            raise ValueError("sidecar 的 papers 里有非 dict 行")
+    except Exception as e:
         # 代价必须可见：不沿用 = 札记侧已修正的键（audit_citekeys_vs_pmlr 实测 22 篇）
         # 在这一轮 regen 被 bundle 里的旧元数据顶回，而 citekey 是 all_references /
         # vault / 已发出的 [@key] 引用的身份锚。warning 在自动权限模式的 agent 会话里
         # 看不见（同 _sync_embedding_best_effort 的论证），故走 notify。
-        logger.error("  ⛔ 读 sidecar 失败，本次**不沿用 citekey**（本月键将被重算，"
-                     "已在札记侧修正过的键会被顶回）（{}）: {}".format(sidecar.name, e))
+        logger.error("  ⛔ 读 sidecar 失败，本月重建被拒绝（继续会把已修正的键顶回旧键）"
+                     "（{}）: {}".format(sidecar.name, e))
         try:
             from src.utils.notify import notify
             notify("Scholar 手动精读",
-                   "sidecar 读失败，{} 月 citekey 不沿用、将被重算：{}".format(month, str(e)[:120]))
+                   "{} 月 sidecar 读失败，重建已拒绝（防键被顶回）：{}".format(month, str(e)[:120]))
         except Exception:                        # notify 失败不该挡住重建
             pass
-        return out
+        return out, "sidecar_unreadable: {}".format(e)
 
     prev: dict = {}
     for r in rows:
@@ -420,7 +422,7 @@ def _reuse_citekeys(notes_dir: Path, month: str, segments) -> dict:
             reused += 1
     if reused:
         logger.info("  沿用上一轮 citekey {} 篇（按 dedup_key 匹配）".format(reused))
-    return out
+    return out, None
 
 
 def _archived_keys(notes_dir: Path, month: str):
@@ -835,7 +837,22 @@ def _rebuild_month(notes_dir: Path, month: str, settings,
                                      .format(len(broken) + len(skipped)))
                         break
 
-            citekeys = _reuse_citekeys(notes_dir, month, segments)
+            citekeys, citekey_err = _reuse_citekeys(notes_dir, month, segments)
+            if citekey_err:
+                # sidecar 存在但读不出：继续重建会把札记侧已修正的键顶回 bundle 旧元数据，
+                # 且退出码若是 0，自动权限模式的 agent 会把「键已顶回」当成功。
+                # 宁可整月不动（refused → 非 0），修好 sidecar 后重跑即可。
+                # R1' 复审 MINOR：若此前某一轮已写盘，papers 必须报真实写盘篇数
+                # （不是固定 0），并给已写内容补索引收尾——「整月未改动」只覆盖从未
+                # 写盘的情形。
+                vs, vb = verified if verified else ([], [])
+                out = {"month": month, "papers": written_papers, "refused": True,
+                       "reason": citekey_err, "skipped_drafts": vs, "broken_bundles": vb}
+                if written_papers:
+                    idx = update_index(notes_dir)
+                    write_outputs(idx, notes_dir)
+                    out["index"] = idx
+                return out
             res = write_notes(
                 segments, citekeys, out_dir=notes_dir, pdf_paths=_bundle_pdf_paths(mdir),
                 embed_fn=_passage_embed_fn(settings),
@@ -1109,6 +1126,18 @@ def _report_final(r, notes_dir):
         print("⛔ 手动精读归档 · {}：**整月未改动**（{}）".format(r["month"], why))
         print("   → 数据没丢：bundle 都在 manual/{}/ 下。等对方结束后重跑 regen 即可".format(
             r["month"]))
+    elif r.get("refused") and str(r.get("reason") or "").startswith("sidecar_unreadable"):
+        # sidecar 读不出：继续重建会把已修正的 citekey 顶回 bundle 旧元数据
+        if r.get("papers"):
+            # 此前某一轮已写盘：不能说「整月未改动」
+            print("⛔ 手动精读归档 · {}：sidecar 读不出，本轮拒绝重建；此前已写入 {} 篇（已刷索引）"
+                  .format(r["month"], r["papers"]))
+        else:
+            print("⛔ 手动精读归档 · {}：**整月未改动**（本月 sidecar 读不出，继续会把已修正的键顶回）"
+                  .format(r["month"]))
+        print("   → {}".format(r.get("reason")))
+        print("   → 修好 科研札记_{}_手动精读.index.json 后重跑即可（bundle 都在盘上，数据没丢）"
+              .format(r["month"]))
     elif r.get("refused"):
         print("⛔ 手动精读归档 · {}：**整月未改动**（本轮重建会净删除 {} 篇已归档论文）".format(
             r["month"], len(r.get("removed_keys") or [])))

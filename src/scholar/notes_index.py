@@ -7,7 +7,8 @@
   - sidecar `{slug}.index.json`（write_notes 顺手写出，无损：含 arxiv_id/priority_score 等）——优先；
   - 存量札记无 sidecar 时解析 md（行首锚定正则）+ references.json（CSL-JSON）合并。
 
-去重与 scripts/backfill_notes.py 同源同规则（doi: > arxiv: > title: 规范化，最早月优先）；
+去重与 scripts/backfill_notes.py 同源同规则（doi: > arxiv: > isbn:(书/章) > 场地原生 id >
+title: 规范化，最早月优先；权威实现见 _citekey_utils.dedup_key_fields）；
 本模块即权威实现，backfill delegate 到这里。重复条目不删除，标 `duplicate_of` 供消费方过滤。
 
 判重三层（_global_pass，并查集成簇保传递性）：精确身份键 → dedup_overrides.json 人工确认对
@@ -36,9 +37,11 @@ from ..utils.logger import get_logger
 logger = get_logger(__name__)
 
 # v4：条目加阅读深度量尺 fulltext_chars / fulltext_chars_raw / fulltext_truncated / reading_depth。
-# reading_depth 四态（与 AGENTS.md 逐字一致）：'chunked' = manual 全部 + 开关打开后的 auto；
-# 'single-call' = auto 单跳；'unknown-legacy' = 仅 auto 存量条目（由回填写入）；
-# 键缺失或 null 只可能出现在 has_full_text_reading == false 的非精读条目上。
+# reading_depth 四态（权威定义见 schema.py 与 AGENTS.md，二者同步）：'chunked' = manual 全部
+# + book + 开关打开后的 auto；'single-call' = auto 单跳；'unknown-legacy' = 仅 auto 存量
+# 条目（由回填写入）；键缺失或 null 只可能出现在 has_full_text_reading == false 的非精读
+# 条目上。manual 有 3 条 2026-08 自由文本脏值（full / manual-full-text / …），原样透传、
+# 按 chunked 对待（schema 无取值校验，刻意）。
 # fulltext_truncated：缺失 = 未知，false = 确认未截断——下游禁止把「缺失」当作「未截断」。
 # 2026-09-05 起成因拆开（全部可选、缺失 = 未知，故 SCHEMA_VERSION 不动）：
 #   fulltext_truncated_by_total_cap  过了单页上限之后仍长于 max_chars（丢的是尾部；抬上限/两轮读有用）
@@ -397,6 +400,14 @@ def build_month_entries(month: str, md_path: Path,
     if sidecar_path and Path(sidecar_path).exists():
         try:
             data = json.loads(Path(sidecar_path).read_text(encoding="utf-8"))
+            # 结构校验与 _reuse_citekeys 同源：根非 dict / papers 非 list / 行非 dict
+            # 一律视为坏 sidecar，退回 md 解析——否则 entries 非空后对字符串行调
+            # e.get("citekey") 会在下游裸抛 AttributeError（终审 MAJOR-1：拒绝路径
+            # 与已写盘的索引收尾都会再读这份坏 sidecar）。
+            if not isinstance(data, dict) or not isinstance(data.get("papers"), list):
+                raise ValueError("sidecar 结构非法（根须为 dict 且 papers 须为 list）")
+            if any(not isinstance(e, dict) for e in data["papers"]):
+                raise ValueError("sidecar 的 papers 里有非 dict 行")
             entries = list(data.get("papers", []))
             source = "sidecar"
         except Exception as e:

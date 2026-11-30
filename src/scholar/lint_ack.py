@@ -622,10 +622,13 @@ def _must_do_line(retraction: RetractionScan, rendered_fresh: bool,
 
     当前唯一的硬信号是撤稿（也是唯一让退出码非零的一项）。陈旧/缺口/对撞都是"值得看
     一眼"，放进来会立刻让这一行退化成第二份全量清单。结转来的撤稿命中**照样要报**：
-    本轮没复查不等于那篇论文已经被移出库了。
+    本轮没复查不等于那篇论文已经被移出库了。本轮真跑时**只数未处置**（unhandled）——
+    已打 ⚑ 的命中会完整列在撤稿节里，但不是待办，与 n_retracted/退出码同口径；
+    曾有一版把 hits（含已标记）也计进来，实测报告顶部写着「撤稿 2 篇」而两条都已
+    处置、真实待办为 0，把人引去重看已了结的事。
     """
     if rendered_fresh:
-        n = len(retraction.hits)
+        n = len(retraction.unhandled)
         return "撤稿 {} 篇".format(n) if n else "无"
     if isinstance(carried_n, int) and carried_n > 0:
         return "撤稿 {} 篇（结转自 {}，**本轮未复查**，未确认已处置）".format(
