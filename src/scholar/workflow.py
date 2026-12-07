@@ -263,6 +263,9 @@ class ScholarWorkflow:
             # Step 2.5: 白名单过滤（LLM 相关性裁决或关键词匹配）
             self._step_filter_papers()
 
+            # Step 2.6: 已在库标注（跨周重复推送 → ♻️ 徽标 + Top 5 让位）
+            self._flag_in_library()
+
             # Step 3: 批量处理（翻译和摘要）
             if self.settings.processing.translate_abstracts or self.settings.processing.generate_summary:
                 self._step_process_papers()
@@ -528,6 +531,51 @@ class ScholarWorkflow:
         logger.info("白名单裁决完成: {} -> {} 篇（排除 {} 篇，累计排除 {} 篇）".format(
             before, len(self.segments), before - len(self.segments), len(self.excluded)
         ))
+
+    def _flag_in_library(self):
+        """Step 2.6: 跨周重复推送的确定性标注（只影响呈现，不改裁决、不拦入库）。
+
+        Alert 对已入库论文的重复推送每周都发生（Scholar/出版社臂），digest 的 seen
+        去重只管单次运行。LLM 裁决层设计上靠 RAG 自命中判「与已收文献重复 → MAYBE」，
+        但会漏（2026-12-07 实测：dan2027 重推仍判 INCLUDE 0.71、占 Top 5 第三位）。
+        这里拿 literature_index 做确定性兜底：dedup_key 命中或规范标题全等即标
+        ``in_library = 库内 citekey``，digest md 打 ♻️ 徽标、Top 5 让位。
+
+        标题表刻意只收规范长度 ≥24 的标题：本库实测存在解析截断的残标题
+        （"Healthcare Analytics" 规范长 19、"ICU ADMISSION PREDICTION" 规范长 22），
+        短标题全等极易把两篇不同论文连起来；真实论文标题几乎都远长于此。误标的
+        代价只是让出 Top 5 一个展示位，入库防线仍在确认闸门（按 dedup_key，含
+        Crossref 补 DOI 后的第二轮），不在这层。
+        """
+        from .notes_index import INDEX_JSON, load_index_file
+        from .ingest import dedup_key
+
+        idx_path = Path(self.settings.processing.notes_dir) / INDEX_JSON
+        data, err = load_index_file(idx_path)
+        if err:
+            # 库不存在（首次运行/新环境）不是错误：没有「已在库」可标
+            logger.info("  ♻️ 跳过已在库标注：{}".format(err.splitlines()[0]))
+            return
+        key2ck: Dict[str, str] = {}
+        title2ck: Dict[str, str] = {}
+        for e in data.get("papers", []):
+            ck = e.get("citekey")
+            if not ck:
+                continue
+            if e.get("dedup_key"):
+                key2ck.setdefault(e["dedup_key"], ck)
+            t = _norm_title(e.get("title"))
+            if len(t) >= 24:
+                title2ck.setdefault(t, ck)
+        flagged = 0
+        for seg in self.segments:
+            ck = key2ck.get(dedup_key(seg.metadata)) \
+                or title2ck.get(_norm_title(seg.metadata.title))
+            if ck:
+                seg.in_library = ck
+                flagged += 1
+        if flagged:
+            logger.info("  ♻️ {} 篇已在库（跨周重复推送）：已标徽标并让出 Top 5".format(flagged))
 
     def _filter_by_whitelist(self, papers: List[PaperSegment], stage: str) -> List[PaperSegment]:
         """关键词白名单过滤，为每篇论文产出裁决记录。
@@ -1734,6 +1782,7 @@ __PAPERS_JSON__
                            if self.date_range else None),
             'total_emails': len(self.processed_emails),
             'total_papers': len(self.segments),
+            'in_library_count': sum(1 for s in self.segments if s.in_library),
             'processed_papers': sum(1 for s in self.segments if s.is_processed),
             'failed_papers': sum(1 for s in self.segments if s.status == DigestStatus.FAILED),
             'fields_distribution': output.fields_distribution,

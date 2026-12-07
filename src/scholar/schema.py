@@ -180,6 +180,12 @@ class PaperSegment(BaseModel):
     # 过滤裁决（三态 decision/bucket/flags/role/confidence 随论文进入输出，用于分节与排序）
     filter_decision: Optional["FilterDecision"] = Field(None, description="该论文的过滤裁决记录")
 
+    # 跨周重复推送标记：Alert 会在论文入库后数周内反复推送同一篇，而 digest 的 seen
+    # 去重只管单次运行。Step 2.6 用 literature_index 确定性比对（dedup_key 或规范标题
+    # 全等）命中即填库内 citekey，md 打 ♻️ 徽标并让出 Top 5。只影响呈现，不改裁决、
+    # 不拦入库（那是确认闸门按 dedup_key 的职责）。None = 新论文。
+    in_library: Optional[str] = Field(None, description="已在札记库时的库内 citekey（跨周重复推送标记；None=新论文）")
+
     # 全文精读（从正文归纳，句级三色联想标记；仅对高优先级 top-N 生成）
     close_reading: Optional["CloseReading"] = Field(None, description="全文精读结果（结构化+句级标记）")
 
@@ -565,6 +571,8 @@ class DigestOutput(BaseModel):
             title_line = "### {}. {}".format(i, meta.title)
             lines.append(title_line)
             lines.append("")
+            if seg.in_library:
+                lines.append("**状态**: ♻️ 已在库 [@{}]（跨周重复推送，非新论文）".format(seg.in_library))
             if badge:
                 lines.append("**裁决**: {}".format(badge))
             if fd and fd.one_line:

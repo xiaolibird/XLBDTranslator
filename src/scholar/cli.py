@@ -242,9 +242,13 @@ def run_digest(args, settings):
     # 显示优先级最高的 5 篇论文
     if output.segments:
         logger.info("\n🔥 本次 Top 5 论文 (按优先级排序):")
-        # 确保 workflow 已经排过序了
+        # 确保 workflow 已经排过序了；已在库的跨周重复推送（♻️）不占 Top 5 名额
         sorted_papers = sorted(output.segments, key=lambda x: x.priority_score, reverse=True)
-        for i, seg in enumerate(sorted_papers[:5], 1):
+        fresh_papers = [s for s in sorted_papers if not s.in_library]
+        if len(fresh_papers) < len(sorted_papers):
+            logger.info("  ♻️ {} 篇已在库（跨周重复推送），不参与 Top 5".format(
+                len(sorted_papers) - len(fresh_papers)))
+        for i, seg in enumerate(fresh_papers[:5], 1):
             logger.info("  {}. [{:.2f}] {}".format(
                 i, seg.priority_score, seg.metadata.title[:80] + ("..." if len(seg.metadata.title) > 80 else "")
             ))
