@@ -170,3 +170,62 @@ topics:
       - 先验只来自单一源库 外部验证只有一个库 prior learned from a single source database
     buckets: [A, B, D]
     max_evidence: 60
+
+  - slug: tabular-foundation-models
+    title: 表格基础模型与 TabPFN 家族演进
+    question: TabPFN（v2/2.5/3/3.5/4）与 LimiX、Mitra 等表格基础模型在架构扩展、合成先验设计、非 i.i.d.（时序/分组）与缺失处理上如何演进？它们在通用基准与临床 EHR、分布偏移、因果/公平任务上的真实优势与失效边界是什么？
+    queries:
+      - TabPFN v2 2.5 3 3.5 4 architecture scaling million rows 表格基础模型 演进
+      - tabular foundation model synthetic prior structural coverage 合成先验 结构覆盖
+      - TabPFN sub-quadratic sample_weight label_reliability grouped temporal 亚二次 样本权重
+      - TabPFN LimiX Mitra TabArena BeyondArena benchmark Elo 基准对比
+      - TabPFN clinical EHR external validation out-of-distribution 临床 外部验证 分布偏移
+      - TabPFN missing values NaN indicator imputation 缺失值 指示位
+      - prior-data fitted network causal inference fairness CausalFM FairPFN 因果 公平
+      - continued pre-training fine-tuning TabPFN Real-TabPFN TabPFN-Wide 继续预训练 微调
+    max_evidence: 70
+
+  - slug: causal-abstraction-shortcut
+    title: 临床因果抽象、信息瓶颈与开单捷径剥离
+    question: 将高维不规则电子病历压缩为低维临床表型、概念或潜状态表征时，如何区分自然观测下的预测充分性与跨观测策略/干预下的因果充分性？因果抽象、因果信息瓶颈、分组可识别表征与可解释性忠实度审计各自的前提假设、数学边界与医院开单捷径泄漏反例是什么？
+    queries:
+      - causal abstraction mechanistic interpretability 因果抽象
+      - causal information bottleneck optimal variable abstraction 因果信息瓶颈
+      - shortcut learning medical AI hospital ordering artifact 开单捷径 伪相关
+      - concept bottleneck model clinical phenotyping 概念瓶颈 表型压缩
+      - disentangled representation learning identifiability inductive bias 解耦表征 可识别性
+      - grouping of observational variables causal representation 分组观测 因果表征
+      - faithfulness plausibility attribution ROAR structural null 忠实度 空模型检验
+      - missingness indicator latent class shortcut 缺失指示位 潜类偏倚
+    buckets: [A, B, C]
+    max_evidence: 65
+
+  - slug: amortized-inference-misspecification
+    title: 神经摊销推断与合成先验误设边界
+    question: 先验数据拟合网络（PFN）与仿真摊销贝叶斯推断（SBI/NBE/NPE/NRE）在结构先验设计、前向/反向 KL 校准及观测等价类不可识别时遵循哪些收敛规律？合成先验的统计边缘保真度能否转化为下游泛化，先验误设（prior misspecification）与条件方差坍缩会导致怎样的后验失校准及如何定量预警？
+    queries:
+      - neural methods for amortized inference simulation-based inference 神经摊销推断 仿真推断
+      - prior misspecification model misspecification amortized posterior 先验误设 模型错配
+      - synthetic prior statistical fidelity downstream performance 合成先验 保真度 下游性能
+      - forward KL reverse KL undercoverage posterior calibration 反向KL 欠覆盖 后验校准
+      - observational equivalence unidentifiable prior average CausalPFN CausalFM 观测等价类 先验均值
+      - empirically constrained structural causal prior 实证约束 结构因果先验
+      - heteroscedasticity collapse single imputation Rubin rules 异方差坍缩 单次插补
+      - hierarchical multi-site prior random effects 多中心分层先验 随机效应
+    buckets: [A, B, C]
+    max_evidence: 65
+
+  - slug: clinical-world-models-digital-twins
+    title: 临床世界模型与数字孪生的观测混杂及有限样本证伪
+    question: 生物医学世界模型与重症/临床试验生成式数字孪生在状态表征、动作条件仿真、自由自回归推演（rollout）与跨临床情境切换（context switching）中取得了哪些进展？它们在适应证混杂、选择性检查缺失（MNAR）、跨中心校准漂移与终端事件暴露偏差上有哪些定量失效证据，如何开展验证确认与不确定性量化（VVUQ）及无需无未测混杂假设的有限样本因果证伪？
+    queries:
+      - world models for biomedicine patient trajectories 生物医学世界模型 患者轨迹
+      - generative digital twin intensive care simulation what-if 重症生成式数字孪生 反事实仿真
+      - causal falsification of digital twins partial identification 数字孪生 因果证伪 部分识别
+      - verification validation uncertainty quantification VVUQ digital twins 验证确认 不确定性量化
+      - scaling medical AI across clinical contexts context switching 临床情境切换 跨情境泛化
+      - confounding by indication exposure bias free rollout hazard 适应证混杂 自由生成漂移
+      - virtual control arms clinical trials dropout trajectory 虚拟对照臂 脱落推演
+      - care practice hospital coding bias false positive 诊疗习惯 编码偏倚 假阳性
+    buckets: [A, C, D, F]
+    max_evidence: 70
