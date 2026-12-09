@@ -36,17 +36,19 @@ SHOT_VERSION = "7"
 
 _KINDS = {"fig": "Fig.", "table": "Table", "box": "Box", "algorithm": "Algorithm"}
 _QUAL = r"(Extended\s+Data|Supplementary|Supplemental|Supp\.?|Suppl\.?|Appendix|扩展数据|补充材料|补充|附)?"
-# 证据句里的标签：英文 Fig./Figure/Table/Box/Algorithm + 中文 图/表/算法；编号可带 S/A 前缀（附录表）
+# 证据句里的标签：英文 Fig./Figure/Table/Box/Algorithm + 中文 图/表/算法；编号可带 S/A 前缀或节号（Table 2.2）
 _LABEL_RE = re.compile(
-    _QUAL + r"\s*(Fig(?:ure|\.)?|Table|Box|Algorithm|图|(?<![代列发报图])表|算法)\s*\.?\s*([SA]?\.?\d+)"
-    # 「算法 9 种」「表 3 个」是数量不是编号
-    r"(?!\d|\s*(?:种|个|项|类|次|篇|条|张|组|步|层|倍|年|天|月|名|例|家|位|维|折|%|％))",
+    _QUAL + r"\s*(Fig(?:ure|\.)?|Table|Box|Algorithm|图|(?<![代列发报图词全量仪册录总据照理嘱验程线码引射数格达示明现述情面层头尾底顶行])表|算法)\s*\.?\s*([SA]?\.?\d+(?:\.\d+)?)"
+    # 「算法 9 种」「表 3 个」「全表 6 行」「词表 1,258」是数量/大数不是编号
+    r"(?!\d|[,，]\d|\s*(?:种|个|项|类|次|篇|条|张|组|步|层|倍|年|天|月|名|例|家|位|维|折|行|列|格|页|词|字|点|句|段|节|章|题|%|％))",
     re.I)
-# 版面上的图注：必须在块首；编号后面要么是标点/竖线/换行，要么直接接首字母大写的标题词。
+# 版面上的图注：必须在块首（或块内带明确标点的独立行）；编号后面要么是标点/竖线/换行，要么直接接首字母大写的标题词。
 # 「Table 2 presents the F1…」「Tables 2 and 3 summarize…」是正文，不是图注（实测会被误配）。
 _CAPTION_RE = re.compile(
-    r"^\s*" + _QUAL + r"\s*(Fig(?:ure|\.)?|Table|Box|Algorithm)\s*\.?\s*([SA]?\.?\d+)[a-h]?"
+    r"^\s*" + _QUAL + r"\s*(Fig(?:ure|\.)?|Table|Box|Algorithm)\s*\.?\s*([SA]?\.?\d+(?:\.\d+)?)[a-h]?"
     r"(?P<tail>[^\n]{0,24})", re.I)
+_TOC_LINE_RE = re.compile(r"(?:\.\s*){3,}\d+\s*$|\.{2,}\s*\d+\s*$|…+\s*\d+\s*$")
+_INLINE_CAP_PUNCT = re.compile(r"^\s*[:.|∣—–]")
 _PROSE_TAIL = re.compile(
     r"^\s*(?:,|and\b|&|to\b|through\b|presents?\b|shows?\b|displays?\b|summari[sz]es?\b|reports?\b|"
     r"lists?\b|gives?\b|illustrates?\b|depicts?\b|compares?\b|provides?\b|contains?\b|"
@@ -84,7 +86,7 @@ def _norm(qual: str, kind: str, num: str) -> Tuple[str, str, str]:
     q = ("ext" if q in ("extended data", "扩展数据") else
          "supp" if q.rstrip(".") in ("supplementary", "supplemental", "supp", "suppl", "appendix",
                                       "补充材料", "补充", "附") else "")
-    n = num.upper().replace(".", "")
+    n = re.sub(r"^([SA])\.", r"\1", num.upper())
     if not q and n[:1] in ("S", "A"):
         q = "supp"                       # Table S3 / Table A6 本身就是附录编号
     return q, k, n
@@ -275,29 +277,59 @@ def _captions(page) -> List[Tuple[Tuple[str, str, str], "object"]]:
     """本页全部**真**图注：[(标签键, Rect)]。"""
     import fitz
     out = []
+    dict_by_no = None
     for b in page.get_text("blocks"):
         if len(b) > 6 and b[6] != 0:          # 图像块
             continue
         txt = b[4] or ""
+        first_line = txt.splitlines()[0] if txt else ""
         if re.match(r"^\s*(Tables|Figures|Figs)\b", txt):
             continue
         m = _CAPTION_RE.match(txt)
-        if not m or _is_prose_mention(m.group(2), m.group("tail") or ""):
+        if m and not _is_prose_mention(m.group(2), m.group("tail") or "") and not _TOC_LINE_RE.search(first_line):
+            out.append((_norm(m.group(1), m.group(2), m.group(3)), fitz.Rect(b[:4])))
             continue
-        out.append((_norm(m.group(1), m.group(2), m.group(3)), fitz.Rect(b[:4])))
+        # 块首是图例小字（如 ROME p.7 "Areas show 95% confidence intervals\nFigure 5: ..."）：
+        # 仅当块内后续行存在带明确图注标点且非目录/正文的行时补认，并仅取该行及续行 bbox。
+        if "\n" in txt and re.search(r"(?:Fig(?:ure|\.)?|Table|Box|Algorithm)\s*\.?\s*[SA]?\.?\d", txt, re.I):
+            if dict_by_no is None:
+                dict_by_no = {
+                    db.get("number"): db
+                    for db in page.get_text("dict").get("blocks", [])
+                    if db.get("type") == 0
+                }
+            db = dict_by_no.get(b[5] if len(b) > 5 else None)
+            dlines = (db or {}).get("lines") or []
+            for li in range(1, len(dlines)):
+                ln_txt = "".join(sp.get("text", "") for sp in dlines[li].get("spans", [])).strip()
+                if not ln_txt or _TOC_LINE_RE.search(ln_txt) or re.match(r"^\s*(Tables|Figures|Figs)\b", ln_txt):
+                    continue
+                m2 = _CAPTION_RE.match(ln_txt)
+                if not m2 or not _INLINE_CAP_PUNCT.match(m2.group("tail") or ""):
+                    continue
+                if _is_prose_mention(m2.group(2), m2.group("tail") or ""):
+                    continue
+                rect = fitz.Rect(dlines[li]["bbox"])
+                for rln in dlines[li + 1:]:
+                    rtxt = "".join(sp.get("text", "") for sp in rln.get("spans", [])).strip()
+                    rm = _CAPTION_RE.match(rtxt)
+                    if rm and _INLINE_CAP_PUNCT.match(rm.group("tail") or "") and not _is_prose_mention(rm.group(2), rm.group("tail") or ""):
+                        break
+                    rect |= fitz.Rect(rln["bbox"])
+                out.append((_norm(m2.group(1), m2.group(2), m2.group(3)), rect))
     return out
 
 
 def _caption_blocks(page, key, lenient: bool = False):
     """本页上与标签键匹配的图注块。
 
-    严格：Extended Data 必须两边一致（Nature 论文里 Table 1 与 Extended Data Table 1 是两张表）。
-    lenient：忽略限定词——札记常把「Extended Data Table 1」简写成「Table 1」，全文找不到
-    严格匹配时才用（见 find_label_page），且回执会标 how='…(lenient)' 提醒人核对。
+    严格：限定词必须完全一致（Table 1 / Supplementary Table 1 / Extended Data Table 1 三者不互通）。
+    lenient：只允许**无限定词**请求（Table 1 / Fig. 7）回退到同号 Extended Data 图注；
+    Supplementary/Extended Data 绝不回退到正文主图/主表（避免外部 SI 缺页时误截正文图）。
     """
     q, k, n = key
     return [r for (cq, ck, cn), r in _captions(page)
-            if ck == k and cn == n and (lenient or cq == q or "ext" not in (cq, q))]
+            if ck == k and cn == n and (cq == q or (lenient and q == "" and cq == "ext"))]
 
 
 def _text_blocks(page):
@@ -786,19 +818,27 @@ def render_figure(doc, pdf_index: int, label: str, out: Path, dpi: int = CROP_DP
     return out, "cross-page"
 
 
-def find_label_page(doc, label: str, hint: Optional[int] = None) -> Optional[int]:
-    """图注在哪一页（PDF 页序，1 起）。先看 hint 页及其前后一页——图常被排到引用它的下一页。"""
-    n = norm_label(label)
-    if not n:
+def _find_label_match(doc, label: str, hint: Optional[int] = None) -> Optional[Tuple[int, Tuple[str, str, str], bool]]:
+    """图注定位：返回 (pdf_index(1 起), 实际命中的规范图注键 (q, k, n), 是否宽松命中) 或 None。"""
+    key = norm_label(label)
+    if not key:
         return None
+    q, k, n = key
     order = list(range(1, doc.page_count + 1))
     if hint:
         order.sort(key=lambda i: (abs(i - hint), i))
     for lenient in (False, True):
         for i in order:
-            if _caption_blocks(doc[i - 1], n, lenient):
-                return i
+            for cq, ck, cn in (item[0] for item in _captions(doc[i - 1])):
+                if ck == k and cn == n and (cq == q or (lenient and q == "" and cq == "ext")):
+                    return i, (cq, ck, cn), lenient
     return None
+
+
+def find_label_page(doc, label: str, hint: Optional[int] = None) -> Optional[int]:
+    """图注在哪一页（PDF 页序，1 起）。先看 hint 页及其前后一页——图常被排到引用它的下一页。"""
+    m = _find_label_match(doc, label, hint)
+    return m[0] if m else None
 
 
 # ---------------------------------------------------------------------------
@@ -826,13 +866,39 @@ def pdf_tag(pdf_path: Path) -> Tuple[List[int], str]:
 _TAGGED = re.compile(r"_[0-9a-f]{6}\.jpg$")
 
 
+def _tag_referenced_by_notes(cdir: Path, tag: str, bare_owner: bool) -> bool:
+    """检查这个 tag（或其独占的裸名图）是否仍被现行札记或主题页引用。"""
+    if cdir.parent.name != "shots" or cdir.parent.parent.name != "assets":
+        return False
+    notes_dir = cdir.parent.parent.parent
+    if not notes_dir.is_dir():
+        return False
+    prefix = "assets/shots/{}/".format(cdir.name)
+    tag_pat = re.compile(r"{}(?:q_{}_|[^/\)\s]+_{}\.jpg)".format(re.escape(prefix), re.escape(tag), re.escape(tag)))
+    bare_pat = re.compile(r"{}(?!q_)(?:(?!_[0-9a-f]{{6}}\.jpg)[^/\)\s])+\.jpg".format(re.escape(prefix))) if bare_owner else None
+    md_files = list(notes_dir.glob("科研札记_*.md"))
+    topics_dir = notes_dir / "topics"
+    if topics_dir.is_dir():
+        md_files.extend(topics_dir.rglob("*.md"))
+    for md in md_files:
+        try:
+            txt = md.read_text("utf-8")
+        except Exception:                                    # noqa: BLE001
+            continue
+        if prefix not in txt:
+            continue
+        if tag_pat.search(txt) or (bare_pat is not None and bare_pat.search(txt)):
+            return True
+    return False
+
+
 def _reap_stale_tags(cdir: Path, mytag: str, pdf_path: Path) -> None:
     """登记「这个标记是哪份 PDF 的」，顺手回收已经没有主的标记名下的文件。
 
     指纹 = size + mtime：PDF 被重新下载、或搬到时间戳粒度更粗的盘上，标记就变了。缓存文件名本身
     带标记，清理又只认当前标记——旧标记的 `passages.<旧>.json`、`q_<旧>_*.jpg`、`*_<旧>.jpg`
     永远没人删（对抗审核 F8）。判「没有主」要保守：登记过的那份 PDF 不在了，或者它现在的指纹
-    已经不是这个标记；没登记过的标记一律不碰（可能是另一个月份桶里还活着的那份 PDF）。
+    已经不是这个标记；没登记过的标记一律不碰；若仍有现行札记/主题页引用该 tag，同样保留以防断链。
     """
     import json
     f = cdir / "tags.json"
@@ -842,6 +908,7 @@ def _reap_stale_tags(cdir: Path, mytag: str, pdf_path: Path) -> None:
         reg = {}
     changed = reg.get(mytag) != str(pdf_path)
     reg[mytag] = str(pdf_path)
+    owner = cdir / ".pdf"
     for tag, path in list(reg.items()):
         if tag == mytag:
             continue
@@ -851,12 +918,14 @@ def _reap_stale_tags(cdir: Path, mytag: str, pdf_path: Path) -> None:
             alive = False
         if alive:
             continue
+        is_owner = owner.is_file() and owner.read_text().strip() == tag
+        if _tag_referenced_by_notes(cdir, tag, is_owner):
+            continue
         for old in list(cdir.glob("q_{}_*.jpg".format(tag))) + list(cdir.glob("*_{}.jpg".format(tag))) + \
                 [cdir / "passages.{}.json".format(tag), cdir / ".v_{}".format(tag)]:
             if old.is_file():
                 old.unlink()
-        owner = cdir / ".pdf"
-        if owner.is_file() and owner.read_text().strip() == tag:        # 裸名的主没了：裸名图一并收走，让位
+        if is_owner:                                           # 裸名的主没了且无引用：裸名图一并收走，让位
             for old in cdir.glob("*.jpg"):
                 if not old.name.startswith("q_") and not _TAGGED.search(old.name):
                     old.unlink()
@@ -947,16 +1016,26 @@ def shots_for_paper(pdf_path: Path, citekey: str, highlights: List[dict], out_ro
                 continue
             seen.add(key)
             hint = pm.to_pdf(printed) if printed else None
-            idx = find_label_page(doc, lab, hint)
-            if idx is None:
+            match = _find_label_match(doc, lab, hint)
+            if match is None:
                 missing.append(lab)
                 continue
-            rel = shot_name(citekey, 0, lab, tag=tag)
+            idx, matched_key, is_lenient = match
+            canon_lab = label_text(matched_key)
+            rel = shot_name(citekey, 0, canon_lab, tag=tag)
+            if rel in out:
+                if norm_label(lab) != matched_key:
+                    als = out[rel].setdefault("aliases", [])
+                    if lab not in als:
+                        als.append(lab)
+                continue
             dst = out_root / rel
             if force or not dst.exists() or dst.stat().st_mtime < stale_before:
-                got, how = render_figure(doc, idx, lab, dst)
+                got, how = render_figure(doc, idx, canon_lab, dst)
+                if got is not None and is_lenient and "lenient" not in how:
+                    how = how + "(lenient)"
             else:
-                got, how = dst, "cached"
+                got, how = dst, "cached(lenient)" if is_lenient else "cached"
             if got is None:
                 # 图注找到了但区域拿不准：退回图注所在的整页，宁可大也不裁错
                 rel = "{}/pdf{:04d}{}.jpg".format(rel.split("/")[0], idx, "_" + tag if tag else "")
@@ -964,9 +1043,13 @@ def shots_for_paper(pdf_path: Path, citekey: str, highlights: List[dict], out_ro
                 if force or not dst.exists() or dst.stat().st_mtime < stale_before:
                     render_page(doc, idx, dst)
                 out.setdefault(rel, {"kind": "page", "pdf_page": idx, "how": "figure-fallback", "labels": []})
-                out[rel].setdefault("labels", []).append(lab)
+                if canon_lab not in out[rel]["labels"]:
+                    out[rel]["labels"].append(canon_lab)
                 continue
-            out[rel] = {"kind": "figure", "label": lab, "pdf_page": idx, "how": how}
+            entry = {"kind": "figure", "label": canon_lab, "pdf_page": idx, "how": how}
+            if norm_label(lab) != matched_key:
+                entry["aliases"] = [lab]
+            out[rel] = entry
         vfile.parent.mkdir(parents=True, exist_ok=True)
         vfile.write_text(SHOT_VERSION)
         out["_map"] = {"how": pm.how, "offset": pm.offset, "n_pages": pm.n_pages}
@@ -1405,11 +1488,11 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
         return {k: items[k] for k in (sentence_key(x.get("text")) for x in sentences)
                 if items.get(k) and (out_root / items[k]["rel"]).is_file()}
     model = str(getattr(getattr(embed, "__self__", None), "model", "") or "")
+    stale_q: set = set()
     if cache.get("pdf_fp") != fp or cache.get("v") != PASSAGE_VERSION or cache.get("model", "") != model:
         cache = {"pdf_fp": fp, "v": PASSAGE_VERSION, "model": model, "items": {}, "hints": {}}
         if cdir.is_dir():
-            for old in cdir.glob("q_{}_*.jpg".format(tag)):
-                old.unlink()
+            stale_q.update(cdir.glob("q_{}_*.jpg".format(tag)))
     keyed = [(sentence_key(x.get("text")), x) for x in sentences]
     # 页码口径也是缓存键：items 里的 printed 是按当时的 PageMap 换算的，口径一变（页眉推断修正、
     # 书籍改按页标签）旧命中的页码标签就全错，而句子与 PDF 都没变、前面三项键判不出来。
@@ -1420,8 +1503,7 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
     if cache.get("pmap", sig) != sig:
         cache = {"pdf_fp": fp, "v": PASSAGE_VERSION, "model": model, "items": {}, "hints": {}}
         if cdir.is_dir():
-            for old in cdir.glob("q_{}_*.jpg".format(tag)):
-                old.unlink()
+            stale_q.update(cdir.glob("q_{}_*.jpg".format(tag)))
     cache["pmap"] = sig
     items = cache["items"]
     hints = cache.setdefault("hints", {})
@@ -1431,6 +1513,7 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
     new = [(k, x) for k, x in keyed
            if k not in items or (items[k] and not (out_root / items[k]["rel"]).is_file())
            or hints.get(k, "") != str(x.get("page") or "")]
+    written_q: set = set()
     if new:
         with fitz.open(str(pdf_path)) as doc:
             found = locate_passages(doc, [x for _, x in new], embed, pm, ranges=ranges)
@@ -1440,11 +1523,16 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
                     items[k] = None
                     continue
                 rel = "{}/q_{}_{}.jpg".format(safe, tag, k)
-                render_passage(doc, r["page"], r["rect"], out_root / rel)
+                dst = out_root / rel
+                render_passage(doc, r["page"], r["rect"], dst)
+                written_q.add(dst.resolve())
                 items[k] = {"rel": rel, "printed": pm.to_printed(r["page"]), "score": r["score"],
                             "raw": r.get("raw"), "how": r.get("how")}
         cdir.mkdir(parents=True, exist_ok=True)
         tmp = cfile.with_suffix(".tmp")
         tmp.write_text(json.dumps(cache, ensure_ascii=False), "utf-8")
         tmp.replace(cfile)
+    for old in stale_q:
+        if old.is_file() and old.resolve() not in written_q:
+            old.unlink()
     return {k: items[k] for k, _ in keyed if items.get(k) and (out_root / items[k]["rel"]).is_file()}

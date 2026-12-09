@@ -1121,3 +1121,119 @@ def test_cross_page_requires_exact_qualifier(tmp_path):
     p = _figure_then_caption_pages(tmp_path)
     with fitz.open(str(p)) as d:
         assert PS.find_figure_cross_page(d, 2, "Supplementary Fig. 2") is None
+
+
+def test_supp_label_never_matches_main_figure_or_table(tmp_path):
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.draw_rect(fitz.Rect(80, 60, 480, 220), fill=(0.9, 0.5, 0.5))
+    pg.insert_text((80, 240), "Fig. 1 | Main workflow.", fontsize=9)
+    _grid(pg, 60, 300, 4, 4)
+    pg.insert_text((60, 285), "Table 2. Main ablation metrics.", fontsize=9)
+    pdf = _save(doc, tmp_path)
+    out = tmp_path / "shots"
+    hl = [{"text": "详见 Supplementary Fig. 1 与 Supplementary Table 2。", "page": "1"}]
+    r = PS.shots_for_paper(pdf, "didymos2026", hl, out)
+    assert sorted(r["_missing"]) == ["Supplementary Fig. 1", "Supplementary Table 2"]
+    assert not (out / "didymos2026/suppfig1.jpg").exists()
+    assert not (out / "didymos2026/supptable2.jpg").exists()
+
+
+def test_extended_data_and_bare_shorthand_dedup_to_single_embed(tmp_path):
+    from src.scholar.schema import PaperSegment, PaperMetadata, CloseReading
+    from src.scholar.notes import write_notes
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.draw_rect(fitz.Rect(80, 80, 480, 260), fill=(0.4, 0.6, 0.9))
+    pg.insert_text((80, 280), "Extended Data Fig. 7 | Cohort survival curve.", fontsize=9)
+    pdf = _save(doc, tmp_path, "ext.pdf")
+    cr = CloseReading(from_full_text=True, source="manual-pdf", sections=[
+        {"heading": "结果与效应量", "sentences": [
+            {"text": "Extended Data Fig. 7 给出全队列生存曲线。", "tag": "可引用证据", "page": "1"},
+            {"text": "简写 Fig. 7 的亚组曲线走势一致。", "tag": "可引用证据", "page": "1"}]}])
+    seg = PaperSegment(segment_id=1, paper_id="p1",
+                       metadata=PaperMetadata(paper_id="p1", title="Extended Data Test"),
+                       close_reading=cr)
+    out = tmp_path / "notes"
+    out.mkdir()
+    res = write_notes([seg], {"p1": "urbut2026"}, out_dir=out, filename="科研札记_E_手动精读",
+                      emit_docx=True, index_series="manual", pdf_paths={"p1": str(pdf)})
+    md = Path(res["note_path"]).read_text("utf-8")
+    assert md.count("assets/shots/urbut2026/extfig7.jpg") == 1
+    assert "assets/shots/urbut2026/fig7.jpg" not in md
+    from docx import Document
+    d = Document(res["docx_path"])
+    assert len(d.inline_shapes) == 1
+
+
+def test_labels_ignore_chinese_vocab_table_and_row_counts_and_keep_dotted_numbers():
+    assert PS.labels_in("词表25,601 与 词表 1,258；全表 6 行 3 列") == []
+    assert PS.labels_in("见 Table 2.2 与 Table 2.3，以及 Supplementary Table S3") == [
+        "Table 2.2", "Table 2.3", "Supplementary Table S3"]
+
+
+def test_second_line_caption_after_legend_and_toc_line_ignored(tmp_path):
+    doc = fitz.open()
+    pg0 = doc.new_page()
+    pg0.insert_text((60, 100), "Figure 5: Layer sweep . . . . . . . . 7", fontsize=10)
+    pg1 = doc.new_page()
+    pg1.draw_rect(fitz.Rect(80, 60, 480, 220), fill=(0.5, 0.8, 0.5))
+    pg1.insert_textbox(
+        fitz.Rect(80, 225, 480, 290),
+        "Areas show 95% confidence intervals\nFigure 5: ROME edits are benchmarked at each layer.",
+        fontsize=9,
+    )
+    pdf = _save(doc, tmp_path)
+    with fitz.open(str(pdf)) as d:
+        assert PS.find_label_page(d, "Fig. 5") == 2
+        r, how = PS.find_figure_bbox(d[1], "Fig. 5")
+    assert r is not None and how == "caption+graphics"
+
+
+def test_passage_invalidation_keeps_old_crops_when_embed_fails(tmp_path):
+    pdf = _three_paragraph_pdf(tmp_path)
+    s = [{"text": "男性更不愿回答性功能问题。", "section": "结果与效应量"}]
+    out = tmp_path / "shots"
+
+    class _OkClient:
+        def __init__(self, model):
+            self.model = model
+
+        def embed(self, texts):
+            return _fake_embed(texts)
+
+    got = PS.passages_for_paper(pdf, "k", s, out, _OkClient("m1").embed)
+    (rel,) = [v["rel"] for v in got.values()]
+    assert (out / rel).is_file()
+
+    class _FailClient:
+        def __init__(self, model):
+            self.model = model
+
+        def embed(self, texts):
+            raise RuntimeError("embedding service down")
+
+    with pytest.raises(RuntimeError):
+        PS.passages_for_paper(pdf, "k", s, out, _FailClient("m2").embed)
+    assert (out / rel).is_file()
+
+
+def test_reap_stale_tags_preserves_images_referenced_by_live_notes(tmp_path):
+    import os
+    a = _three_paragraph_pdf(tmp_path)
+    b = tmp_path / "other_copy.pdf"
+    b.write_bytes(a.read_bytes() + b"\n% second copy\n")
+    s = [{"text": "男性更不愿回答性功能问题。", "section": "结果与效应量", "page": "19"}]
+    notes_dir = tmp_path / "notes"
+    shots_root = notes_dir / "assets/shots"
+    PS.shots_for_paper(b, "k", s, shots_root)
+    PS.passages_for_paper(b, "k", s, shots_root, _fake_embed)
+    PS.shots_for_paper(a, "k", s, shots_root)
+    PS.passages_for_paper(a, "k", s, shots_root, _fake_embed)
+    tag_b = PS.pdf_tag(b)[1]
+    q_b = sorted((shots_root / "k").glob("q_{}_*.jpg".format(tag_b)))[0]
+    (notes_dir / "科研札记_2026-10_全文精读.md").write_text(
+        "- 句子\n  ![原文出处](assets/shots/k/{})\n".format(q_b.name), encoding="utf-8")
+    os.utime(b, ns=(1, 1))
+    PS.shots_for_paper(a, "k", s, shots_root)
+    assert q_b.is_file()

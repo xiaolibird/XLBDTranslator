@@ -2113,3 +2113,69 @@ def test_announce_rekey_aggregates_pages_not_key_times_page(tmp_path):
     assert out["topics_pages"][0]["n_old_keys"] == 30
     page_lines = [s for s in lines if "big.md" in s]
     assert len(page_lines) == 1                      # 一页恰好一行
+
+
+def test_manual_keeper_inherits_missing_role_bucket_flags_from_auto_dup(tmp_path):
+    """手动深读（无 role/bucket/flags）覆盖 auto 旧条目时，继承缺失的分类字段，不覆盖已有非空值。"""
+    _write_month(tmp_path, month="2025-03", sidecar=True)          # pa 含 role=CITE_SUPPORT, bucket=['A','D'], flags=['THREAT']
+    cr = CloseReading(from_full_text=True, source="manual-pdf", sections=[
+        CloseReadSection(heading="方法与数据", sentences=[
+            CloseReadSentence(text="实证发现。", tag="可引用证据", page="1")])])
+    manual_bare = PaperSegment(
+        segment_id=1, paper_id="pa_man", priority_score=1.0,
+        filter_decision=FilterDecision(paper_id="pa_man", title="Deep | EHR [Models] under MNAR",
+                                       verdict="included", stage="manual_pick", decision="INCLUDE",
+                                       one_line="手动补充深读", bucket=[], role=None, flags=[], confidence=1.0),
+        metadata=PaperMetadata(paper_id="pa_man", title="Deep | EHR [Models] under MNAR", doi="10.1/aaa"),
+        close_reading=cr,
+    )
+    _write_manual_month(tmp_path, month="2026-07", segs=[manual_bare])
+    # 同时构造一个 keeper 已有 role 但缺 bucket/flags 的对照簇（通过 write_notes 同目录另写一期验证不覆盖非空）
+    auto_b = PaperSegment(
+        segment_id=1, paper_id="pb2", priority_score=0.8,
+        metadata=PaperMetadata(paper_id="pb2", title="Cohort Shift Paper", doi="10.2/bbb",
+                               publication_date=date(2025, 2, 1)),
+        filter_decision=_fd("pb2", role="BACKGROUND", bucket=["C"], flags=["BENCHMARK"]),
+        close_reading=cr,
+    )
+    write_notes([auto_b], {"pb2": "auto2025Cohort"}, out_dir=tmp_path, filename="科研札记_2025-02_全文精读",
+                index_series="auto")
+    manual_keep_role = PaperSegment(
+        segment_id=1, paper_id="pb2_man", priority_score=1.0,
+        filter_decision=FilterDecision(paper_id="pb2_man", title="Cohort Shift Paper",
+                                       verdict="included", stage="manual_pick", decision="INCLUDE",
+                                       one_line="已标角色", bucket=[], role="MUST_ENGAGE", flags=[], confidence=1.0),
+        metadata=PaperMetadata(paper_id="pb2_man", title="Cohort Shift Paper", doi="10.2/bbb"),
+        close_reading=cr,
+    )
+    _write_manual_month(tmp_path, month="2026-08", segs=[manual_keep_role])
+
+    idx = ni.update_index(tmp_path, full=True)
+    pa = [e for e in idx["papers"] if e.get("doi") == "10.1/aaa"]
+    keeper_a = [e for e in pa if not e.get("duplicate_of")][0]
+    assert keeper_a["series"] == "manual"
+    assert keeper_a["role"] == "CITE_SUPPORT"
+    assert keeper_a["bucket"] == ["A", "D"]
+    assert keeper_a["flags"] == ["THREAT"]
+
+    pb = [e for e in idx["papers"] if e.get("doi") == "10.2/bbb"]
+    keeper_b = [e for e in pb if not e.get("duplicate_of")][0]
+    assert keeper_b["role"] == "MUST_ENGAGE"
+    assert keeper_b["bucket"] == ["C"]
+    assert keeper_b["flags"] == ["BENCHMARK"]
+
+
+def test_preprint_doi_csl_type_and_container():
+    from src.scholar._citekey_utils import build_csl_common
+    rs = build_csl_common(citekey="wang2026Generative", title="Didymos",
+                          doi="10.21203/rs.3.rs-11382527/v1")
+    assert rs["type"] == "article" and rs["container-title"] == "Research Square"
+    med = build_csl_common(citekey="yang2022Machine", title="ML Phenotyping",
+                           doi="10.1101/2022.04.23.22274218")
+    assert med["type"] == "article" and med["container-title"] == "medRxiv"
+    bio = build_csl_common(citekey="foo2025Bio", title="Bio Preprint",
+                           doi="10.1101/2025.01.01.630123")
+    assert bio["type"] == "article" and bio["container-title"] == "bioRxiv"
+    pub = build_csl_common(citekey="jin2023Establishment", title="Critical Care",
+                           journal="Scientific Data", doi="10.1038/s41597-023-01952-3")
+    assert pub["type"] == "article-journal" and pub["container-title"] == "Scientific Data"

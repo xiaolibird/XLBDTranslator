@@ -833,6 +833,14 @@ def _global_pass(papers: List[Dict[str, Any]],
         if len(members) < 2:
             continue
         keeper = min((papers[i] for i in members), key=_keeper_rank)
+        others = sorted((papers[i] for i in members if papers[i] is not keeper), key=_keeper_rank)
+        for fld in ("role", "bucket", "flags"):
+            if not keeper.get(fld):
+                for dup_e in others:
+                    val = dup_e.get(fld)
+                    if val:
+                        keeper[fld] = list(val) if isinstance(val, list) else val
+                        break
         for i in members:
             e = papers[i]
             if e is keeper:

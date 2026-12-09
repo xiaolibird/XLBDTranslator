@@ -79,14 +79,23 @@ def _figure_shots_for(text: str, shots: Dict, shown: set):
     if not shots:
         return []
     from .page_shots import labels_in, norm_label
-    by_label = {norm_label(v["label"]): (rel, v) for rel, v in shots.items()
-                if isinstance(v, dict) and v.get("kind") == "figure"}
+    by_label = {}
+    for rel, v in shots.items():
+        if not (isinstance(v, dict) and v.get("kind") == "figure"):
+            continue
+        for raw_lab in [v["label"]] + list(v.get("aliases") or []):
+            k = norm_label(raw_lab)
+            if k:
+                by_label.setdefault(k, (rel, v))
     out = []
     for lab in labels_in(text):
         key = norm_label(lab)
-        if key in by_label and key not in shown:
-            shown.add(key)
-            out.append((by_label[key][1]["label"], by_label[key][0]))
+        if key in by_label:
+            rel, v = by_label[key]
+            if rel in shown:
+                continue
+            shown.add(rel)
+            out.append((v["label"], rel))
     return out
 
 

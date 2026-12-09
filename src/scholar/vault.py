@@ -77,7 +77,7 @@ TIER_CN = {"high": "高", "mid": "中", "low": "低"}
 SERIES_CN = {"auto": "月度精读", "manual": "手动深读"}
 DECISION_CN = {"INCLUDE": "收录", "MAYBE": "待定", "EXCLUDE": "排除"}
 READING_CN = {"arxiv": "arXiv", "unpaywall": "Unpaywall", "manual-pdf": "手动PDF",
-              "manual_pdf": "手动PDF", "pmc": "PMC"}
+              "manual_pdf": "手动PDF", "manual-coarse": "手动粗读", "pmc": "PMC"}
 PAPER_ROLE_CN = {"MUST_ENGAGE": "必须回应", "CITE_SUPPORT": "支持性引用",
                  "CITE_CONTRAST": "对比性引用", "BACKGROUND": "背景铺垫", "NONE": "无"}
 FLAG_CN = {"THREAT": "反向结论", "BENCHMARK": "多库外验",

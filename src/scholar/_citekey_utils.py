@@ -370,6 +370,24 @@ def csl_names(names) -> List[Dict[str, str]]:
     return out
 
 
+def _preprint_venue(doi: Optional[str], url: Optional[str]) -> Optional[str]:
+    """识别常见预印本 DOI 前缀 → 预印本平台名（"" 表示确为预印本但无法细分平台，None 表示非预印本）。"""
+    d = (doi or "").strip()
+    dl = d.lower()
+    ul = (url or "").lower()
+    if dl.startswith("10.21203/"):
+        return "Research Square"
+    if dl.startswith("10.31219/"):
+        return "OSF Preprints"
+    if dl.startswith("10.1101/"):
+        if "medrxiv" in ul or re.match(r"^10\.1101/20\d\d\.\d\d\.\d\d\.\d{8}(?:v\d+)?$", dl):
+            return "medRxiv"
+        if "biorxiv" in ul or re.match(r"^10\.1101/20\d\d\.\d\d\.\d\d\.\d{6}(?:v\d+)?$", dl):
+            return "bioRxiv"
+        return ""
+    return None
+
+
 def build_csl_common(*, citekey: str, title: Optional[str], authors=None,
                      entry_type: Optional[str] = None, journal: Optional[str] = None,
                      doi: Optional[str] = None, url: Optional[str] = None,
@@ -385,18 +403,23 @@ def build_csl_common(*, citekey: str, title: Optional[str], authors=None,
     chapter → 编著文集的一章：章标题与章作者在 title/author，书名在 container-title，
               书的编者在 editor，章页码范围在 page
     """
+    container = container_title if entry_type == "chapter" else journal
     if entry_type == "book":
         csl_type = "book"
     elif entry_type == "chapter":
         csl_type = "chapter"
     else:
         csl_type = "article-journal" if not arxiv_id or doi else "article"
+        pp_venue = _preprint_venue(doi, url)
+        if pp_venue is not None and not journal:
+            csl_type = "article"
+            if pp_venue:
+                container = pp_venue
 
     item: Dict[str, Any] = {"id": citekey, "type": csl_type, "title": title or ""}
     names = csl_names(authors)
     if names:
         item["author"] = names
-    container = container_title if entry_type == "chapter" else journal
     if container:
         item["container-title"] = container
     ed_names = csl_names(editors)

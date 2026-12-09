@@ -153,18 +153,28 @@ def _shot_lines_after(text: str, shots: Optional[Dict[str, Any]], shown: set) ->
     if not shots:
         return []
     from .page_shots import labels_in, norm_label, sentence_key
-    by_label = {norm_label(v["label"]): (rel, v) for rel, v in shots.items()
-                if isinstance(v, dict) and v.get("kind") == "figure"}
+    by_label = {}
+    for rel, v in shots.items():
+        if not (isinstance(v, dict) and v.get("kind") == "figure"):
+            continue
+        for raw_lab in [v["label"]] + list(v.get("aliases") or []):
+            k = norm_label(raw_lab)
+            if k:
+                by_label.setdefault(k, (rel, v))
     out = []
     hit = (shots.get("_passages") or {}).get(sentence_key(text))
     if hit:                                   # 这句话在原文里的出处段落（连文字一起裁下来）
         out.append("  ![原文出处 p.{}]({}/{})".format(hit["printed"], _SHOT_DIR, hit["rel"]))
     for lab in labels_in(text):
         key = norm_label(lab)
-        if key in by_label and key not in shown:
-            shown.add(key)
+        if key in by_label:
             rel, v = by_label[key]
-            note = "（札记写作 {}，按图注宽松匹配，请核对）".format(lab) if "lenient" in (v.get("how") or "") else ""
+            if rel in shown:
+                continue
+            shown.add(rel)
+            canon_key = norm_label(v["label"])
+            is_len = (key != canon_key) or ("lenient" in (v.get("how") or "") and bool(canon_key) and canon_key[0] == "")
+            note = "（札记写作 {}，按图注宽松匹配，请核对）".format(lab) if is_len else ""
             out.append("  ![{} · 原文截图{}]({}/{})".format(v["label"], note, _SHOT_DIR, rel))
     return out
 
