@@ -162,6 +162,15 @@ whitelist_keywords:
   - "acute kidney injury"
   - "CKD"
   - "mortality prediction"
+  - "ARDS"
+  - "CRRT"
+  - "SOFA"
+  - "emergency"
+  # 相邻方法基础（I 维度）
+  - "TabPFN"
+  - "fairness"
+  - "diffusion"
+  - "flow matching"
 
 # journal_screen.py JOURNAL_BLACKLIST_CATEGORIES：期刊全量筛选 Stage 1 的标题级黑名单
 # （A-E 五类词表，大小写不敏感 + 整词边界 + 复数容忍）。D 类命中时若标题同时出现
@@ -246,8 +255,8 @@ journal_blacklist_categories:
     - "blockchain"
     - "3D print"
 
-# vault.py BUCKET_LABEL：A-G 七个筛选维度的中文名（tag/MOC 页标题用），
-# 语义与 inclusion_dims 里的 A-G 一一对应，改研究方向时两处要一起改。
+# vault.py BUCKET_LABEL：筛选维度的中文名（tag/MOC 页标题用），
+# 语义与 inclusion_dims 里的维度一一对应，改研究方向时两处要一起改。
 bucket_labels:
   A: "缺失机制方法学"
   B: "缺失感知建模"
@@ -256,3 +265,5 @@ bucket_labels:
   E: "对抗性证据"
   F: "多库ICU基准"
   G: "临床落地场景"
+  H: "重症急诊肾脏临床"
+  I: "相邻方法基础"

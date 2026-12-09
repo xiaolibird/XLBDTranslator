@@ -40,25 +40,85 @@ white:
   # ---- 医学信息学 / 数字健康（本库主战场）----
   issn:
     "2398-6352": npj Digital Medicine
+    "1067-5027": Journal of the American Medical Informatics Association (JAMIA, print)
     "1527-974X": Journal of the American Medical Informatics Association (JAMIA)
     "2574-2531": JAMIA Open
     "1532-0464": Journal of Biomedical Informatics
+    "1532-0480": Journal of Biomedical Informatics (online)
     "2168-2194": IEEE Journal of Biomedical and Health Informatics
+    "2168-2208": IEEE Journal of Biomedical and Health Informatics (online)
     "1438-8871": Journal of Medical Internet Research (JMIR)
     "2291-9694": JMIR Medical Informatics
+    "2291-5222": JMIR mHealth and uHealth
+    "2368-7959": JMIR Mental Health
+    "2291-9279": JMIR Serious Games
     "1386-5056": International Journal of Medical Informatics
+    "1872-8243": International Journal of Medical Informatics (online)
     "0933-3657": Artificial Intelligence in Medicine
+    "1873-2860": Artificial Intelligence in Medicine (online)
     "1472-6947": BMC Medical Informatics and Decision Making
     "2509-4971": Journal of Healthcare Informatics Research
+    "2509-498X": Journal of Healthcare Informatics Research (online)
     "2589-7500": The Lancet Digital Health
-    # ---- 综合 / 临床顶刊 ----
+    # ---- 综合 / 临床顶刊（四大医学顶刊及其核心子刊：补全 print + eISSN 双键）----
     "2041-1723": Nature Communications
     "1078-8956": Nature Medicine
+    "1546-170X": Nature Medicine (online)
+    "2157-846X": Nature Biomedical Engineering
     "2574-3805": JAMA Network Open
     "1364-8535": Critical Care
     "1471-2288": BMC Medical Research Methodology
+    # Lancet 系
     "0140-6736": The Lancet
+    "1474-547X": The Lancet (online)
+    "1470-2045": The Lancet Oncology
+    "1474-5488": The Lancet Oncology (online)
+    "1474-4422": The Lancet Neurology
+    "1474-4465": The Lancet Neurology (online)
+    "2213-2600": The Lancet Respiratory Medicine
+    "2213-2619": The Lancet Respiratory Medicine (online)
+    "1473-3099": The Lancet Infectious Diseases
+    "1474-4457": The Lancet Infectious Diseases (online)
+    "2468-2667": The Lancet Public Health
+    "2214-109X": The Lancet Global Health
+    "2215-0366": The Lancet Psychiatry
+    "2215-0374": The Lancet Psychiatry (online)
+    "2352-3964": eBioMedicine (Lancet)
+    # NEJM 系
     "0028-4793": New England Journal of Medicine
+    "1533-4406": New England Journal of Medicine (online)
+    "2766-5526": NEJM Evidence
+    "2642-0007": NEJM Catalyst Innovations in Care Delivery
+    # JAMA 系
+    "0098-7484": JAMA
+    "1538-3598": JAMA (online)
+    "2168-6106": JAMA Internal Medicine
+    "2168-6114": JAMA Internal Medicine (online)
+    "2374-2437": JAMA Oncology
+    "2374-2445": JAMA Oncology (online)
+    "2168-6149": JAMA Neurology
+    "2168-6157": JAMA Neurology (online)
+    "2380-6583": JAMA Cardiology
+    "2380-6591": JAMA Cardiology (online)
+    "2168-6254": JAMA Surgery
+    "2168-6262": JAMA Surgery (online)
+    "2168-622X": JAMA Psychiatry
+    "2168-6238": JAMA Psychiatry (online)
+    "2168-6203": JAMA Pediatrics
+    "2168-6211": JAMA Pediatrics (online)
+    "2689-0186": JAMA Health Forum
+    # BMJ 系
+    "0959-8138": BMJ
+    "1756-1833": BMJ (online)
+    "0959-535X": BMJ (print alt)
+    "2754-0413": BMJ Medicine
+    "2044-5415": BMJ Quality & Safety
+    "2044-5423": BMJ Quality & Safety (online)
+    "2632-1009": BMJ Health & Care Informatics
+    "0017-5749": Gut (BMJ)
+    "1468-3288": Gut (BMJ online)
+    "0040-6376": Thorax (BMJ)
+    "1468-3296": Thorax (BMJ online)
     "1759-4774": Nature Reviews Clinical Oncology
     # ---- 机器学习 / 数据挖掘 ----
     "1041-4347": IEEE Transactions on Knowledge and Data Engineering
@@ -87,7 +147,9 @@ white:
     "2836-9386": NEJM AI（NEJM 旗下）
     "2767-3170": PLOS Digital Health
     "0169-2607": Computer Methods and Programs in Biomedicine
+    "1872-7565": Computer Methods and Programs in Biomedicine (online)
     "0010-4825": Computers in Biology and Medicine
+    "1879-0534": Computers in Biology and Medicine (online)
     "1573-689X": Journal of Medical Systems
     "2473-4276": JCO Clinical Cancer Informatics
     "0926-9630": Studies in Health Technology and Informatics（MEDINFO/MIE 会议集，本领域标准渠道）

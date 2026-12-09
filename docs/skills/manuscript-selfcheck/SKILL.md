@@ -45,6 +45,9 @@ description: 投稿前对自己的稿件(md/tex/docx)做对抗性自查——15 
    不止核标题。G8 的标题级核对抓不到立场反引：实测同一文献在一稿之内被引成两个相反立场
    （引它"宣称少标签迁移有效"，而该文结论是 XGBoost 三胜四），也抓不到捏造引语（实测
    一条"逐字引语"在被引原文中并不存在，v10 为此还过债）。逐处语境单独裁决并记录。
+   投稿前同时核对整份参考文献表是否误引已撤稿或被静音/归档文献，以及书籍引句是否已过硬门禁：
+   - 跑 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py health` 与 `scripts/notes_search.py "<关键词或 citekey>" --status all --json` 复核撤稿与全状态覆盖；
+   - 若稿件引用了 `read-book` 产出的书籍逐字引句，先确认 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py verify --slug <Slug>` 返回退出码 `0`（任一章或合计通过率低于 `--min-rate` 时返回 `1` 拦截）。
 5. 任何硬门 ✗ 未修复不投稿。修复后**重跑全部 15 门**（改稿会引入新的不一致——实测
    PRIME 那种"标题与正文相反"就是多轮改稿后残留的）。
 
@@ -79,7 +82,7 @@ grep -n "hour\|window\|epoch\|threshold\|间隔\|窗" manuscript.md
 
 **G8 · 引用回对**。每个 [n]/[@key] 翻到文献表核对真实标题是否支撑该处论断；
 同一条目多处使用时每处语境单独核；转述他人方法的关键词（transformer/ODE/对比学习…）
-与被引论文标题/摘要不得矛盾。标题级核对是下限：立场敏感的引用（支持/反驳某论断的）
+与被引论文标题/摘要不得矛盾；确认所引文献非撤稿条目（`manage_library.py health` / `notes_search.py --status all`），引书核对 `book_digest.py verify` 退出码为 `0`。标题级核对是下限：立场敏感的引用（支持/反驳某论断的）
 走「使用方式」第 4 步的引用卫生轮回原文核立场。
 
 **G9 · 公式符号表**。列出全部符号：一符一义、无跨式撞名、总损失系数不与分项复用、

@@ -59,7 +59,14 @@ def _load() -> None:
         tok = AutoTokenizer.from_pretrained(local_dir)
         model = AutoModelForSequenceClassification.from_pretrained(local_dir)
         device = "mps" if torch.backends.mps.is_available() else "cpu"
-        _scorer = (torch, tok, model.to(device).eval(), device)
+        if device == "mps":
+            try:
+                moved = model.to(device=device, dtype=torch.float16).eval()
+            except Exception:  # noqa: BLE001
+                moved = model.to(device).eval()
+        else:
+            moved = model.to(device).eval()
+        _scorer = (torch, tok, moved, device)
     except Exception as e:  # noqa: BLE001 —— 任何加载失败都走同一条降级路径
         _load_error = "{}: {}".format(type(e).__name__, str(e)[:200])
 

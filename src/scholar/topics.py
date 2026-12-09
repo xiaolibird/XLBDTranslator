@@ -45,7 +45,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..utils.logger import get_logger
 from .grounding import build_pool, check_numbers
-from .notes_index import write_if_changed
+from .notes_index import is_retracted, iter_keepers, keepers_by_citekey, write_if_changed
 from .thresholds import TOPIC_MIN_INDEPENDENT_SOURCES, TOPICS_MIN_SIM, TOPICS_RELATIVE_ALPHA
 from . import coverage as cov
 from . import page_shots
@@ -79,9 +79,34 @@ from .synthesis_common import (  # noqa: F401 —— 下沉共享原语并保留
     _scrub_schema_terms,
     backtranslate_inline_refs,
     flatten_linebreaks,
-    render_evidence_block,
     to_wiki_links,
 )
+
+
+def render_evidence_block(evidences: Sequence[Evidence]) -> str:
+    """喂给 LLM 的证据块。只给编号，不给 citekey；有论文标题时附在头部。"""
+    lines = []
+    for e in evidences:
+        meta = []
+        if e.role:
+            meta.append(ROLE_LABEL.get(e.role, e.role))
+        if e.section:
+            meta.append(e.section)
+        if e.year:
+            meta.append(str(e.year))
+        title = flatten_linebreaks((e.title or "").strip())
+        if title and e.citekey and re.search(
+            r"(?<![A-Za-z0-9_])" + re.escape(e.citekey) + r"(?![A-Za-z0-9_])",
+            title,
+        ):
+            title = ""
+        if title:
+            meta.append("《{}》".format(title))
+        head = "[{}]".format(e.ref)
+        if meta:
+            head += "（{}）".format(" · ".join(meta))
+        lines.append("{} {}".format(head, e.text.strip()))
+    return "\n".join(lines)
 
 logger = get_logger(__name__)
 
@@ -274,12 +299,29 @@ def select_evidence(candidates: Sequence[Evidence], max_evidence: int,
     return out
 
 
+def _get_topics_bm25_index(store):
+    from .bm25_index import BM25Index
+    n = len(store.records)
+    meta = getattr(store, "meta", None)
+    cv = (meta.get("content_version") or "").strip() if isinstance(meta, dict) else ""
+    cached = getattr(store, "_topics_bm25_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == n and cached[1] == cv:
+        return cached[2]
+    idx = BM25Index.build([r.get("text") or "" for r in store.records], content_version=cv)
+    try:
+        setattr(store, "_topics_bm25_cache", (n, cv, idx))
+    except Exception:  # noqa: BLE001
+        pass
+    return idx
+
+
 def retrieve_evidence(spec: TopicSpec, store, embed_client, *,
                       min_sim: float = DEFAULT_MIN_SIM,
                       per_query_k: int = 80,
                       per_paper_cap: int = DEFAULT_PER_PAPER_CAP,
                       bucket_bonus: float = DEFAULT_BUCKET_BONUS,
-                      relative_alpha: float = DEFAULT_RELATIVE_ALPHA) -> List[Evidence]:
+                      relative_alpha: float = DEFAULT_RELATIVE_ALPHA,
+                      hybrid: bool = False) -> List[Evidence]:
     """多 query 向量检索 -> 合并去重 -> select_evidence 定稿。
 
     每个 query 各检索一次而不是把 queries 拼成一句：拼接会把几个概念平均成一个
@@ -292,6 +334,7 @@ def retrieve_evidence(spec: TopicSpec, store, embed_client, *,
     审计发现这会把大量未打 bucket 标签的高质量证据（尤其 manual 系列）整批排除在外，
     于是改成 select_evidence 排序阶段的软加权（见 DEFAULT_BUCKET_BONUS）：命中的证据
     排序靠前，没打标签或标签不匹配的都不受罚，min_sim 门槛判定用的仍是加成前的原始分。
+    hybrid=True 时额外合并 BM25 top 命中，但严格按原始余弦门槛 eff_min 过滤（绝不跳过余弦门）。
     """
     import numpy as np
 
@@ -318,6 +361,10 @@ def retrieve_evidence(spec: TopicSpec, store, embed_client, *,
                        spec.slug, spec.roles or "全部", spec.exclude_sections or "无")
         return []
 
+    bm25_idx = _get_topics_bm25_index(store) if hybrid else None
+    if hybrid:
+        from .bm25_index import bm25_tokenize
+
     best: Dict[str, Evidence] = {}
     # 全部 query 一次批量 embed：EmbeddingClient.embed 本就吃列表（recheck_gaps/
     # find_similar_questions 均如此用），逐条单发是每 query 一次 HTTP 往返——
@@ -330,7 +377,37 @@ def retrieve_evidence(spec: TopicSpec, store, embed_client, *,
         # 冷门 query 退回 floor（见 DEFAULT_RELATIVE_ALPHA 注释与标定表）。
         top1 = hits[0][1] if hits else 0.0
         eff_min = max(min_sim, relative_alpha * top1)
-        for idx, score in hits:
+        candidate_hits = list(hits)
+        if hybrid and bm25_idx is not None:
+            mat = getattr(store, "mat", None)
+            q_arr = np.asarray(vec, dtype=np.float32)
+            all_cos = None
+            if (
+                mat is not None
+                and getattr(mat, "ndim", 0) == 2
+                and mat.shape[0] == len(store.records)
+                and mat.shape[1] == q_arr.shape[0]
+            ):
+                all_cos = mat @ q_arr
+            cos_lookup = (
+                None
+                if all_cos is not None
+                else dict(store.search(vec, mask=mask, top_k=len(store.records)))
+            )
+            seen_idx = {idx for idx, _sc in candidate_hits}
+            bm25_k = max(per_query_k * 2, per_query_k) if per_query_k > 0 else len(store.records)
+            for idx, _bm25_sc in bm25_idx.search(mask, bm25_tokenize(q), top_k=bm25_k):
+                if idx in seen_idx:
+                    continue
+                raw_cos = (
+                    float(all_cos[idx])
+                    if all_cos is not None
+                    else float(cos_lookup.get(idx, -2.0))
+                )
+                if raw_cos >= eff_min:
+                    seen_idx.add(idx)
+                    candidate_hits.append((idx, raw_cos))
+        for idx, score in candidate_hits:
             if score < eff_min:
                 continue
             r = store.records[idx]
@@ -480,6 +557,19 @@ def is_topic_page_file(path) -> bool:
     return name.endswith(".md") and name != "INDEX.md" and not name.startswith("_")
 
 
+def _parse_dt_compatible(raw_ts: Any, ref: datetime) -> Optional[datetime]:
+    """解析 ISO 时间戳，并对齐 `ref` 的 tzinfo 避免 naive/aware 相减抛 TypeError。"""
+    try:
+        dt = datetime.fromisoformat(str(raw_ts or ""))
+    except ValueError:
+        return None
+    if dt.tzinfo is None and ref.tzinfo is not None:
+        return dt.replace(tzinfo=ref.tzinfo)
+    if dt.tzinfo is not None and ref.tzinfo is None:
+        return dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
 def stale_topic_slugs(topics_dir: Path, specs: Sequence[TopicSpec], *,
                       max_age_days: float = 30.0,
                       now: Optional[datetime] = None,
@@ -523,9 +613,8 @@ def stale_topic_slugs(topics_dir: Path, specs: Sequence[TopicSpec], *,
         slug = str(fm["topic"])
         if slug not in by_slug:
             continue
-        try:
-            gen_at = datetime.fromisoformat(str(fm.get("generated_at") or ""))
-        except ValueError:
+        gen_at = _parse_dt_compatible(fm.get("generated_at"), now)
+        if gen_at is None:
             continue
         if (now - gen_at).total_seconds() > max_age_days * 86400:
             out.append((gen_at, slug))
@@ -651,9 +740,8 @@ def _cooldown_remaining_hours(rec: Optional[Dict[str, Any]], now: datetime) -> f
     last = rec.get("last_failed_at")
     if not isinstance(n, int) or n <= 0 or not isinstance(last, str):
         return 0.0
-    try:
-        last_dt = datetime.fromisoformat(last)
-    except ValueError:
+    last_dt = _parse_dt_compatible(last, now)
+    if last_dt is None:
         return 0.0
     hours = RETRY_COOLDOWN_HOURS[min(n, len(RETRY_COOLDOWN_HOURS)) - 1]
     return hours - (now - last_dt).total_seconds() / 3600.0
@@ -709,8 +797,8 @@ def filter_retry_cooldown(topics_dir, slugs: Sequence[str], *,
 def attach_titles(evidences: Sequence[Evidence], index: dict) -> None:
     """就地补上论文标题（向量库 chunk 不存 title，证据表里没标题很难核验）。"""
     titles = {
-        e.get("citekey"): (e.get("title") or "")
-        for e in (index.get("papers") or []) if isinstance(e, dict)
+        ck: (e.get("title") or "")
+        for ck, e in keepers_by_citekey(index, include_retracted=True).items()
     }
     for ev in evidences:
         if not ev.title:
@@ -831,11 +919,12 @@ def validate_synthesis(data: dict, evidences: Sequence[Evidence]
     for d in (data.get("disputes") or []):
         if not isinstance(d, dict):
             continue
-        mine = set()
+        mine_a: set = set()
+        mine_b: set = set()
         # issue 渲染成 `### 标题`，不往标题里塞 [@key]，只剥 citekey、换字段名
         issue = _scrub_schema_terms(_clean_text(d.get("issue"), report))
-        pos_a = _free_text(d.get("position_a"), mine)
-        pos_b = _free_text(d.get("position_b"), mine)
+        pos_a = _free_text(d.get("position_a"), mine_a)
+        pos_b = _free_text(d.get("position_b"), mine_b)
         refs_a = _resolve_refs(d.get("evidence_a"), ev_map, report)
         refs_b = _resolve_refs(d.get("evidence_b"), ev_map, report)
         # 分歧必须两侧都有证据，否则它只是一条普通论断被写成了争议
@@ -851,9 +940,12 @@ def validate_synthesis(data: dict, evidences: Sequence[Evidence]
             report.dropped_disputes += 1
             continue
         # 分歧两侧同样带数字，同样会失真——bench 是在渲染后的页面上测的，两侧都算
-        inline.update(mine)
-        _check_grounding(pos_a, refs_a, ev_map, report, len(evidences), "分歧·一方")
-        _check_grounding(pos_b, refs_b, ev_map, report, len(evidences), "分歧·另一方")
+        inline.update(mine_a)
+        inline.update(mine_b)
+        all_refs_a = sorted(set(refs_a) | mine_a, key=lambda r: int(r[1:]))
+        all_refs_b = sorted(set(refs_b) | mine_b, key=lambda r: int(r[1:]))
+        _check_grounding(pos_a, all_refs_a, ev_map, report, len(evidences), "分歧·一方")
+        _check_grounding(pos_b, all_refs_b, ev_map, report, len(evidences), "分歧·另一方")
         disputes.append({
             "issue": issue,
             "position_a": pos_a, "refs_a": refs_a, "citekeys_a": _refs_to_keys(refs_a),
@@ -871,6 +963,8 @@ def validate_synthesis(data: dict, evidences: Sequence[Evidence]
         "disputes": disputes,
         "gaps": gaps,
         "inline_refs": sorted(inline, key=lambda r: int(r[1:])),
+        "ungrounded_claims": report.ungrounded_claims,
+        "ungrounded_numbers": report.ungrounded_numbers,
     }, report
 
 
@@ -926,7 +1020,8 @@ def render_generated_block(spec: TopicSpec, synthesis: dict,
                            crop_prefix: str = "../",
                            coverage: Optional["cov.CoverageContext"] = None,
                            stub: Optional["cov.Sufficiency"] = None,
-                           force_command: str = "") -> str:
+                           force_command: str = "",
+                           report: Optional[ValidationReport] = None) -> str:
     """哨兵之间的正文：总述 → 小节论断 → 分歧 → 缺口 → 证据表。
 
     证据表列出全部召回证据（含未被引用的），并标注哪些没被用上。
@@ -952,6 +1047,16 @@ def render_generated_block(spec: TopicSpec, synthesis: dict,
         lines += cov.render_coverage_block(coverage, profile, kind="topic")
     if stub is not None:
         lines += cov.render_insufficient_section(stub, kind="topic", force_command=force_command)
+    n_ung_claims = (report.ungrounded_claims if report is not None
+                    else int(synthesis.get("ungrounded_claims") or 0))
+    n_ung_nums = (report.ungrounded_numbers if report is not None
+                  else int(synthesis.get("ungrounded_numbers") or 0))
+    if n_ung_claims > 0:
+        ung_note = "⚠️ 数字接地提示：本页有 {} 条论断包含所引证据中未出现的数字".format(n_ung_claims)
+        if n_ung_nums > 0:
+            ung_note += "（共 {} 个未接地数字）".format(n_ung_nums)
+        ung_note += "，引用前请回原句核对。"
+        lines += ["> " + ung_note, ""]
     if synthesis["summary"]:
         lines += [synthesis["summary"], ""]
 
@@ -1274,7 +1379,7 @@ def build_topic(spec: TopicSpec, *, store, embed_client, llm, index: dict,
     gen_block = render_generated_block(spec, synthesis, evidences,
                                        crops=page_shots.crop_index(
                                            Path(topics_dir).parent / page_shots._SHOT_SUBDIR),
-                                       coverage=ctx)
+                                       coverage=ctx, report=report)
     n_disputes = len(synthesis["disputes"])
     # W1（lost update）：synthesize_topic 实测一页要 3-4 分钟，用户完全可能在这期间在
     # Obsidian 里编辑「我的批注」区，也可能在 Properties 面板加一个自定义 frontmatter
@@ -1854,6 +1959,7 @@ class PageAudit:
     n_cites: int = 0
     dead_keys: List[str] = field(default_factory=list)      # 索引里查不到的 citekey
     bare_cites: List[str] = field(default_factory=list)     # 残留的裸引用（G1，见下）
+    residual_refs: List[str] = field(default_factory=list)  # 生成块正文残留的证据编号
     n_evidence: int = 0
     unanchored: List[str] = field(default_factory=list)     # 原句在索引里逐字找不到
     used_ratio: float = 0.0
@@ -1861,7 +1967,8 @@ class PageAudit:
 
     @property
     def ok(self) -> bool:
-        return not self.dead_keys and not self.unanchored and not self.bare_cites
+        return (not self.dead_keys and not self.unanchored
+                and not self.bare_cites and not self.residual_refs)
 
 
 def audit_topic_pages(topics_dir: Path, index: dict) -> List[PageAudit]:
@@ -1877,11 +1984,15 @@ def audit_topic_pages(topics_dir: Path, index: dict) -> List[PageAudit]:
       - **失锚**：证据表里的原句在该篇 highlights 里逐字找不到（精读被重写过）。
         这类最隐蔽——citekey 还活着，页面读起来毫无破绽，但那句话已经不是它说的了。
     """
-    alive = {p["citekey"] for p in (index.get("papers") or [])
-             if isinstance(p, dict) and p.get("citekey") and not p.get("duplicate_of")}
+    collisions = set(index.get("citekey_collisions") or ())
+    alive = {
+        p["citekey"]
+        for p in iter_keepers(index, include_retracted=False)
+        if p.get("citekey") and p["citekey"] not in collisions
+    }
     hl_by_key: Dict[str, set] = {}
-    for p in (index.get("papers") or []):
-        if isinstance(p, dict) and p.get("citekey"):
+    for p in iter_keepers(index, include_retracted=True):
+        if p.get("citekey"):
             # 换行归一化必须与 render_generated_block 的展示口径一致（那里对 e.text
             # 做过 .replace("\n"," ")）：否则页面上已折叠成单行的引文，与这里原始
             # 带换行的 highlight 字符串永远逐字对不上，会把完全正常的证据误报成
@@ -1900,7 +2011,7 @@ def audit_topic_pages(topics_dir: Path, index: dict) -> List[PageAudit]:
             text = path.read_text(encoding="utf-8")
         except OSError:
             continue
-        fm, _ = split_frontmatter(text)
+        fm, body = split_frontmatter(text)
         if not isinstance(fm, dict) or not fm.get("topic"):
             continue
         a = PageAudit(slug=str(fm["topic"]))
@@ -1912,12 +2023,18 @@ def audit_topic_pages(topics_dir: Path, index: dict) -> List[PageAudit]:
         # 变红——`--verify` 的价值全在于"报警了就一定有事"，噪音会直接毁掉这个信号。
         # （dead_keys 仍按全文件扫：批注区里写 `[@key]` 是真打算引用，键失效值得提醒，
         #   且它要求完整的方括号语法，误报率远低于裸 @。）
-        gen_block = text
-        end = text.find(GEN_END)
+        gen_block = body if isinstance(body, str) else ""
+        end = gen_block.find(GEN_END)
         if end >= 0:
-            gen_block = text[:end]
+            gen_block = gen_block[:end]
         stripped = _BRACKET_CITE_RE.sub("", gen_block)
         a.bare_cites = sorted(set(_BARE_CITE_ONLY_RE.findall(stripped)))
+        cut = gen_block.find("## 本页证据")
+        prose = gen_block[:cut] if cut >= 0 else gen_block
+        prose = "\n".join(ln for ln in prose.splitlines() if not re.match(r"^\s+>\s+-\s", ln))
+        a.residual_refs = sorted(
+            {"E{}".format(int(m.group(1))) for m in _INLINE_REF_RE.finditer(prose)},
+            key=lambda r: int(r[1:]))
         rows = _EVIDENCE_ROW_RE.findall(text)
         a.n_evidence = len(rows)
         used = sum(1 for mark, _, _, _ in rows if mark == "●")
@@ -1956,6 +2073,7 @@ def sync_topics_to_vault(notes_dir: Path, vault_dir: Path, filenames: Dict[str, 
     此前一致——当前唯一调用方 `build_vault.py` 还没接这个参数。
     """
     notes_dir, vault_dir = Path(notes_dir), Path(vault_dir)
+    from .lint_checks import LINT_GENERATOR
     # None = 不做退役标记（调用方没传 specs）；非 None 时是"当前仍在配置里的 slug 集合"，
     # 不在其中的就是退役页。
     current_slugs = {s.slug for s in specs} if specs is not None else None
@@ -2043,7 +2161,8 @@ def sync_topics_to_vault(notes_dir: Path, vault_dir: Path, filenames: Dict[str, 
         fm_text = _render_frontmatter(fm_v)
 
         existing = dst.read_text(encoding="utf-8") if dst.exists() else None
-        content, status = merge_topic_page(fm_text, gen_v, existing)
+        content, status = merge_topic_page(
+            fm_text, gen_v, existing, generator=LINT_GENERATOR if is_lint else None)
         if content is None:
             report["conflicts"].append(slug)
             continue

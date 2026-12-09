@@ -57,6 +57,7 @@ from src.scholar.embed_store import (                                     # noqa
     DB_NAME, INDEX_NAME, VectorStore, VectorStoreError, read_index_generated_at,
 )
 from src.scholar.llm_client import LLMClient                              # noqa: E402
+from src.scholar.notes_index import load_index_file                       # noqa: E402
 from src.scholar import lint as L                                         # noqa: E402
 from src.scholar import topics as T                                       # noqa: E402
 from src.utils.logger import get_logger                                   # noqa: E402
@@ -136,11 +137,9 @@ def main() -> int:
         print("找不到索引：{}\n先跑：PYTHONPATH=. python scripts/notes_index.py".format(index_path),
               file=sys.stderr)
         return 2
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        assert isinstance(index.get("papers"), list)
-    except Exception as exc:
-        print("索引损坏（{}）：{}".format(type(exc).__name__, index_path), file=sys.stderr)
+    index, err = load_index_file(index_path)
+    if err:
+        print("索引损坏或不可用（{}）：{}".format(err, index_path), file=sys.stderr)
         return 2
     if not topics_dir.exists():
         # 四项里有三项读概念页。没有概念页时撤稿检查仍然成立且有价值，所以不退出，
@@ -186,62 +185,59 @@ def main() -> int:
     # 「本轮没有判定为张力的句对」，读起来就是「查过了，很干净」，是这份报告最该
     # 避免的失败模式（同撤稿那节写分母的理由）。只有真的调过 LLM 才置 False。
     contradictions_skipped = True
+    infra_error = False
     if not args.skip_contradictions:
         db_path = notes_dir / DB_NAME
+        store = None
         try:
             store = VectorStore.load(db_path)
         except VectorStoreError as e:
             print("❌ 向量库不可用：{}".format(e), file=sys.stderr)
-            return 2
-        # 陈旧库的 citekey 可能是已改名/已删除的旧键（同 build_topics.py 的处理）：
-        # 只提醒不阻塞——这里是人工发起的命令，用户看得见这行。
-        warn = store.freshness_warning(read_index_generated_at(index_path))
-        if warn:
-            print(warn, file=sys.stderr)
-        # 注意这条链路**不需要 EmbeddingClient**：候选生成是库内向量两两点积
-        # （citable 子集 × refutable 子集），从头到尾没有"把一句新文本变成向量"的
-        # 需求，所以既不依赖 Ollama 在线，也不存在"查询向量与库向量模型不一致"的
-        # 风险（一个库只有一个模型）。build_topics.py 那边要 probe 是因为它要现场
-        # embed queries，那个理由在这里不成立——照抄过来只会凭空多一个能挂的依赖。
-        print("⚔️ 对撞候选：全库跨论文「可引用证据 ↔ 可反驳观点」句对（≥{}）……".format(
-            args.pair_min_sim))
-        candidates = L.find_contradiction_candidates(
-            store, min_sim=args.pair_min_sim, max_pairs=args.max_pairs)
-        L.attach_pair_titles(candidates, index)
-        counts.candidates = len(candidates)
-        print("   候选 {} 对".format(len(candidates)))
-        for p in candidates[:5]:
-            print("   {} {:.3f}  [@{}] ↔ [@{}]".format(p.ref, p.score, p.a.citekey, p.b.citekey))
-
-        if args.dry_run:
-            print("   --dry-run：不调 LLM 裁决")
-            # 候选数是真跑出来的，即使没裁决也如实记；contradictions 保持 None
-            # （未裁决），两者语义不同，别用 0 把它们抹平。
-        elif not candidates:
-            # 候选 0 对是**真实且已完成**的扫描结论（"全库没有任何一对同题反向证据
-            # 达到相似度阈值"），不是"没跑"。标成 skipped 会让报告谎报未执行。
-            contradictions_skipped = False
-            counts.contradictions = 0
-            counts.batches_failed = 0
-        else:
-            try:
-                template = L.load_prompt_template(repo_path(args.prompt))
-            except T.TopicError as e:
-                print("❌ {}".format(e), file=sys.stderr)
+            if not counts.retracted:
                 return 2
-            llm = LLMClient(settings.llm)
-            try:
-                verdicts, vrep = L.adjudicate_contradictions(
-                    llm, candidates, template,
-                    batch_size=args.batch_size, model=args.model)
-            finally:
-                llm.close()
-            contradictions_skipped = False
-            counts.contradictions = sum(
-                1 for v in verdicts if v.relation in L.REPORTABLE_RELATIONS)
-            counts.batches_failed = vrep.batches_failed
-            print("   裁决 {} 对 · 张力 {} 处 · 失败 {} 批".format(
-                vrep.judged, counts.contradictions, vrep.batches_failed))
+            infra_error = True
+        if store is not None:
+            warn = store.freshness_warning(read_index_generated_at(index_path))
+            if warn:
+                print(warn, file=sys.stderr)
+            print("⚔️ 对撞候选：全库跨论文「可引用证据 ↔ 可反驳观点」句对（≥{}）……".format(
+                args.pair_min_sim))
+            candidates = L.find_contradiction_candidates(
+                store, min_sim=args.pair_min_sim, max_pairs=args.max_pairs)
+            L.attach_pair_titles(candidates, index)
+            counts.candidates = len(candidates)
+            print("   候选 {} 对".format(len(candidates)))
+            for p in candidates[:5]:
+                print("   {} {:.3f}  [@{}] ↔ [@{}]".format(p.ref, p.score, p.a.citekey, p.b.citekey))
+
+            if args.dry_run:
+                print("   --dry-run：不调 LLM 裁决")
+            elif not candidates:
+                contradictions_skipped = False
+                counts.contradictions = 0
+                counts.batches_failed = 0
+            else:
+                try:
+                    template = L.load_prompt_template(repo_path(args.prompt))
+                except T.TopicError as e:
+                    print("❌ {}".format(e), file=sys.stderr)
+                    if not counts.retracted:
+                        return 2
+                    infra_error = True
+                else:
+                    llm = LLMClient(settings.llm)
+                    try:
+                        verdicts, vrep = L.adjudicate_contradictions(
+                            llm, candidates, template,
+                            batch_size=args.batch_size, model=args.model)
+                    finally:
+                        llm.close()
+                    contradictions_skipped = False
+                    counts.contradictions = sum(
+                        1 for v in verdicts if v.relation in L.REPORTABLE_RELATIONS)
+                    counts.batches_failed = vrep.batches_failed
+                    print("   裁决 {} 对 · 张力 {} 处 · 失败 {} 批".format(
+                        vrep.judged, counts.contradictions, vrep.batches_failed))
 
     # ---- 陈旧论断 / 覆盖缺口（纯计算）----
     stale_claims = []
@@ -417,7 +413,7 @@ def main() -> int:
     # 普通通知。退出码只有一个，让发现赢。
     if counts.retracted:
         return 1
-    return 2 if status == "conflict" else 0
+    return 2 if (status == "conflict" or infra_error) else 0
 
 
 if __name__ == "__main__":

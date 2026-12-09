@@ -263,14 +263,49 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 "informative missingness"）。这类场景改用语义检索（在 XLBDTranslator-dev 仓库根目录跑）：
 
 ```bash
-PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py <中文或英文查询...> [--role citable|refutable|method] [--series auto|manual|book] [--book CITEKEY] [--limit N] [--cite] [--json]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py <中文或英文查询...> \
+  [--role citable|refutable|method] [--series auto|manual|book] [--book CITEKEY] \
+  [--year-from YYYY] [--year-to YYYY] [--venue VENUE] [--tag TAG] [--project PROJ] \
+  [--status active|muted|archived|all] [--include-muted] [--include-archived] \
+  [--rerank-pool N] [--limit N] [--cite] [--json]
 ```
 
-**书籍证据**：`--series book` 只看书、`--book <citekey>` 只看某一本（专著传书的 citekey，编著传所属书的 `book_key`，两侧都收）。书籍命中的句子在人读模式显示为 `⟨p.247⟩`，`--cite` 会产出带 pandoc 页码定位符的引用串 `[@little2020rubin, p. 247]`——**引用几百页的书必须带定位符**，不带等于没标出处。
+**常用过滤与检索通道**：
+- 结构化过滤：`--year-from` / `--year-to`（出版年份区间）、`--venue`（期刊/会议名过滤）、`--tag` / `--project`（按馆藏标签/项目过滤，配合 `manage_library.py`）、`--status` / `--include-muted` / `--include-archived`（控制策展可见性，默认隐藏 `muted` 与 `archived`；`RETRACTED` 撤稿条目独立硬排除）。
+- `--rerank-pool N`：控制交给 `bge-reranker-v2-m3` 交叉编码器重排的候选池大小；BM25 稀疏检索采用英文词 + **CJK 2-gram** + 两字母缩写分词（`bm25_tokenize`），并带 **citekey 泳道**支持按 citekey 精确直达。
+- **书籍证据**：`--series book` 只看书、`--book <citekey>` 只看某一本（专著传书的 citekey，编著传所属书的 `book_key`，两侧都收）。书籍命中的句子在人读模式显示为 `⟨p.247⟩`，`--cite` 会产出带 pandoc 页码定位符的引用串 `[@little2020rubin, p. 247]`——**引用几百页的书必须带定位符**，不带等于没标出处。
 
 `--mode` 默认 `hybrid`（向量 + BM25 关键词 RRF 融合，展示集默认再经 bge-reranker 重排——头行会标「已重排」，余弦分不再单调递减，判强弱看分不看位次；也可 `--mode dense`/`--mode sparse`；
 `sparse` 查询时不需要 Ollama，但仍要求向量库已构建）。分工：确切术语/citekey/role 硬门槛
 用 `notes_query`；中文找英文文献、换述同义词、或 `notes_query` 空手时用 `notes_search`。
+
+## 馆藏策展与多研究方向 Profile
+
+### 馆藏管理与体检（`scripts/manage_library.py`）
+
+用于管理文献库元信息、策展状态与健康检查，不直接篡改原始札记 `.md`：
+- **严格隔离策展状态与撤稿态**：`muted`（静音）/ `archived`（归档）仅控制检索默认可见性（可通过 `--include-muted` / `--include-archived` 或 `--status` 调出）；`RETRACTED`（`⚑ RETRACTED`）属于学术诚信硬状态，在 `all_references.json` 与默认检索/合成中始终硬排除，不可与策展态混同。
+- 子命令：`stats`（库统计）、`health`（撤稿/撞键/索引与向量新鲜度体检）、`list`（按条件列条目）、`status`（设置策展状态）、`tag`（增删标签）、`project`（设置所属项目）、`note`（记录策展备注）、`export-bib`（按 tag/project/status 等过滤导出书目并排除撤稿）。
+
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py stats
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py health
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py tag <citekey> --add <tag...>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py status <citekey> --set active|muted|archived
+```
+
+### 研究方向 Profile 管理（`scripts/manage_profile.py`）
+
+管理 `config/profiles/*.yaml` 多主题配置（`overlay` 继承 `default` 或 `--standalone` 独立定义），通过 `config/active_profile`、`SCHOLAR_PROFILE` 或各 CLI `--profile` 切换：
+
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py list
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py show [name]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py use <name>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py create <name> [--standalone] [--from BASE]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py validate [name]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_profile.py diff <name>
+```
 
 ⚠️ **覆盖面警告**：有句级证据（highlights）的条目约三成（精确数见 output/scholar_notes/AGENTS.md，实时数以 literature_index.json 为准），
 语义检索的向量库同理。命中若标注"该篇无精读句级证据"，是真的没有，不是这次没搜到——别当成

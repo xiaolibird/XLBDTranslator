@@ -58,7 +58,9 @@ def main():
     ap.add_argument("--since", default=None, help="强制重扫 >= 此月份（YYYY-MM）")
     ap.add_argument("--until", default=None, help="强制重扫 <= 此月份（YYYY-MM）")
     ap.add_argument("--fix-collisions", action="store_true",
-                    help="自动修复 citekey 撞键（后出现月加 b/c 后缀，改 md+references.json）")
+                    help="自动修复 citekey 撞键（后出现月加 b/c 后缀，改 md+references.json；可配 --dry-run 预览）")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="与 --fix-collisions 连用：仅打印撞键改键计划，不写盘")
     ap.add_argument("--fix-inline-citekeys", action="store_true",
                     help="修复 duplicate 条目行内 citekey 与 keeper 不一致（默认只打印计划；配 --apply 落盘。"
                          "stale-dup 形态改 dup 所在月三处；suffix-keeper 形态把 keeper 的 <基键>b 改回基键）")
@@ -82,17 +84,19 @@ def main():
                   "请手动跑 `PYTHONPATH=. python scripts/notes_embed.py` 后再引用。")
             rc = 1
         if not args.apply:
-            # dry-run：不顺手重建索引（fix_inline_citekeys 已 update_index 一次）。
-            # --fix-collisions 没有独立 dry-run（fix_citekey_collisions 一跑就落盘），
-            # 此前组合传参时它被静默跳过、连一行提示都没有——用户以为看到的是两项
-            # 检查的完整预览。出声说明，单独跑才执行。
-            if args.fix_collisions:
-                print("⏭ --fix-collisions 本次被跳过（它无 dry-run、一跑就落盘）："
-                      "请在确认上面的预览后单独运行 --fix-collisions")
-            return rc
+            if args.fix_collisions and not args.dry_run:
+                print("⏭ --fix-collisions 本次被跳过（单独运行或配 --dry-run 预览）")
+            if not (args.fix_collisions and args.dry_run):
+                return rc
     if args.fix_collisions:
         side = {}
-        n = fix_citekey_collisions(notes_dir, side_out=side)
+        n = fix_citekey_collisions(notes_dir, side_out=side, apply=not args.dry_run)
+        if args.dry_run:
+            planned = side.get("planned") or []
+            print("📋 撞键改键计划 {} 条（dry-run，未写盘）：".format(len(planned)))
+            for pl in planned:
+                print("   {} → {}   {} / {}".format(pl["old"], pl["new"], pl["month"], pl["note_file"]))
+            return rc
         print("🔧 撞键改键 {} 篇".format(n))
         if side.get("error"):
             print("\n⛔ 改键已落盘，但向量库自动同步失败——检索会吐已注销的旧 citekey。"

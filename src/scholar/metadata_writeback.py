@@ -148,11 +148,15 @@ def _match_bundle(entry: Dict[str, Any], notes_dir: Path) -> Optional[Path]:
         return None
     doi = (entry.get("doi") or "").strip().lower()
     title = _norm(entry.get("title"))
-    for bf, b_doi, b_title in _bundle_dir_rows(mdir):
-        if doi and b_doi == doi:
-            return bf
-        if not doi and title and b_title == title:
-            return bf
+    rows = _bundle_dir_rows(mdir)
+    if doi:
+        for bf, b_doi, _ in rows:
+            if b_doi == doi:
+                return bf
+    if title:
+        for bf, b_doi, b_title in rows:
+            if b_title == title and (not doi or not b_doi):
+                return bf
     return None
 
 

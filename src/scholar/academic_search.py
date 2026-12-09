@@ -8,11 +8,13 @@
 
 HTTP 抓取与 XML 解析分离，便于单元测试（解析函数是纯函数，可直接喂样例 XML）。
 """
+import hashlib
+import os
 import re
 import time
-import hashlib
 from datetime import datetime, date, timedelta, timezone
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -76,6 +78,9 @@ class AcademicSearchClient:
 
     ARXIV_API = "https://export.arxiv.org/api/query"
     EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    EPMC_API = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+    OPENALEX_API = "https://api.openalex.org/works"
+    S2_API = "https://api.semanticscholar.org/graph/v1"
 
     def __init__(self, timeout: float = 20.0, email: str = "", tool: str = "xlbd-scholar-digest"):
         self.email = email
@@ -102,11 +107,12 @@ class AcademicSearchClient:
     # ---------------- arXiv ----------------
 
     def search_arxiv(self, query: str, max_results: int = 25, days: Optional[int] = None,
-                     date_range: Optional[Tuple[date, date]] = None) -> List[Dict[str, Any]]:
+                     date_range: Optional[Tuple[date, date]] = None,
+                     *, sort: str = "date") -> List[Dict[str, Any]]:
         """按检索式抓 arXiv，返回归一化 dict 列表。
 
         date_range 指定 [start,end] 时把 submittedDate 过滤进检索式并翻页（历史月份在结果深处，
-        不能只取首页）；否则沿用 days 客户端裁剪。异常向上抛，由调用方决定容错。
+        不能只取首页）；否则沿用 days 客户端裁剪。sort 支持 "date" / "relevance"。
         """
         if max_results <= 0:
             # page=0 时下一行 `max_results // page` 直接 ZeroDivisionError，且会被
@@ -114,6 +120,7 @@ class AcademicSearchClient:
             # 本仓库 gmail_client 用的恰是「0=不限」惯例，这里明确拒绝该语义防误用。
             logger.warning("arXiv 检索 max_results={} 非法（须 ≥1），返回空".format(max_results))
             return []
+        sort_by = "relevance" if sort == "relevance" else "submittedDate"
         q = query
         if date_range:
             s, e = date_range
@@ -128,7 +135,7 @@ class AcademicSearchClient:
             pages_fetched += 1
             params = {
                 "search_query": q, "start": start, "max_results": page,
-                "sortBy": "submittedDate", "sortOrder": "descending",
+                "sortBy": sort_by, "sortOrder": "descending",
             }
             resp = _get_retry(self._client, self.ARXIV_API, params=params)
             resp.raise_for_status()
@@ -141,7 +148,7 @@ class AcademicSearchClient:
             start += page
             time.sleep(_ARXIV_PAGE_DELAY)  # arXiv 条款：请求间隔 ≥3 秒
         if pages_fetched >= max_pages:
-            logger.warning("arXiv 检索触及最大页数上限 %d（已取 %d 条），可能未取完", max_pages, len(items))
+            logger.warning("arXiv 检索触及最大页数上限 {}（已取 {} 条），可能未取完", max_pages, len(items))
         items = items[:max_results]
         if days is not None and not date_range:
             cutoff = datetime.now(timezone.utc).date() - timedelta(days=days)
@@ -193,39 +200,79 @@ class AcademicSearchClient:
     # ---------------- PubMed ----------------
 
     def search_pubmed(self, query: str, max_results: int = 25, days: Optional[int] = None,
-                      date_range: Optional[Tuple[date, date]] = None) -> List[Dict[str, Any]]:
+                      date_range: Optional[Tuple[date, date]] = None,
+                      *, sort: str = "date", datetype: str = "pdat",
+                      api_key: str = "") -> List[Dict[str, Any]]:
         """esearch 取 PMID → efetch 取详情，返回归一化 dict 列表。
 
-        date_range 指定 [start,end] 时用 mindate/maxdate+datetype=pdat（历史区间）；否则沿用 reldate。
+        date_range 指定 [start,end] 时用 mindate/maxdate；否则沿用 reldate。
+        datetype 支持 "pdat"（发表日）/ "edat"（Entrez 入库日）/ "crdt"（创建日）。
         """
         if max_results <= 0:
             logger.warning("PubMed 检索 max_results={} 非法（须 ≥1），返回空".format(max_results))
             return []
-        esearch_params = {
-            "db": "pubmed",
-            "term": query,
-            "retmax": max_results,
-            "retmode": "json",
-            "sort": "date",
-            "tool": self.tool,
-        }
-        if self.email:
-            esearch_params["email"] = self.email
-        if date_range:
-            s, e = date_range
-            esearch_params["mindate"] = s.strftime("%Y/%m/%d")
-            esearch_params["maxdate"] = e.strftime("%Y/%m/%d")
-            esearch_params["datetype"] = "pdat"
-        elif days is not None:
-            esearch_params["reldate"] = days
-            esearch_params["datetype"] = "pdat"
+        dt_type = datetype if datetype in ("pdat", "edat", "crdt") else "pdat"
+        sort_param = "relevance" if sort == "relevance" else "date"
+        delay = 0.11 if api_key else 0.34
+        ids: List[str] = []
+        total_count = 0
+        retstart = 0
+        while len(ids) < max_results:
+            esearch_params: Dict[str, Any] = {
+                "db": "pubmed",
+                "term": query,
+                "retmax": min(10000, max_results - len(ids)),
+                "retmode": "json",
+                "sort": sort_param,
+                "tool": self.tool,
+            }
+            if retstart:
+                esearch_params["retstart"] = retstart
+            if self.email:
+                esearch_params["email"] = self.email
+            if api_key:
+                esearch_params["api_key"] = api_key
+            if date_range:
+                s, e = date_range
+                esearch_params["mindate"] = s.strftime("%Y/%m/%d")
+                esearch_params["maxdate"] = e.strftime("%Y/%m/%d")
+                esearch_params["datetype"] = dt_type
+            elif days is not None:
+                esearch_params["reldate"] = days
+                esearch_params["datetype"] = dt_type
 
-        resp = _get_retry(self._client, f"{self.EUTILS}/esearch.fcgi", params=esearch_params)
-        resp.raise_for_status()
-        try:
-            ids = resp.json().get("esearchresult", {}).get("idlist", [])
-        except Exception:
-            ids = []
+            resp = _get_retry(self._client, f"{self.EUTILS}/esearch.fcgi", params=esearch_params)
+            resp.raise_for_status()
+            try:
+                payload = resp.json()
+            except Exception as exc:
+                raise RuntimeError("PubMed esearch JSON 解析失败: {}".format(exc)) from exc
+            if not isinstance(payload, dict):
+                raise RuntimeError("PubMed esearch 响应格式异常: {!r}".format(type(payload).__name__))
+            if payload.get("error"):
+                raise RuntimeError("PubMed esearch 返回错误: {}".format(payload.get("error")))
+            res_obj = payload.get("esearchresult")
+            if not isinstance(res_obj, dict):
+                raise RuntimeError("PubMed esearch 响应缺少 esearchresult")
+            if res_obj.get("ERROR"):
+                raise RuntimeError("PubMed esearch 返回错误: {}".format(res_obj.get("ERROR")))
+            batch_ids = list(res_obj.get("idlist") or [])
+            try:
+                total_count = int(res_obj.get("count") or len(batch_ids))
+            except (TypeError, ValueError):
+                total_count = len(batch_ids)
+            if not batch_ids:
+                break
+            ids.extend(batch_ids)
+            retstart += len(batch_ids)
+            if retstart >= total_count or len(ids) >= max_results:
+                break
+            time.sleep(delay)
+
+        ids = ids[:max_results]
+        if total_count > len(ids):
+            logger.warning("PubMed 命中 {} 篇，受 max_results={} 限制本次仅取 {} 篇（可能截断）",
+                           total_count, max_results, len(ids))
         if not ids:
             return []
 
@@ -235,8 +282,8 @@ class AcademicSearchClient:
         items: List[Dict[str, Any]] = []
         for chunk_start in range(0, len(ids), efetch_batch):
             chunk_ids = ids[chunk_start:chunk_start + efetch_batch]
-            time.sleep(0.34)  # NCBI 礼貌限速（<3 req/s）
-            efetch_params = {
+            time.sleep(delay)  # NCBI 礼貌限速（无 key <3 req/s）
+            efetch_params: Dict[str, Any] = {
                 "db": "pubmed",
                 "id": ",".join(chunk_ids),
                 "retmode": "xml",
@@ -244,6 +291,8 @@ class AcademicSearchClient:
             }
             if self.email:
                 efetch_params["email"] = self.email
+            if api_key:
+                efetch_params["api_key"] = api_key
             resp2 = _get_retry(self._client, f"{self.EUTILS}/efetch.fcgi", params=efetch_params)
             resp2.raise_for_status()
             items.extend(self.parse_pubmed(resp2.text))
@@ -262,7 +311,8 @@ class AcademicSearchClient:
             article = medline.find("Article")
             if article is None:
                 continue
-            title = (article.findtext("ArticleTitle") or "").strip()
+            title_el = article.find("ArticleTitle")
+            title = re.sub(r"\s+", " ", "".join(title_el.itertext())).strip() if title_el is not None else ""
             # 摘要可能有多段（结构化）
             abstract_parts = []
             for ab in article.findall("./Abstract/AbstractText"):
@@ -308,6 +358,29 @@ class AcademicSearchClient:
                     # PubMed 绝大多数只给到 Year+Month，补出来的「1 号」是假的
                     date_precision = ("day" if raw_d else
                                       "month" if raw_m else "year") if published else None
+                else:
+                    med_date = (pubdate.findtext("MedlineDate") or "").strip()
+                    m_year = re.search(r"(\d{4})", med_date)
+                    if m_year:
+                        published = _safe_date(m_year.group(1), "1", "1")
+                        date_precision = "year" if published else None
+
+            pub_types = [
+                pt.text.strip()
+                for pt in article.findall("./PublicationTypeList/PublicationType")
+                if pt.text and pt.text.strip()
+            ]
+            mesh_terms = [
+                dn.text.strip()
+                for dn in medline.findall("./MeshHeadingList/MeshHeading/DescriptorName")
+                if dn.text and dn.text.strip()
+            ]
+            issns: List[str] = []
+            for el_issn in list(article.findall("./Journal/ISSN")) + list(medline.findall("./MedlineJournalInfo/ISSNLinking")):
+                val = (el_issn.text or "").strip()
+                if val and val not in issns:
+                    issns.append(val)
+            journal_abbrev = (medline.findtext("./MedlineJournalInfo/MedlineTA") or "").strip() or None
 
             if not title:
                 continue
@@ -317,6 +390,10 @@ class AcademicSearchClient:
                 "abstract": abstract,
                 "authors": authors,
                 "journal": journal,
+                "journal_abbrev": journal_abbrev,
+                "issns": issns,
+                "pub_types": pub_types,
+                "mesh_terms": mesh_terms,
                 "doi": doi,
                 "arxiv_id": None,
                 "pmid": pmid,
@@ -325,6 +402,615 @@ class AcademicSearchClient:
                 "date_precision": date_precision,
             })
         return results
+
+    # ---------------- Europe PMC ----------------
+
+    def search_europepmc(
+        self,
+        query: str,
+        max_results: int = 20,
+        days: Optional[int] = None,
+        date_range: Optional[Tuple[date, date]] = None,
+        *,
+        preprints_only: bool = False,
+        sort: str = "date",
+    ) -> List[Dict[str, Any]]:
+        """Europe PMC REST 检索（覆盖全文期刊文献与 medRxiv/bioRxiv 预印本 SRC:PPR）。"""
+        if max_results <= 0:
+            return []
+        q = (query or "").strip()
+        if not q:
+            return []
+        if preprints_only and "src:ppr" not in q.lower():
+            q = "({}) AND SRC:PPR".format(q)
+        win = _resolve_date_window(days, date_range)
+        if win is not None:
+            s_d, e_d = win
+            q = "({}) AND FIRST_PDATE:[{} TO {}]".format(q, s_d.isoformat(), e_d.isoformat())
+
+        sort_param = {"date": "P_PDATE_D desc", "cited": "CITED desc"}.get(sort)
+        items: List[Dict[str, Any]] = []
+        cursor = "*"
+        while len(items) < max_results:
+            page_size = min(100, max_results - len(items))
+            params: Dict[str, Any] = {
+                "query": q,
+                "format": "json",
+                "resultType": "core",
+                "pageSize": page_size,
+                "cursorMark": cursor,
+            }
+            if sort_param:
+                params["sort"] = sort_param
+            resp = _get_retry(self._client, self.EPMC_API, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            rows = ((payload.get("resultList") or {}).get("result") or []) if isinstance(payload, dict) else []
+            if not rows:
+                break
+            for row in rows:
+                parsed = _parse_epmc_record(row)
+                if parsed:
+                    items.append(parsed)
+                    if len(items) >= max_results:
+                        break
+            next_cursor = payload.get("nextCursorMark") if isinstance(payload, dict) else None
+            if len(rows) < page_size or not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            time.sleep(0.15)
+        return items[:max_results]
+
+    # ---------------- OpenAlex ----------------
+
+    def search_openalex(
+        self,
+        query: str = "",
+        max_results: int = 20,
+        days: Optional[int] = None,
+        date_range: Optional[Tuple[date, date]] = None,
+        *,
+        sort: str = "relevance",
+        min_citations: Optional[int] = None,
+        issns: Optional[List[str]] = None,
+        oa_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """OpenAlex Works 检索（支持引文数、ISSN、OA 与主题概念提取）。"""
+        if max_results <= 0:
+            return []
+        q = (query or "").strip()
+        if not q and not issns:
+            return []
+
+        filters: List[str] = []
+        win = _resolve_date_window(days, date_range)
+        if win is not None:
+            s_d, e_d = win
+            filters.append("from_publication_date:{}".format(s_d.isoformat()))
+            filters.append("to_publication_date:{}".format(e_d.isoformat()))
+        if min_citations is not None and min_citations > 0:
+            filters.append("cited_by_count:>{}".format(int(min_citations) - 1))
+        if issns:
+            clean_issns = [i.strip() for i in issns if i and i.strip()]
+            if clean_issns:
+                filters.append("primary_location.source.issn:{}".format("|".join(clean_issns)))
+        if oa_only:
+            filters.append("is_oa:true")
+
+        sort_param = {
+            "date": "publication_date:desc",
+            "cited": "cited_by_count:desc",
+            "relevance": "relevance_score:desc" if q else "publication_date:desc",
+        }.get(sort, "publication_date:desc")
+
+        items: List[Dict[str, Any]] = []
+        page = 1
+        while len(items) < max_results:
+            params: Dict[str, Any] = {
+                "per-page": min(50, max_results - len(items)),
+                "page": page,
+                "sort": sort_param,
+            }
+            if q:
+                params["search"] = q
+            if filters:
+                params["filter"] = ",".join(filters)
+            if self.email:
+                params["mailto"] = self.email
+            resp = _get_retry(self._client, self.OPENALEX_API, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            rows = (payload.get("results") or []) if isinstance(payload, dict) else []
+            if not rows:
+                break
+            for row in rows:
+                parsed = _parse_openalex_work(row)
+                if parsed:
+                    items.append(parsed)
+                    if len(items) >= max_results:
+                        break
+            if len(rows) < params["per-page"]:
+                break
+            page += 1
+            time.sleep(0.12)
+        return items[:max_results]
+
+    # ---------------- Semantic Scholar ----------------
+
+    def search_s2(
+        self,
+        query: str,
+        max_results: int = 20,
+        days: Optional[int] = None,
+        date_range: Optional[Tuple[date, date]] = None,
+        *,
+        min_citations: Optional[int] = None,
+        fields_of_study: Optional[List[str]] = None,
+        api_key: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Semantic Scholar Academic Graph 搜索（含 TLDR 与引用数）。"""
+        if max_results <= 0 or not (query or "").strip():
+            return []
+        key = api_key or os.environ.get("S2_API_KEY", "").strip()
+        fields = (
+            "paperId,externalIds,title,abstract,authors,year,publicationDate,"
+            "venue,citationCount,isOpenAccess,openAccessPdf,publicationTypes,tldr,url"
+        )
+        win = _resolve_date_window(days, date_range)
+        items: List[Dict[str, Any]] = []
+        offset = 0
+        headers = {"x-api-key": key} if key else None
+        while len(items) < max_results:
+            params: Dict[str, Any] = {
+                "query": query.strip(),
+                "limit": min(50, max_results - len(items)),
+                "offset": offset,
+                "fields": fields,
+            }
+            if min_citations is not None and min_citations > 0:
+                params["minCitationCount"] = int(min_citations)
+            if fields_of_study:
+                params["fieldsOfStudy"] = ",".join(fields_of_study)
+            if win is not None:
+                params["year"] = "{}-{}".format(win[0].year, win[1].year)
+
+            # _get_retry works without extra headers if headers is None; pass directly when key set
+            if headers:
+                resp = self._client.get(f"{self.S2_API}/paper/search", params=params, headers=headers)
+            else:
+                resp = _get_retry(self._client, f"{self.S2_API}/paper/search", params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            rows = (payload.get("data") or []) if isinstance(payload, dict) else []
+            if not rows:
+                break
+            for row in rows:
+                parsed = _parse_s2_paper(row)
+                if parsed:
+                    items.append(parsed)
+                    if len(items) >= max_results:
+                        break
+            next_offset = payload.get("next") if isinstance(payload, dict) else None
+            if next_offset is None or next_offset <= offset:
+                break
+            offset = int(next_offset)
+            time.sleep(0.2 if key else 1.0)
+        return items[:max_results]
+
+    # ---------------- Citation Snowballing ----------------
+
+    def snowball_citations(
+        self,
+        identifier: str,
+        *,
+        direction: str = "both",
+        max_results: int = 20,
+        api_key: str = "",
+    ) -> List[Dict[str, Any]]:
+        """前向/后向引文滚雪球（OpenAlex 主路 + Semantic Scholar 回退）。"""
+        ident = (identifier or "").strip()
+        if not ident or max_results <= 0:
+            return []
+        want_refs = direction in ("refs", "both")
+        want_cites = direction in ("cites", "both")
+        results: List[Dict[str, Any]] = []
+
+        # 1. OpenAlex
+        oa_path = _normalize_oa_work_id(ident)
+        oa_work: Optional[Dict[str, Any]] = None
+        try:
+            params = {"mailto": self.email} if self.email else None
+            resp = _get_retry(self._client, f"{self.OPENALEX_API}/{oa_path}", params=params)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("id"):
+                    oa_work = data
+        except Exception as e:
+            logger.debug("OpenAlex snowball lookup failed for {}: {}".format(ident, e))
+
+        if oa_work is not None:
+            if want_refs:
+                ref_ids = [
+                    str(r).rsplit("/", 1)[-1]
+                    for r in (oa_work.get("referenced_works") or [])
+                    if r
+                ][:max_results]
+                for i in range(0, len(ref_ids), 40):
+                    chunk = ref_ids[i:i + 40]
+                    params = {"filter": "openalex:{}".format("|".join(chunk)), "per-page": len(chunk)}
+                    if self.email:
+                        params["mailto"] = self.email
+                    r_ref = _get_retry(self._client, self.OPENALEX_API, params=params)
+                    if r_ref.status_code == 200:
+                        for w in (r_ref.json().get("results") or []):
+                            parsed = _parse_openalex_work(w)
+                            if parsed:
+                                parsed["relation"] = "reference"
+                                results.append(parsed)
+            if want_cites:
+                oa_short = str(oa_work["id"]).rsplit("/", 1)[-1]
+                params = {
+                    "filter": "cites:{}".format(oa_short),
+                    "sort": "publication_date:desc",
+                    "per-page": min(50, max_results),
+                }
+                if self.email:
+                    params["mailto"] = self.email
+                r_cite = _get_retry(self._client, self.OPENALEX_API, params=params)
+                if r_cite.status_code == 200:
+                    for w in (r_cite.json().get("results") or []):
+                        parsed = _parse_openalex_work(w)
+                        if parsed:
+                            parsed["relation"] = "citation"
+                            results.append(parsed)
+            if results:
+                return deduplicate_items(results)
+
+        # 2. Semantic Scholar fallback
+        s2_id = _normalize_s2_paper_id(ident)
+        key = api_key or os.environ.get("S2_API_KEY", "").strip()
+        headers = {"x-api-key": key} if key else None
+        fields = "paperId,externalIds,title,abstract,authors,year,publicationDate,venue,citationCount,isOpenAccess,publicationTypes,url"
+        for edge, rel in (("references", "reference"), ("citations", "citation")):
+            if edge == "references" and not want_refs:
+                continue
+            if edge == "citations" and not want_cites:
+                continue
+            try:
+                url = f"{self.S2_API}/paper/{quote(s2_id, safe='/:')}/{edge}"
+                params = {"fields": fields, "limit": min(50, max_results)}
+                resp = self._client.get(url, params=params, headers=headers) if headers else _get_retry(self._client, url, params=params)
+                if resp.status_code == 200:
+                    for row in (resp.json().get("data") or []):
+                        inner = row.get("citedPaper") if edge == "references" else row.get("citingPaper")
+                        parsed = _parse_s2_paper(inner or {})
+                        if parsed:
+                            parsed["relation"] = rel
+                            results.append(parsed)
+            except Exception as e:
+                logger.debug("S2 snowball {} failed for {}: {}".format(edge, ident, e))
+        return deduplicate_items(results)
+
+
+def _resolve_date_window(days: Optional[int], date_range: Optional[Tuple[date, date]]) -> Optional[Tuple[date, date]]:
+    if date_range is not None:
+        return date_range
+    if days is not None and days > 0:
+        today = date.today()
+        return (today - timedelta(days=int(days)), today)
+    return None
+
+
+def _reconstruct_openalex_abstract(inv_idx: Optional[Dict[str, List[int]]]) -> str:
+    if not isinstance(inv_idx, dict) or not inv_idx:
+        return ""
+    pos_words: List[Tuple[int, str]] = []
+    for word, positions in inv_idx.items():
+        if not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int) and pos >= 0:
+                pos_words.append((pos, str(word)))
+    if not pos_words:
+        return ""
+    pos_words.sort(key=lambda t: t[0])
+    return " ".join(w for _, w in pos_words)
+
+
+def _parse_iso_date(raw: Optional[str]) -> Tuple[Optional[date], Optional[str]]:
+    s = (raw or "").strip()
+    if not s:
+        return None, None
+    s10 = s[:10]
+    m_full = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s10)
+    if m_full:
+        try:
+            return date(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))), "day"
+        except ValueError:
+            return None, None
+    m_ym = re.fullmatch(r"(\d{4})-(\d{2})", s[:7])
+    if m_ym:
+        try:
+            return date(int(m_ym.group(1)), int(m_ym.group(2)), 1), "month"
+        except ValueError:
+            return None, None
+    m_y = re.search(r"\b(\d{4})\b", s)
+    if m_y:
+        try:
+            return date(int(m_y.group(1)), 1, 1), "year"
+        except ValueError:
+            return None, None
+    return None, None
+
+
+def _canonical_doi(doi: Optional[str]) -> str:
+    d = (doi or "").strip().lower()
+    d = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", d)
+    if d.startswith("doi:"):
+        d = d[4:]
+    return d.strip().rstrip(".,;)")
+
+
+def _canonical_arxiv(aid: Optional[str]) -> str:
+    a = (aid or "").strip().lower()
+    a = re.sub(r"^arxiv:", "", a)
+    return re.sub(r"v\d+$", "", a).strip()
+
+
+def _norm_title_dedup(title: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+def _parse_epmc_record(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    title = re.sub(r"\s+", " ", str(row.get("title") or "")).strip().rstrip(".")
+    if not title:
+        return None
+    src_code = str(row.get("source") or "").upper()
+    is_ppr = src_code == "PPR"
+    authors = [
+        str(a.get("fullName") or "").strip()
+        for a in ((row.get("authorList") or {}).get("author") or [])
+        if isinstance(a, dict) and (a.get("fullName") or "").strip()
+    ]
+    if not authors and row.get("authorString"):
+        authors = [a.strip() for a in str(row["authorString"]).split(",") if a.strip()]
+    doi = _canonical_doi(row.get("doi")) or None
+    pmid = str(row.get("pmid") or "").strip() or None
+    pmcid = str(row.get("pmcid") or "").strip() or None
+    journal_info = row.get("journalInfo") or {}
+    journal_obj = journal_info.get("journal") or {}
+    journal = row.get("bookOrReportDetails", {}).get("publisher") if not journal_obj else (journal_obj.get("title") or journal_obj.get("medlineAbbreviation"))
+    if not journal:
+        journal = row.get("journalTitle") or ("medRxiv/bioRxiv (EuropePMC)" if is_ppr else None)
+    issns: List[str] = []
+    for k in ("issn", "essn"):
+        val = (journal_obj.get(k) or "").strip()
+        if val and val not in issns:
+            issns.append(val)
+    pub_date, prec = _parse_iso_date(row.get("firstPublicationDate") or str(row.get("pubYear") or ""))
+    pub_types = [
+        str(pt).strip()
+        for pt in ((row.get("pubTypeList") or {}).get("pubType") or [])
+        if str(pt).strip()
+    ]
+    mesh_terms = [
+        str(m.get("descriptorName") or "").strip()
+        for m in ((row.get("meshHeadingList") or {}).get("meshHeading") or [])
+        if isinstance(m, dict) and (m.get("descriptorName") or "").strip()
+    ]
+    url = None
+    if doi:
+        url = "https://doi.org/{}".format(doi)
+    elif pmcid:
+        url = "https://europepmc.org/article/PMC/{}".format(pmcid)
+    elif pmid:
+        url = "https://europepmc.org/article/MED/{}".format(pmid)
+    return {
+        "source": "europepmc_preprint" if is_ppr else "europepmc",
+        "is_preprint": is_ppr,
+        "title": title,
+        "abstract": re.sub(r"<[^>]+>", " ", str(row.get("abstractText") or "")).strip(),
+        "authors": authors,
+        "journal": journal,
+        "issns": issns,
+        "pub_types": pub_types,
+        "mesh_terms": mesh_terms,
+        "concepts": [],
+        "doi": doi,
+        "arxiv_id": None,
+        "pmid": pmid,
+        "pmcid": pmcid,
+        "citation_count": int(row.get("citedByCount") or 0),
+        "url": url,
+        "published": pub_date,
+        "date_precision": prec,
+    }
+
+
+def _parse_openalex_work(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    title = re.sub(r"\s+", " ", str(row.get("title") or row.get("display_name") or "")).strip()
+    if not title:
+        return None
+    abstract = _reconstruct_openalex_abstract(row.get("abstract_inverted_index"))
+    authors = [
+        str((a.get("author") or {}).get("display_name") or "").strip()
+        for a in (row.get("authorships") or [])
+        if isinstance(a, dict) and ((a.get("author") or {}).get("display_name") or "").strip()
+    ]
+    ids = row.get("ids") or {}
+    doi = _canonical_doi(row.get("doi") or ids.get("doi")) or None
+    pmid_raw = str(ids.get("pmid") or "").strip()
+    pmid = pmid_raw.rsplit("/", 1)[-1] if pmid_raw else None
+    loc = row.get("primary_location") or {}
+    src = loc.get("source") or {}
+    venue = (src.get("display_name") or "").strip() or None
+    issns = [str(x).strip() for x in (src.get("issn") or []) if str(x).strip()]
+    pub_date, prec = _parse_iso_date(row.get("publication_date") or str(row.get("publication_year") or ""))
+    concepts: List[str] = []
+    for c in (row.get("topics") or []) + (row.get("concepts") or []):
+        if isinstance(c, dict):
+            name = (c.get("display_name") or "").strip()
+            if name and name not in concepts:
+                concepts.append(name)
+    w_type = str(row.get("type") or "").strip().lower()
+    is_preprint = (w_type == "preprint") or ("arxiv" in (venue or "").lower()) or ("medrxiv" in (venue or "").lower())
+    oa_info = row.get("open_access") or {}
+    url = oa_info.get("oa_url") or loc.get("landing_page_url") or (("https://doi.org/{}".format(doi)) if doi else row.get("id"))
+    return {
+        "source": "openalex",
+        "is_preprint": is_preprint,
+        "title": title,
+        "abstract": abstract,
+        "authors": authors,
+        "journal": venue,
+        "issns": issns,
+        "pub_types": [w_type] if w_type else [],
+        "mesh_terms": [],
+        "concepts": concepts[:12],
+        "doi": doi,
+        "arxiv_id": None,
+        "pmid": pmid,
+        "citation_count": int(row.get("cited_by_count") or 0),
+        "url": url,
+        "published": pub_date,
+        "date_precision": prec,
+    }
+
+
+def _parse_s2_paper(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    title = re.sub(r"\s+", " ", str(row.get("title") or "")).strip()
+    if not title:
+        return None
+    ext = row.get("externalIds") or {}
+    doi = _canonical_doi(ext.get("DOI")) or None
+    arxiv_id = str(ext.get("ArXiv") or "").strip() or None
+    pmid = str(ext.get("PubMed") or "").strip() or None
+    authors = [
+        str(a.get("name") or "").strip()
+        for a in (row.get("authors") or [])
+        if isinstance(a, dict) and (a.get("name") or "").strip()
+    ]
+    pub_date, prec = _parse_iso_date(row.get("publicationDate") or str(row.get("year") or ""))
+    oa_pdf = (row.get("openAccessPdf") or {}).get("url")
+    tldr = (row.get("tldr") or {}).get("text") or ""
+    abstract = (row.get("abstract") or "").strip() or tldr
+    pub_types = [str(p).strip() for p in (row.get("publicationTypes") or []) if str(p).strip()]
+    return {
+        "source": "s2",
+        "is_preprint": bool(arxiv_id and not row.get("venue")),
+        "title": title,
+        "abstract": abstract,
+        "authors": authors,
+        "journal": (row.get("venue") or "").strip() or None,
+        "issns": [],
+        "pub_types": pub_types,
+        "mesh_terms": [],
+        "concepts": [],
+        "doi": doi,
+        "arxiv_id": arxiv_id,
+        "pmid": pmid,
+        "citation_count": int(row.get("citationCount") or 0),
+        "url": oa_pdf or row.get("url") or (("https://doi.org/{}".format(doi)) if doi else None),
+        "published": pub_date,
+        "date_precision": prec,
+    }
+
+
+def _normalize_oa_work_id(ident: str) -> str:
+    s = ident.strip()
+    if re.match(r"^W\d+$", s, re.I):
+        return s.upper()
+    if s.startswith("https://openalex.org/"):
+        return s.rsplit("/", 1)[-1]
+    doi = _canonical_doi(s)
+    if doi.startswith("10."):
+        return "https://doi.org/{}".format(doi)
+    if s.lower().startswith("pmid:"):
+        return "pmid:{}".format(s.split(":", 1)[1].strip())
+    if s.lower().startswith("arxiv:"):
+        return "arxiv:{}".format(_canonical_arxiv(s))
+    return s
+
+
+def _normalize_s2_paper_id(ident: str) -> str:
+    s = ident.strip()
+    low = s.lower()
+    if low.startswith(("doi:", "arxiv:", "pmid:")):
+        prefix, rest = s.split(":", 1)
+        if prefix.lower() == "doi":
+            return "DOI:{}".format(_canonical_doi(rest))
+        if prefix.lower() == "arxiv":
+            return "ARXIV:{}".format(_canonical_arxiv(rest))
+        return "PMID:{}".format(rest.strip())
+    doi = _canonical_doi(s)
+    if doi.startswith("10."):
+        return "DOI:{}".format(doi)
+    return s
+
+
+def deduplicate_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """跨源去重：DOI > arXiv ID > PMID > 规范化标题（长度 ≥ 12），并合并丰富字段与来源标签。"""
+    merged: List[Dict[str, Any]] = []
+    by_key: Dict[str, int] = {}
+
+    def _keys_of(it: Dict[str, Any]) -> List[str]:
+        ks: List[str] = []
+        d = _canonical_doi(it.get("doi"))
+        if d:
+            ks.append("doi:" + d)
+        a = _canonical_arxiv(it.get("arxiv_id"))
+        if a:
+            ks.append("arxiv:" + a)
+        p = str(it.get("pmid") or "").strip()
+        if p:
+            ks.append("pmid:" + p)
+        nt = _norm_title_dedup(it.get("title"))
+        if len(nt) >= 12:
+            ks.append("title:" + nt)
+        return ks
+
+    for raw in items:
+        it = dict(raw)
+        src = it.get("source") or "unknown"
+        it.setdefault("sources", [src])
+        keys = _keys_of(it)
+        hit_idx: Optional[int] = None
+        for k in keys:
+            if k in by_key:
+                hit_idx = by_key[k]
+                break
+        if hit_idx is None:
+            idx = len(merged)
+            merged.append(it)
+            for k in keys:
+                by_key[k] = idx
+            continue
+
+        cur = merged[hit_idx]
+        cur_srcs = list(cur.get("sources") or [cur.get("source") or "unknown"])
+        for s in (it.get("sources") or [src]):
+            if s and s not in cur_srcs:
+                cur_srcs.append(s)
+        cur["sources"] = cur_srcs
+
+        if len(it.get("abstract") or "") > len(cur.get("abstract") or ""):
+            cur["abstract"] = it["abstract"]
+        for field in ("doi", "pmid", "arxiv_id", "journal", "url", "published", "date_precision"):
+            if not cur.get(field) and it.get(field):
+                cur[field] = it[field]
+        if not cur.get("authors") and it.get("authors"):
+            cur["authors"] = it["authors"]
+        cur["citation_count"] = max(int(cur.get("citation_count") or 0), int(it.get("citation_count") or 0))
+        for list_field in ("pub_types", "mesh_terms", "concepts", "issns"):
+            vals = list(cur.get(list_field) or [])
+            for v in (it.get(list_field) or []):
+                if v and v not in vals:
+                    vals.append(v)
+            if vals:
+                cur[list_field] = vals
+        for k in keys:
+            by_key.setdefault(k, hit_idx)
+    return merged
 
 
 _MONTHS = {
@@ -465,43 +1151,75 @@ def fetch_external_papers(
     timeout: float = 20.0,
     date_range: Optional[Tuple[date, date]] = None,
     errors: Optional[List[Tuple[str, str]]] = None,
+    *,
+    europepmc_query: str = "",
+    openalex_query: str = "",
+    preprints_query: str = "",
+    extra_queries: Optional[Dict[str, List[str]]] = None,
+    deduplicate: bool = True,
 ) -> List[PaperSegment]:
-    """抓取 arXiv + PubMed，返回 PaperSegment 列表（segment_id 从 start_segment_id 连续分配）。
+    """抓取多源外部检索结果并转为 PaperSegment（segment_id 从 start_segment_id 连续分配）。"""
+    collected: List[Dict[str, Any]] = []
 
-    date_range 指定 [start,end] 时按历史区间检索（回填用）；否则用相对 days。
-    单源失败只 warning 跳过，不影响另一源与整体流程（cron 无人值守）。
-    errors：可选出参，收集 (源名, 失败原因)。无人值守下「检索式写错/接口挂了导致 0 篇」
-    与「这周真没有新论文」在返回值上同形，调用方靠它区分并 notify（本模块是纯客户端，
-    不直接依赖 utils.notify 的 UI 层）。
-    """
-    segments: List[PaperSegment] = []
-    next_id = start_segment_id
+    def _run_queries(src_name: str, queries: List[str], fn) -> None:
+        for q in queries:
+            if not q:
+                continue
+            try:
+                hits = fn(q)
+                logger.info("  {} 检索命中 {} 篇".format(src_name, len(hits)))
+                collected.extend(hits)
+            except Exception as e:
+                logger.warning("  ⚠️ {} 检索失败（跳过）: {}".format(src_name, e))
+                if errors is not None:
+                    errors.append((src_name, "{}: {}".format(type(e).__name__, str(e)[:200])))
+
+    qmap: Dict[str, List[str]] = {}
+    if arxiv_query:
+        qmap["arxiv"] = [arxiv_query]
+    if pubmed_query:
+        qmap["pubmed"] = [pubmed_query]
+    if europepmc_query:
+        qmap["europepmc"] = [europepmc_query]
+    if openalex_query:
+        qmap["openalex"] = [openalex_query]
+    if preprints_query:
+        qmap["preprints"] = [preprints_query]
+    if extra_queries:
+        for src, qs in extra_queries.items():
+            lst = qmap.setdefault(src, [])
+            for q in (qs or []):
+                if q and q not in lst:
+                    lst.append(q)
 
     with AcademicSearchClient(timeout=timeout, email=email) as client:
-        if arxiv_query:
-            try:
-                items = client.search_arxiv(arxiv_query, max_results=max_results, days=days,
-                                            date_range=date_range)
-                logger.info("  arXiv 检索命中 {} 篇".format(len(items)))
-                for it in items:
-                    segments.append(item_to_segment(it, next_id))
-                    next_id += 1
-            except Exception as e:
-                logger.warning("  ⚠️ arXiv 检索失败（跳过）: {}".format(e))
-                if errors is not None:
-                    errors.append(("arxiv", "{}: {}".format(type(e).__name__, str(e)[:200])))
+        if qmap.get("arxiv"):
+            _run_queries(
+                "arxiv", qmap["arxiv"],
+                lambda q: client.search_arxiv(q, max_results=max_results, days=days, date_range=date_range),
+            )
+        if qmap.get("pubmed"):
+            _run_queries(
+                "pubmed", qmap["pubmed"],
+                lambda q: client.search_pubmed(q, max_results=max_results, days=days, date_range=date_range),
+            )
+        if qmap.get("europepmc"):
+            _run_queries(
+                "europepmc", qmap["europepmc"],
+                lambda q: client.search_europepmc(q, max_results=max_results, days=days, date_range=date_range),
+            )
+        if qmap.get("preprints"):
+            _run_queries(
+                "preprints", qmap["preprints"],
+                lambda q: client.search_europepmc(q, max_results=max_results, days=days, date_range=date_range, preprints_only=True),
+            )
+        if qmap.get("openalex"):
+            _run_queries(
+                "openalex", qmap["openalex"],
+                lambda q: client.search_openalex(q, max_results=max_results, days=days, date_range=date_range),
+            )
 
-        if pubmed_query:
-            try:
-                items = client.search_pubmed(pubmed_query, max_results=max_results, days=days,
-                                             date_range=date_range)
-                logger.info("  PubMed 检索命中 {} 篇".format(len(items)))
-                for it in items:
-                    segments.append(item_to_segment(it, next_id))
-                    next_id += 1
-            except Exception as e:
-                logger.warning("  ⚠️ PubMed 检索失败（跳过）: {}".format(e))
-                if errors is not None:
-                    errors.append(("pubmed", "{}: {}".format(type(e).__name__, str(e)[:200])))
+    if deduplicate and len(collected) > 1:
+        collected = deduplicate_items(collected)
 
-    return segments
+    return [item_to_segment(it, start_segment_id + idx) for idx, it in enumerate(collected)]

@@ -189,9 +189,26 @@ def dedup_key_fields(doi: Optional[str], arxiv_id: Optional[str], title: Optiona
     共享空键 "title:" 而被误判为同一篇（丢篇/吞篇）。
     """
     if doi:
-        return "doi:" + doi.strip().lower().replace("https://doi.org/", "")
+        d = doi.strip().lower()
+        for prefix in (
+            "https://doi.org/",
+            "http://doi.org/",
+            "https://dx.doi.org/",
+            "http://dx.doi.org/",
+            "doi:",
+        ):
+            if d.startswith(prefix):
+                d = d[len(prefix):]
+                break
+        d = d.strip().rstrip(".,;)")
+        if d:
+            return "doi:" + d
     if arxiv_id:
-        return "arxiv:" + arxiv_id.strip().lower()
+        ax = arxiv_id.strip().lower()
+        if ax.startswith("arxiv:"):
+            ax = ax[6:]
+        if ax:
+            return "arxiv:" + ax
     nisbn = _norm_isbn(isbn)
     if nisbn:
         if chapter_number is not None:

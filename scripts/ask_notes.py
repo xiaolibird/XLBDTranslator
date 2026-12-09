@@ -81,7 +81,9 @@ from src.scholar.embed_store import (                                     # noqa
 )
 from src.scholar.llm_client import LLMClient                              # noqa: E402
 from src.scholar.research_profile import get_default_research_interests   # noqa: E402
-from src.scholar.notes_index import load_index_file, write_if_changed     # noqa: E402
+from src.scholar.notes_index import (                                     # noqa: E402
+    keepers_by_citekey, load_index_file, write_if_changed,
+)
 from src.scholar import qa as Q                                           # noqa: E402
 from src.scholar.thresholds import QA_MIN_INDEPENDENT_SOURCES            # noqa: E402
 from src.scholar import coverage as COV                                   # noqa: E402
@@ -382,7 +384,8 @@ def _run_one(question: str, slug: str, *, qa_dir: Path, index: dict, titles: Dic
 
     prompt = Q.build_qa_prompt(question, evidences, template,
                                get_default_research_interests(),
-                               Q.previous_answer(qa_dir, slug, question))
+                               Q.previous_answer(qa_dir, slug, question),
+                               titles=titles)
     llm = LLMClient(settings.llm)
     synth_meta: Dict[str, Any] = {}
     try:
@@ -924,9 +927,10 @@ def main() -> int:
             # （B7：首版在查重、概念页比对、gap 回查三处各 embed 了一遍；批量重问场景
             # 这个理由更强——N 页各自重算 N 遍纯属浪费）。
             topic_vecs = Q.topic_vectors(topic_specs, embed_client)
-            titles = {p["citekey"]: (p.get("title") or "")
-                     for p in (index.get("papers") or [])
-                     if isinstance(p, dict) and p.get("citekey")}
+            titles = {
+                ck: (p.get("title") or "")
+                for ck, p in keepers_by_citekey(index, include_retracted=True).items()
+            }
 
             common = dict(qa_dir=qa_dir, index=index, titles=titles, topic_specs=topic_specs,
                          template=template, store=store, embed_client=embed_client,

@@ -371,3 +371,12 @@ def test_restore_missing_manifest_warns(tmp_path, capsys):
      ).write_bytes(b"")
     assert bs.restore(backup, tmp_path / "r1", now=NOW) == 0
     assert "被 iCloud 驱逐" in capsys.readouterr().err
+
+
+def test_rotate_skips_cleanly_on_permission_error(tmp_path, monkeypatch):
+    """备份入库后若目录列举受 TCC 限制，rotate 应告警跳过而非让已成功的快照退出码变 2。"""
+    def _deny(_self):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(Path, "iterdir", _deny)
+    assert bs.rotate(tmp_path, now=NOW) == []

@@ -52,28 +52,34 @@ _CR_TRANSIENT = {429, 500, 502, 503, 504}
 
 
 def _cr_pace() -> None:
-    """进程级节流：距上次请求不足最小间隔就等到够。"""
+    """进程级节流：在锁内预约发射时间槽，在锁外睡眠等待，避免长睡眠阻塞时间戳计算。"""
     with _CR_LOCK:
-        wait = _CR_LAST[0] + _CR_MIN_INTERVAL - _NOW_FN()
-        if wait > 0:
-            _SLEEP_FN(wait)
-        _CR_LAST[0] = _NOW_FN()
+        now = _NOW_FN()
+        target = max(now, _CR_LAST[0] + _CR_MIN_INTERVAL)
+        wait = target - now
+        _CR_LAST[0] = target
+    if wait > 0:
+        _SLEEP_FN(wait)
 
 
 def _cr_get(client: httpx.Client, url: str, params: Dict[str, Any]) -> httpx.Response:
-    """请求锁内「节流 + GET」（并发 1），锁外做 429/5xx/网络瞬态的退避重试。
-    重试用尽后把响应/异常原样交给调用方（raise_for_status 与「失败即弃」的既有语义
-    保持在调用方，行为形状不变）。"""
+    """Crossref GET：公共池（无 mailto）严格串行以守 concurrency=1；礼貌池（带 mailto）
+    仅预约节流时间槽后在锁外并发请求，锁外做 429/5xx/网络瞬态的退避重试。"""
     resp = None
+    polite = bool((params or {}).get("mailto"))
     for i in range(_CR_ATTEMPTS):
         err = None
-        with _CR_REQUEST_LOCK:
-            _cr_pace()
-            try:
+        try:
+            if polite:
+                _cr_pace()
                 resp = client.get(url, params=params)
-            except (httpx.TimeoutException, httpx.TransportError) as e:
-                resp = None
-                err = e
+            else:
+                with _CR_REQUEST_LOCK:
+                    _cr_pace()
+                    resp = client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            resp = None
+            err = e
         # 锁外：退避/判定。请求已结束（或已异常），其它 worker 可以放行。
         if err is not None:
             if i >= _CR_ATTEMPTS - 1:
@@ -140,19 +146,20 @@ def parse_crossref_work(item: Dict[str, Any]) -> Dict[str, Any]:
     date_precision = None
     for key in ("issued", "published-print", "published-online", "published"):
         parts = (item.get(key) or {}).get("date-parts") or []
-        if parts and parts[0]:
+        if parts and parts[0] and parts[0][0]:
             dp = parts[0]
-            y = dp[0] if len(dp) >= 1 else None
+            y = dp[0]
             m = dp[1] if len(dp) >= 2 else 1
             d = dp[2] if len(dp) >= 3 else 1
-            if y:
-                try:
-                    pub_date = date(int(y), int(m or 1), int(d or 1))
-                    date_precision = ("day" if len(dp) >= 3 else
-                                      "month" if len(dp) >= 2 else "year")
-                except Exception:
-                    pub_date = None
-            break
+            try:
+                pub_date = date(int(y), int(m or 1), int(d or 1))
+                date_precision = ("day" if len(dp) >= 3 else
+                                  "month" if len(dp) >= 2 else "year")
+            except Exception:
+                pub_date = None
+                date_precision = None
+            if pub_date is not None:
+                break
 
     doi = (item.get("DOI") or "").strip() or None
     return {
@@ -239,7 +246,7 @@ def crossref_by_doi(
     直接拼接会被当成查询/片段截断。
     """
     from urllib.parse import quote
-    doi = (doi or "").strip().replace("https://doi.org/", "").strip("/")
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)", "", (doi or "").strip(), flags=re.IGNORECASE).strip("/")
     if not doi:
         return None
     own = client is None
@@ -289,6 +296,8 @@ def _apply_hit(meta: PaperMetadata, hit: Dict[str, Any]) -> None:
         meta.pages = hit["pages"]
     if hit.get("publication_date") and not meta.publication_date:
         meta.publication_date = hit["publication_date"]
+        if hit.get("date_precision"):
+            meta.date_precision = hit["date_precision"]
 
 
 def enrich_metadata(

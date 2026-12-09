@@ -14,20 +14,24 @@ cd /Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev
 ```
 
 针对指定 PubMed 索引期刊，做两阶段多轮降量筛选：
-1. **标题级黑名单**：砍掉明确无关的板块（影像/视觉/可穿戴/纯组学等）
+1. **标题级黑名单与体裁预筛**：砍掉明确无关的板块（影像/视觉/可穿戴/纯组学等），可选排除非研究体裁
 2. **filter-v3 LLM 裁决**：用现成的三态方法学审稿 prompt 判 INCLUDE/MAYBE/EXCLUDE
 
 最终产出候选 JSON + 人类可读 Markdown，人工勾选后经 `ingest_notes.py --papers` 入库。
 
+**与 `frontier_radar.py` 的分工**：
+- `scripts/screen_journal.py`（本 skill）：针对**单个指定期刊**做全量/区间筛选与 filter-v3 三态裁决，产出供入库勾选的 `candidates.json`/`candidates.md`。
+- `scripts/frontier_radar.py`（见 `scholar-search` skill）：面向 `config/journal_watch.yaml` 配置的**四大医学顶刊及子刊 + JCR Medical Informatics Top 20（`med_informatics_top20`）多刊群**，统计最近窗口与基线窗口的热点概念、增速及 LLM 简报（只读趋势分析，不产出入库候选清单；每周滚动 `digest` 也会在 Step 2.3 自动运行）。
+
 ## 两步走
 
 ```bash
-# Step 1: 检索+黑名单（纯 PubMed HTTP，不花钱。跑完检查降量分布是否合理）
+# Step 1: 检索+预筛（纯 PubMed HTTP，不花钱。跑完检查降量分布是否合理）
 PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/screen_journal.py "NPJ Digit Med" \
-    --from 2021-08-01 --to 2026-08-01 --stage search
+    --from 2021-08-01 --to 2026-08-01 --stage search [--exclude-non-research] [--no-prefilter] [--profile <name>]
 
 # Step 2: filter-v3 裁决（LLM 批量送审，需花钱。候选列表含决策+维度+角色+一句话用途）
-PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/screen_journal.py "NPJ Digit Med" --stage filter
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/screen_journal.py "NPJ Digit Med" --stage filter [--no-prefilter] [--profile <name>]
 ```
 
 也可以一步到底：
@@ -36,13 +40,12 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
     --from 2021-08-01 --to 2026-08-01 --stage all
 ```
 
-⚠️ **一次只做一个期刊**：`search_results.json` 是**固定文件名**（不带期刊名），Step 1 每跑一次
-就整份覆盖；filter 阶段读它时**不校验期刊是否与本次 `--stage filter` 传入的期刊名一致**——
-换期刊前必须先把上一个期刊的 search→filter 走完（或至少导出完 candidates），否则会拿着期刊 A
-的检索结果误判成期刊 B 的候选，且无报错提示。另外，filter 阶段传入的期刊位置参数本身**不生效**
-（`cmd_filter` 只读 `search_results.json`，不消费该参数）——输出文件名按 `search_results.json`
-里落盘的期刊名命名，找不到 `{期刊B}_candidates.json` 大概率就是踩了这个坑，去检查
-`search_results.json` 里的期刊到底是谁。
+常用参数与行为说明：
+- **按期刊隔离文件**：Stage 1 按期刊 slug 落盘 `search_results_<slug>.json`（如 `search_results_npj_digit_med.json`），Stage 2 根据传入的 `journal` 优先加载对应的 `search_results_<slug>.json`（仅缺省时兼容旧版 `search_results.json`），多本期刊可并行/交替保存而不再互相覆盖；跑 `--stage filter` 时请保持期刊名参数与 Step 1 一致。
+- `--profile PROFILE`：激活指定研究方向 profile（覆盖 `config/active_profile`），切换裁决维度、黑名单词表、豁免词与 COVID 过滤。
+- `--no-prefilter`：跳过标题黑名单与白名单关键词预筛（适合顶刊/跨方向全量审查）。
+- `--exclude-non-research`：Stage 1 排除 `Editorial` / `Comment` / `Letter` / `Published Erratum` / `News` / `Interview` 等非研究体裁，终端单独报告 `non_research_excluded` 篇数。
+- **四大医学顶刊及子刊与 Medical Informatics Top 20 白名单覆盖**：`config/venue_lists.yaml` 的 `white.issn` 已补全四大医学顶刊（The Lancet / NEJM / JAMA / BMJ）及核心子刊、以及 JCR Medical Informatics Top 20（含 JAMIA / JBHI / npj Digital Medicine / JMIR 系列 / AIIM / CMPB / JBI / CBM / IJMI / JHIR / PLOS Digital Health / BMC MIDM 等）的 print + online 双键 ISSN，避免质量审计漏认顶刊与医学信息学核心刊。
 
 ## LLM 不可用时降级
 
@@ -92,7 +95,7 @@ jq -r '.candidates[] | select(.decision=="KEYWORD") | select(.doi != null and .d
 
 | 文件 | 内容 |
 |------|------|
-| `search_results.json` | Stage 1 完整输出（命中+排除+黑名单分布） |
+| `search_results_<slug>.json` | Stage 1 按期刊 slug 落盘的完整输出（命中+排除+黑名单分布） |
 | `{journal}_candidates.json` | Stage 2 候选（INCLUDE+MAYBE+UNDECIDED，THREAT 等旗标见 flags 字段） |
 | `{journal}_candidates.md` | 人类可读候选列表，逐条勾选 |
 

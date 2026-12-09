@@ -691,13 +691,16 @@ _PAGE_HEAD_RE = re.compile(r"^### \[.*\]\(\.\./([\w.-]+)\.md\)", re.M)
 
 
 def _extract_page_sections(body: str, slugs: Sequence[str]) -> str:
-    """从旧报告正文按页提取「分页变化」段落（### 标题到下一标题之间）。"""
+    """从旧报告正文按页提取「分页变化」段落（### 标题到下一同级/上级标题之间）。"""
     matches = list(_PAGE_HEAD_RE.finditer(body))
     picks = []
     for i, m in enumerate(matches):
         if m.group(1) not in slugs:
             continue
         end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+        next_h2 = re.search(r"^##\s", body[m.end():], re.M)
+        if next_h2:
+            end = min(end, m.end() + next_h2.start())
         picks.append(body[m.start():end].rstrip())
     return "\n\n".join(picks)
 

@@ -47,6 +47,11 @@ class DriftAnalysis:
     n_removed: int             # 取消总数（分母）
     clusters: List[Cluster]
     semantic_status: str       # ok | skipped_few | unavailable
+    lookback_weeks: int = TH.DRIFT_LOOKBACK_WEEKS
+
+
+def _naive_dt(dt: datetime) -> datetime:
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
 def _text(r: Dict[str, Any]) -> str:
@@ -86,14 +91,15 @@ def analyze(labels: Sequence[Dict[str, Any]], *, now: datetime,
     if not include_default_accepted:
         # auto_agent：LLM 代勾，不是用户的偏好信号；混进来画像漂移会被 LLM 自己的口径牵着走
         labels = [r for r in labels if r.get("user_decision_source") not in ("default_accepted", "auto_agent")]
-    lo = now - timedelta(weeks=lookback_weeks)
+    now_cmp = _naive_dt(now)
+    lo = now_cmp - timedelta(weeks=lookback_weeks)
     win = []
     for r in labels:
         try:
-            t = datetime.fromisoformat(r["confirmed_at"])
+            t = _naive_dt(datetime.fromisoformat(r["confirmed_at"]))
         except (KeyError, ValueError, TypeError):
             continue
-        if lo < t <= now:
+        if lo < t <= now_cmp:
             win.append(r)
     added = [r for r in win if r.get("filter_decision") == "EXCLUDE" and r.get("user_decision") == "keep"]
     removed = [r for r in win if r.get("filter_decision") in ("INCLUDE", "MAYBE") and r.get("user_decision") == "drop"]
@@ -131,7 +137,7 @@ def analyze(labels: Sequence[Dict[str, Any]], *, now: datetime,
                                                 len(comp) / len(added), [added[j] for j in comp]))
             except Exception:                      # 向量服务挂了不能拖垮提醒本身
                 sem = "unavailable"
-    return DriftAnalysis(lo, now, len(win), len(added), len(removed), clusters, sem)
+    return DriftAnalysis(lo, now_cmp, len(win), len(added), len(removed), clusters, sem, lookback_weeks=lookback_weeks)
 
 
 def dim_line(code: str, profile: Optional[Dict[str, Any]] = None) -> str:
@@ -150,7 +156,7 @@ def dim_line(code: str, profile: Optional[Dict[str, Any]] = None) -> str:
     return ""
 
 
-def _suggest(c: Cluster, profile) -> str:
+def _suggest(c: Cluster, profile, lookback_weeks: int = TH.DRIFT_LOOKBACK_WEEKS) -> str:
     line = dim_line(c.key, profile) if c.kind in ("reason", "bucket") else ""
     ref = "（现行：{}）".format(line) if line else ""
     pct = "{:.0%}".format(c.share)
@@ -158,14 +164,14 @@ def _suggest(c: Cluster, profile) -> str:
         return ("排除维度 {k} 可能过严{ref}：近 {w} 周你补勾了 {n} 篇（占全部补勾的 {p}）。"
                 "建议复核 research_profile.yaml 的 exclusion_dims 中 {k} 的表述——是否该收窄、加例外条款，"
                 "或把这类论文的主题写进 inclusion_dims / interests。").format(
-                    k=c.key, ref=ref, w=TH.DRIFT_LOOKBACK_WEEKS, n=c.n, p=pct)
+                    k=c.key, ref=ref, w=lookback_weeks, n=c.n, p=pct)
     if c.kind == "semantic":
         return ("这 {n} 篇补勾论文语义相近（占全部补勾的 {p}），可能是画像尚未覆盖的新方向。"
                 "建议读完下面的标题，把共同主题补进 inclusion_dims 的某个维度或 interests；"
                 "若其实是一次性好奇，忽略即可。").format(n=c.n, p=pct)
     return ("纳入维度 {k} 可能过宽{ref}：近 {w} 周筛选器想收、你却取消了 {n} 篇（占全部取消的 {p}；"
             "默认勾选有锚定偏倚，真实数量更多）。建议复核 inclusion_dims 中 {k} 的表述是否该收紧，"
-            "或确认是不是你的兴趣已转移。").format(k=c.key, ref=ref, w=TH.DRIFT_LOOKBACK_WEEKS, n=c.n, p=pct)
+            "或确认是不是你的兴趣已转移。").format(k=c.key, ref=ref, w=lookback_weeks, n=c.n, p=pct)
 
 
 _KIND_TITLE = {
@@ -176,11 +182,12 @@ _KIND_TITLE = {
 
 
 def render_report(a: DriftAnalysis, *, profile: Optional[Dict[str, Any]] = None) -> str:
+    lookback = getattr(a, "lookback_weeks", TH.DRIFT_LOOKBACK_WEEKS)
     L = ["# 研究画像漂移提醒（{}）".format(a.window_end.strftime("%Y-%m")), "",
          "窗口：{} → {}（近 {} 周）；确认标签 {} 条，其中补勾（筛选器 EXCLUDE → 你保留）{} 条，"
          "取消（筛选器收 → 你丢弃）{} 条。".format(
              a.window_start.strftime("%Y-%m-%d"), a.window_end.strftime("%Y-%m-%d"),
-             TH.DRIFT_LOOKBACK_WEEKS, a.n_labels, a.n_added, a.n_removed),
+             lookback, a.n_labels, a.n_added, a.n_removed),
          "成簇判据：同一原因/簇 ≥ {} 篇且占该类 ≥ {:.0%}（thresholds.DRIFT_*，初值）。".format(
              TH.DRIFT_MIN_CLUSTER, TH.DRIFT_MIN_SHARE),
          "**本报告只提醒，不会自动改画像**；是否改、怎么改由你决定。", ""]
@@ -194,7 +201,7 @@ def render_report(a: DriftAnalysis, *, profile: Optional[Dict[str, Any]] = None)
         for c in cs:
             L.append("### {}{}：{} 篇（{:.0%}）".format("语义簇 " if kind == "semantic" else "", c.key, c.n, c.share))
             L.append("")
-            L.append("建议：" + _suggest(c, profile))
+            L.append("建议：" + _suggest(c, profile, lookback_weeks=lookback))
             L.append("")
             for r in sorted(c.rows, key=lambda x: x.get("confirmed_at", "")):
                 conf = r.get("filter_confidence")

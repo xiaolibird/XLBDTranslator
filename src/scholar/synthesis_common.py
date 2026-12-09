@@ -35,7 +35,7 @@ _REF_RE = re.compile(r"^[Ee](\d+)$")
 _BRACKET_CITE_RE = re.compile(r"\[@[^\]]+\]")
 _BARE_CITE_ONLY_RE = re.compile(r"(?<![A-Za-z0-9_.\-])@[A-Za-z0-9][A-Za-z0-9_.\-:]*")
 _BARE_CITE_RE = re.compile(_BRACKET_CITE_RE.pattern + "|" + _BARE_CITE_ONLY_RE.pattern)
-_INLINE_REF_RE = re.compile(r"(?<![A-Za-z0-9])\[?[Ee](\d+)\]?(?![0-9])")
+_INLINE_REF_RE = re.compile(r"(?<![A-Za-z0-9\[])\[?[Ee](\d+)\]?(?:(?<=])|(?![0-9A-Za-z])(?!\.\d))")
 _SCHEMA_TERM_RE = re.compile(r"(?<![A-Za-z0-9_])(position|evidence)_([ab])(?![A-Za-z0-9_])")
 _EVIDENCE_ROW_RE = re.compile(
     r"^- ([●○]) \*\*(E\d+)\*\* `\[@([^\]]+)\]`.*?\n(?:  <small>.*?</small>\n)?  > (.*)$",

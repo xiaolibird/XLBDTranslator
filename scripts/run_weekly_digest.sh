@@ -26,6 +26,8 @@ cd "${REPO_ROOT}"
     echo "  python: ${PYTHON_BIN} ($(${PYTHON_BIN} --version 2>&1))"
 
     # --days 8: 每周运行留 1 天重叠防漏，run 内 DOI/paper_id 去重兜底
+    # （默认同步跑 Step 2.3 前沿雷达：big4_flagship/big4_ai_digital/big4_sisters/med_informatics_top20，
+    #  独立落盘 output/scholar_digest/frontier_radar_YYYY-MM-DD.{md,json} 并嵌入本周简报；可传 --no-frontier-radar 跳过）
     "${PYTHON_BIN}" scholar_main.py digest --days 8 "$@"
     exit_code=$?
 

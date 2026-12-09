@@ -175,7 +175,11 @@ class AsyncGeminiTranslator(BaseAsyncTranslator):
                     timeout=self.async_timeout
                 )
                 
-                raw_text = response.candidates[0].content.parts[0].text
+                candidates = getattr(response, "candidates", None) or []
+                parts = getattr(getattr(candidates[0], "content", None), "parts", None) or [] if candidates else []
+                raw_text = "".join(getattr(p, "text", "") or "" for p in parts)
+                if not raw_text:
+                    raise ValueError("Empty Gemini response candidates/parts")
                 
                 # 解析响应（复用同步方法，传递期望的 ID 列表）
                 output_list = self.base._parse_json_response(
@@ -212,7 +216,11 @@ class AsyncGeminiTranslator(BaseAsyncTranslator):
                 _reraise_if_provider_fatal(e)
                 last_error = e
                 if attempt < retry_count:
-                    wait_time = 2 ** attempt
+                    msg = str(e).lower()
+                    if "429" in msg or "resource_exhausted" in msg or "rate limit" in msg:
+                        wait_time = min(60, 2 ** (attempt + 2))
+                    else:
+                        wait_time = 2 ** attempt
                     logger.warning(f"⚠️ 翻译失败（尝试 {attempt + 1}/{retry_count + 1}），{wait_time}s 后重试: {e}")
                     await asyncio.sleep(wait_time)
                 else:
@@ -308,21 +316,21 @@ class AsyncGeminiTranslator(BaseAsyncTranslator):
                 try:
                     result = await loop.run_in_executor(self.executor, _process_vision)
 
-                    # 添加延迟避免速率限制
-                    await asyncio.sleep(self.settings.processing.vision_rate_limit_delay)
-
                     # base._call_vision_api 把瞬态失败吞成 "[Failed: ...]" 字符串正常返回：
                     # 不检查返回值的话第一次失败就被当成功 return，except 分支的重试
                     # 永不可达（死代码）。把失败标记也算一次失败才能真正用上重试预算。
                     if contains_failed_marker(result):
                         last_error = result
                         if attempt < retry_count:
-                            wait_time = 2 ** attempt
+                            msg = str(result).lower()
+                            wait_time = min(60, 2 ** (attempt + 2)) if ("429" in msg or "resource_exhausted" in msg or "rate limit" in msg) else (2 ** attempt)
                             logger.warning(f"⚠️ 视觉 API 返回失败标记（尝试 {attempt + 1}/{retry_count + 1}），{wait_time}s 后重试: {img_path}")
                             await asyncio.sleep(wait_time)
                         else:
                             logger.error(f"❌ 视觉 API 失败，已用尽所有重试: {img_path}")
                         continue
+
+                    await asyncio.sleep(self.settings.processing.vision_rate_limit_delay)
 
                     if attempt > 0:
                         logger.info(f"✅ 视觉 API 重试成功（第 {attempt + 1} 次尝试）: {img_path}")

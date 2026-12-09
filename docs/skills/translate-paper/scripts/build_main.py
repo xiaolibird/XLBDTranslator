@@ -65,13 +65,51 @@ def localize_preamble(pre: str, times_like: bool) -> str:
     return pre.rstrip() + "\n\n% ===== translate-paper：中文化 =====\n" + tail + "\n"
 
 
+_LATEX_ESCAPES = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+_LATEX_ESCAPE_RE = re.compile("|".join(re.escape(k) for k in _LATEX_ESCAPES))
+
+
+def _latex_escape(text: str) -> str:
+    return _LATEX_ESCAPE_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], str(text or ""))
+
+
 def notice_text(meta: dict) -> str:
     authors = meta.get("authors") or []
-    who = authors[0].split(",")[0] + " 等人" if len(authors) > 1 else (authors[0] if authors else "原作者")
-    return (r"\textbf{译者注：}本文是 " + who + r"论文 \emph{" + meta["title"] + r"}（arXiv:"
-            + meta["arxiv_id"] + r"，\url{" + meta["abs_url"] + r"}）的中文译本。原文按 "
-            + meta["license"] + r" 许可发布（\url{" + meta["license_url"] + r"}），本译文依同一许可提供。"
-            r"译文未经原作者审阅，公式、表格数据与参考文献保留原文，如有出入以原文为准。")
+    first = _latex_escape(authors[0].split(",")[0]) if authors else ""
+    who = (first + " 等人") if len(authors) > 1 and first else (first or "原作者")
+    title = _latex_escape(meta.get("title") or "原论文")
+    arxiv_id = str(meta.get("arxiv_id") or "").strip()
+    abs_url = str(meta.get("abs_url") or "").strip()
+    src_parts = []
+    if arxiv_id:
+        src_parts.append("arXiv:" + _latex_escape(arxiv_id))
+    if abs_url:
+        src_parts.append(r"\url{" + abs_url + "}")
+    src_info = ("（" + "，".join(src_parts) + "）") if src_parts else ""
+    lic = _latex_escape(meta.get("license") or "")
+    lic_url = str(meta.get("license_url") or "").strip()
+    if lic and lic_url:
+        lic_clause = "原文按 " + lic + r" 许可发布（\url{" + lic_url + "}），本译文依同一许可提供。"
+    elif lic:
+        lic_clause = "原文按 " + lic + " 许可提供。"
+    else:
+        lic_clause = "译文仅用于个人学习与研究。"
+    return (
+        r"\textbf{译者注：}本文是 " + who + r" 论文 \emph{" + title + "}" + src_info
+        + "的中文译本。" + lic_clause
+        + "译文未经原作者审阅，公式、表格数据与参考文献保留原文，如有出入以原文为准。"
+    )
 
 
 def insert_notice(body: str, note: str) -> tuple[str, str]:
@@ -86,7 +124,9 @@ def insert_notice(body: str, note: str) -> tuple[str, str]:
     if m:
         return body[:m.end()] + block + body[m.end():], "after-maketitle"
     m = re.search(r"\\begin\{document\}", body)
-    return body[:m.end()] + block + body[m.end():], "after-begin-document"
+    if m:
+        return body[:m.end()] + block + body[m.end():], "after-begin-document"
+    return block + body, "prepend"
 
 
 def main() -> int:

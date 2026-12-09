@@ -444,6 +444,7 @@ def cmd_verify(args):
         return 1
 
     tot = ok = 0
+    failed_chapters = []
     for bf in files:
         data = load_chapter_bundle(bf)
         if not data.get("close_reading_final"):
@@ -458,12 +459,22 @@ def cmd_verify(args):
                       json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
         tot += rep.total
         ok += rep.passed
-        mark = "✅" if rep.pass_rate >= args.min_rate else "⛔"
+        ch_ok = not (rep.total > 0 and rep.pass_rate < args.min_rate)
+        if not ch_ok:
+            failed_chapters.append(number)
+        mark = "✅" if ch_ok else "⛔"
         print("{} ch{:>2}  {:>3}/{:<3} 引句通过（{:.0%}）".format(
             mark, number, rep.passed, rep.total, rep.pass_rate))
         for c in rep.flagged[:args.show]:
             print("      · {}  「{}…」".format(c.reason, c.quote[:60]))
-    print("\n合计 {}/{} 条引句通过（{:.0%}）".format(ok, tot, (ok / tot) if tot else 1.0))
+    overall_rate = (ok / tot) if tot else 1.0
+    print("\n合计 {}/{} 条引句通过（{:.0%}）".format(ok, tot, overall_rate))
+    if failed_chapters or (tot > 0 and overall_rate < args.min_rate):
+        print("⛔ 引文回验未达标（要求 ≥{:.0%}；未通过章：{}）".format(
+            args.min_rate,
+            ", ".join("ch{}".format(n) for n in failed_chapters) or "合计",
+        ))
+        return 1
     return 0
 
 

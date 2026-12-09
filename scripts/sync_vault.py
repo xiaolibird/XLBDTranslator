@@ -246,15 +246,23 @@ def main():
     have_stamp, have_topics_mtime = vault_stamp(vault_dir)
     # W5：索引快照与概念页 mtime 任一落后即重建——只看索引快照会让 vault 侧概念页
     # 在索引"已经不再变但概念页刚落盘"的窗口里被误判成"已完全同步"，见 vault_stamp。
+    topics_only = False
     if have_stamp == stamp and have_topics_mtime == cur_topics_mtime and not args.force:
         log("vault 已是最新（索引快照 {}，概念页 mtime {}），跳过".format(
             stamp, cur_topics_mtime))
         return 0
-    log("索引 {} → vault {}，开始重建（概念页 mtime {} → {}）".format(
-        stamp, have_stamp or "（无）", have_topics_mtime, cur_topics_mtime))
+    if have_stamp == stamp and have_topics_mtime != cur_topics_mtime and not args.force:
+        topics_only = True
+        log("索引 {} 未变，仅概念页/问答 mtime 变化（{} → {}），增量同步 02-主题".format(
+            stamp, have_topics_mtime, cur_topics_mtime))
+    else:
+        log("索引 {} → vault {}，开始重建（概念页 mtime {} → {}）".format(
+            stamp, have_stamp or "（无）", have_topics_mtime, cur_topics_mtime))
 
     cmd = [sys.executable, str(BUILD_VAULT), "--vault-dir", str(vault_dir),
            "--notes-dir", args.notes_dir, *args.build_arg]
+    if topics_only:
+        cmd.append("--topics-only")
     if args.dry_run:
         cmd.append("--dry-run")
     rc = subprocess.run(cmd, cwd=str(REPO), check=False).returncode

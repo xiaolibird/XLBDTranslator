@@ -17,7 +17,7 @@ Python：`/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12`。
 
 | 这个问题是…… | 用什么 |
 |---|---|
-| 概念级、会反复用、希望**自动保鲜** | **概念页** `topics/<slug>.md`（新增就往 `config/topics.yaml` 加一条）。先读 `topics/INDEX.md` |
+| 概念级、会反复用、希望**自动保鲜** | **概念页** `topics/<slug>.md`（新增就往 `config/topics.yaml` 加一条）。先读 `topics/INDEX.md`，并用 `scripts/build_topics.py --verify` / `--audit` 查引用与审计状态 |
 | 临时的、具体的、一次性的 | **本 skill / `ask_notes.py`** |
 | 只想看有哪些句子、自己判断 | `notes_search.py`（语义）/ `notes_query.py`（role 硬门槛）；写稿取证走 `scholar-write` |
 
@@ -36,7 +36,9 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 ```
 **3. 真问并归档**：去掉 `--dry-run`。
 
+- `--profile <name>`：激活指定研究方向 profile（覆盖 `active_profile`，切换研究背景与对应 `topics_file`）。
 - `-q/--query` 是**额外检索词**，不改变问题本身；每个词各检索一次后合并（不拼成一句，拼接会把几个概念平均成一个语义中点）。关键术语中英文两种写法都给——中文查询能命中英文原文，但概念换述的召回率实测只有约 30%。
+- 召回与接地：**混合证据召回与论文标题接地**——除句级语义/混合召回外，数字接地（`check_numbers`）同时把所引论文的**标题**文本拼入校对池（`_grounding_result` 合并原句与 `title`），避免标题中出现的年份、样本量或缩写数字被误报为未接地。
 - `--role {citable,refutable,method}` 可重复，只用该角色的证据；缺省三者都要。
 - `--max-evidence`（默认 28）、`--min-sim`（默认 0.55，句级口径，勿照抄 paper 级阈值）、`--per-paper-cap`（默认 3，窄而深，有意比概念页的 4 小）。
 - **v3 新参数**（2026-10-04，转述失真可见/可拦）：
@@ -75,6 +77,7 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 - ⚠️ **归档问答不在向量库里**（概念页也不在，同一笔已知欠账），`notes_search.py` 搜不到。找旧问答用 `--list`、读 `topics/qa/INDEX.md`，或在 Obsidian 的 `02-主题/问答/` 里全文搜。
 - ⚠️ Obsidian 那份要等下一次索引重建才出现（vault 同步只被 `literature_index.json` 触发）。
 - 同一问题再问是**原地更新**那一页：空白、标点、全半角、零宽字符都归一化，少打一个问号不会另开一页；问之前自动做语义查重，给出 slug 与可直接粘的更新命令。
+- `--verify` 不仅检查死键与失锚，还通过 `QAAudit.bare_cites` 扫描生成块正文内逃过方括号语法的**残留裸引用**（`@key`）以及残留证据编号（`E<n>`）；同时有效键集合会**排除已撤稿条目与撞键条目（`citekey_collisions`）**，一旦归档页引用到撤稿或撞键论文，`--verify` 直接判不通过（退出码 `1`），需修键或 `--reask <slug>` 刷新。
 - 改过文献的 citekey（如撤稿后改键、重新入库换键）后，旧问答页里的 `[@旧键]` 不会自动跟着改：要么 `--reask <slug>`，要么先扫一遍再说。
 
 ## 反面示例（真实案例，2026-10-03，别学）：定理类论断被综合歪了

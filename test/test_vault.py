@@ -256,12 +256,12 @@ def test_tags_are_human_readable(index):
 
 
 def test_tags_fall_back_on_unknown_values(index):
-    """新增枚举值（如新 bucket H）不能静默丢 tag，也不能产出带空格的非法 tag。"""
+    """新增枚举值（如未知 bucket Z）不能静默丢 tag，也不能产出带空格的非法 tag。"""
     e = _entry(index, "public2025Deep")
     tags = V.build_tags(dict(e, priority_tier="urgent now", series=None, decision="NEW",
-                             reading_source="some source", year=None, bucket=["H"],
+                             reading_source="some source", year=None, bucket=["Z"],
                              role="NEW_ROLE", flags=["WEIRD FLAG"]))
-    assert "优先级/urgent-now" in tags and "维度/H" in tags and "旗标/WEIRD-FLAG" in tags
+    assert "优先级/urgent-now" in tags and "维度/Z" in tags and "旗标/WEIRD-FLAG" in tags
     assert "裁决/NEW" in tags and "原文/some-source" in tags and "角色/NEW_ROLE" in tags
     assert all(" " not in t for t in tags)
 

@@ -57,6 +57,8 @@ curl -s -o /dev/null -w "%{http_code}\n" https://api.github.com/repos/<owner>/<r
 curl -s "https://anonymous.4open.science/api/repo/<slug>/files/"
 # arXiv 分身：版本历史、有无撤稿标注（撤稿**不跨版本传播**）
 # WebFetch https://arxiv.org/abs/<id>
+# 引文谱系与上下游撤稿排查（OpenAlex 主路 + S2 回退；库内已标撤稿条显示 ⛔ 已撤稿）：
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/search_pubs.py --snowball <DOI|arXiv|PMID|OpenAlexID> --direction both --max 30 [--json]
 # PubPeer 对爬虫 403——给用户链接让其浏览器查，不要替它下结论
 ```
 
@@ -143,9 +145,9 @@ rel = (a - b) / b      # 相对百分比——正文写的到底是哪个？两�
    - 实锤级但未撤稿：在「裁决」行追加一句审查结论（含页码锚），情节重的打 `THREAT`；
    - 「引用卫生建议」里带限定的数字：把限定写进该条的精读节/highlights——
      `scholar-write` 取证时只看得见札记里的话，写在审查报告里它看不见。
-   - 回写后重建索引**并同步向量库**（在 XLBDTranslator-dev 仓库根；只跑 notes_index
+   - 回写后重建索引**并同步向量库**，再跑馆藏健康检查确认撤稿标记、撞键与新鲜度（在 XLBDTranslator-dev 仓库根；只跑 notes_index
      的话撤稿文献在下一次 embed 同步前仍能被检索召回）：
-     `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py && PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_embed.py`。
+     `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py && PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_embed.py && PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py health`。
 2. **报告归档**：每次审查一个目录 `output/scholar_notes/audits/<YYYY-MM-DD>-<论文>_<venue>/`
    （日期取审查当天），主报告叫 `report.md`，首行标题注明类型——撤稿定档写「# 撤稿案例：…」，
    一般审查写「# 审查报告：…」；配套材料（复算脚本输出、截图清单、复现路线图等）放同目录。

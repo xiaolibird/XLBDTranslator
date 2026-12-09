@@ -49,7 +49,7 @@ from typing import List, Optional, Sequence, Set, Tuple
 # 伤害：`entail_audit --only-qualitative` 靠 chk.total 判断"这条已被第一层覆盖"，
 # 于是一条纯定性论断只要提了 E7，第一层报假失真、第二层同时跳过它，两层之间漏下去。
 # 前后顾写法抄自 qa._INLINE_REF_RE，那里早就做对了。
-_EREF_RE = re.compile(r"(?<![A-Za-z0-9])\[?[Ee](\d+)\]?(?![0-9])")
+_EREF_RE = re.compile(r"(?<![A-Za-z0-9\[])\[?[Ee](\d+)\]?(?:(?<=])|(?![0-9A-Za-z])(?!\.\d))")
 # 引用标记，同样不算论断内容。**必须容忍书籍证据的页码定位符**
 # （`[@key, p. 247]`，2026-09-17 起 topics/qa 渲染层会产出这种形态）：
 # 旧的 `[^\]\s]+`（不含逗号语义、遇到空格就断）匹配不到带逗号+空格的整段，
@@ -90,9 +90,18 @@ _LETTER = "A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u0370-\u03FF\u0400-\u04
 #   ⚠️ **绝不能图省事写成 `[^\W\d_]`（Unicode 字母类）**——CJK 也是 Unicode 字母，
 #   那会把「共60条」这种紧邻中文的数字整片挡掉。实测代价：全库数字总数 542→389、
 #   接地率 99.5%→76.3%。改完必须立刻重跑 gen_bench，别只看单元测试绿。
+_MODEL_VER_RE = re.compile(
+    r"\b(?:GPT|Llama|Qwen|Claude|Gemini|DeepSeek|Mistral|Phi)[\s-]?\d+(?:\.\d+)*[A-Za-z]?\b",
+    re.IGNORECASE,
+)
+_PAGE_ANCHOR_RE = re.compile(
+    r"(?:\(|（)\s*(?:pp?\.?\s*\d+(?:\s*[-–—]\s*\d+)?|第\s*\d+(?:\s*[-–—]\s*\d+)?\s*页)\s*(?:\)|）)"
+    r"|(?<![A-Za-z0-9])pp?\.\s*\d+(?:\s*[-–—]\s*\d+)?(?![\dA-Za-z])(?!\.\d)"
+)
 _NUM_RE = re.compile(
-    r"(?<!\d)(?<![" + _LETTER + r"])(?<![" + _LETTER + r"]-)"
-    r"\d+(?:,\d{3})*(?:\.\d+)?\s*%?(?![A-Z])")
+    r"(?:(?<![\d.%])(?<![" + _LETTER + r"])-)?"
+    r"(?<!\d)(?<!\d\.)(?<![" + _LETTER + r"])(?<![" + _LETTER + r"]-)"
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*%?(?![\dA-Z])")
 
 # 派生量标记：论断在证据数字上做算术得出的比值/差值
 _DERIVED_RE = re.compile(r"^\s*(?:倍|个百分点|百分点)")
@@ -106,6 +115,12 @@ def norm(s: str) -> str:
     s = unicodedata.normalize("NFKC", s or "")
     for ch in _INVISIBLE:
         s = s.replace(ch, "")
+    return s.replace("−", "-")
+
+
+def _strip_meta_tokens(s: str) -> str:
+    s = _MODEL_VER_RE.sub(" ", s)
+    s = _PAGE_ANCHOR_RE.sub(" ", s)
     return s
 
 
@@ -167,14 +182,13 @@ def numbers_match(a: str, b: str) -> bool:
     if x is None or y is None:
         return False
     (xv, xp), (yv, yp) = x, y
-    if xv == yv:
+    if xv == yv and (xp == yp or abs(xv) > 1.0 or xv == 0.0):
         return True
-    # ⚠️ 必须是 XOR（恰好一方带 %），不是 or（至少一方）。两方都带 % 时做百倍换算
-    # 等于放过量级抄错：`50%` 与 `0.5%` 会判匹配，而「缺失率 0.5% 写成 50%」正是
-    # 本判据自我标榜要抓的第一类失真，也是 EHR 缺失率场景里最常见的笔误。
-    # 实测改成 XOR 在真实 9 页上逐位无变化（百倍换算在本语料上救回的数字是 0 个）。
-    if xp != yp:
-        return abs(xv - yv * 100.0) < 1e-9 or abs(xv * 100.0 - yv) < 1e-9
+    # 恰好一方带 % 时做有方向百倍换算：% 侧应等于非 % 侧 * 100（堵住 0.5% ↔ 50）。
+    if xp and not yp:
+        return abs(xv - yv * 100.0) < 1e-9
+    if yp and not xp:
+        return abs(yv - xv * 100.0) < 1e-9
     return False
 
 
@@ -193,7 +207,7 @@ def pool_numbers(pool: str) -> Set[str]:
     实测代价：全库 591 个数字里，接地数从 583 降到 575（98.65% → 97.29%）。
     也就是说 P0 首跑那个「100% 接地」是虚高的，9 个数字需要人工看。
     """
-    return {m.group(0).strip() for m in _NUM_RE.finditer(norm(pool))}
+    return {m.group(0).strip() for m in _NUM_RE.finditer(_strip_meta_tokens(norm(pool)))}
 
 
 def build_pool(*parts: Optional[str]) -> str:
@@ -223,20 +237,20 @@ def check_numbers(claim: str, pool: str,
     元信息而不是任何一条证据，不豁免会稳定造出假失真。传 len(evidences) 之类。
     """
     pool_nums = pool_numbers(pool)
-    exempt_set = {norm(str(e)).replace(",", "").replace(" ", "").rstrip("%")
+    exempt_set = {norm(str(e)).replace(",", "").replace(" ", "")
                   for e in (exempt or [])}
 
     body = _CITE_RE.sub("", claim or "")   # 引用块本身不算论断内容
     body = _EREF_RE.sub("", body)          # E5/E25 是编号不是事实
-    body = norm(body)
+    body = _strip_meta_tokens(norm(body))
 
     out = NumberCheck()
     for m in _NUM_RE.finditer(body):
         raw = m.group(0).strip()
-        if not raw.strip(" ,.%"):
+        if not raw.strip(" ,.%-"):
             continue
         out.total += 1
-        flat = norm(raw).replace(",", "").replace(" ", "").rstrip("%")
+        flat = norm(raw).replace(",", "").replace(" ", "")
         # 真接地优先于派生标记：一个跟着"个百分点"的数若逐字就在证据里
         # （「绝对提升 2.12 个百分点」而证据写着 2.12%），它是可验证的事实，
         # 不该被移出分母静默豁免。

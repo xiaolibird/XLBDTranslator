@@ -1,0 +1,228 @@
+# 医学顶刊与领域核心刊前沿雷达配置（Big-4 + 姐妹子刊 + 重症医学核心刊 + JCR Medical Informatics Top 20）
+# 用于 scripts/frontier_radar.py、src/scholar/frontier_radar.py 与周度 digest Step 2.3
+
+groups:
+  big4_flagship:
+    description: "四大综合医学顶刊主刊（NEJM / The Lancet / JAMA / BMJ）"
+    journals:
+      - name: "New England Journal of Medicine"
+        family: "NEJM"
+        pubmed_ta: "N Engl J Med"
+        issns: ["0028-4793", "1533-4406"]
+      - name: "The Lancet"
+        family: "Lancet"
+        pubmed_ta: "Lancet"
+        issns: ["0140-6736", "1474-547X"]
+      - name: "JAMA"
+        family: "JAMA"
+        pubmed_ta: "JAMA"
+        issns: ["0098-7484", "1538-3598"]
+      - name: "BMJ"
+        family: "BMJ"
+        pubmed_ta: "BMJ"
+        issns: ["0959-8138", "1756-1833", "0959-535X"]
+
+  big4_ai_digital:
+    description: "顶刊系数字医学 / 医学 AI 子刊"
+    journals:
+      - name: "NEJM AI"
+        family: "NEJM"
+        pubmed_ta: "NEJM AI"
+        issns: ["2836-9386"]
+      - name: "The Lancet Digital Health"
+        family: "Lancet"
+        pubmed_ta: "Lancet Digit Health"
+        issns: ["2589-7500"]
+      - name: "JAMA Network Open"
+        family: "JAMA"
+        pubmed_ta: "JAMA Netw Open"
+        issns: ["2574-3805"]
+      - name: "BMJ Health & Care Informatics"
+        family: "BMJ"
+        pubmed_ta: "BMJ Health Care Inform"
+        issns: ["2632-1009"]
+      - name: "Nature Medicine"
+        family: "Nature"
+        pubmed_ta: "Nat Med"
+        issns: ["1078-8956", "1546-170X"]
+      - name: "npj Digital Medicine"
+        family: "Nature"
+        pubmed_ta: "NPJ Digit Med"
+        issns: ["2398-6352"]
+
+  big4_sisters:
+    description: "四大顶刊核心临床与方法学子刊"
+    journals:
+      - name: "NEJM Evidence"
+        family: "NEJM"
+        pubmed_ta: "NEJM Evid"
+        issns: ["2766-5526"]
+      - name: "The Lancet Respiratory Medicine"
+        family: "Lancet"
+        pubmed_ta: "Lancet Respir Med"
+        issns: ["2213-2600", "2213-2619"]
+      - name: "eClinicalMedicine"
+        family: "Lancet"
+        pubmed_ta: "EClinicalMedicine"
+        issns: ["2589-5370"]
+      - name: "JAMA Internal Medicine"
+        family: "JAMA"
+        pubmed_ta: "JAMA Intern Med"
+        issns: ["2168-6106", "2168-6114"]
+      - name: "BMJ Medicine"
+        family: "BMJ"
+        pubmed_ta: "BMJ Med"
+        issns: ["2754-0413"]
+      - name: "BMJ Quality & Safety"
+        family: "BMJ"
+        pubmed_ta: "BMJ Qual Saf"
+        issns: ["2044-5415", "2044-5423"]
+
+  icu_core:
+    description: "重症医学旗舰期刊"
+    journals:
+      - name: "Intensive Care Medicine"
+        family: "ICU"
+        pubmed_ta: "Intensive Care Med"
+        issns: ["0342-4642", "1432-1238"]
+      - name: "Critical Care Medicine"
+        family: "ICU"
+        pubmed_ta: "Crit Care Med"
+        issns: ["0090-3493", "1530-0293"]
+      - name: "Critical Care"
+        family: "ICU"
+        pubmed_ta: "Crit Care"
+        issns: ["1364-8535", "1466-609X"]
+      - name: "American Journal of Respiratory and Critical Care Medicine"
+        family: "ICU"
+        pubmed_ta: "Am J Respir Crit Care Med"
+        issns: ["1073-449X", "1535-4970"]
+
+  med_informatics_top20:
+    description: "JCR Medical Informatics 前 20 旗舰期刊（含 JBHI / JAMIA / npj Digital Medicine / JMIR / AIIM / CMPB 等）"
+    journals:
+      - name: "The Lancet Digital Health"
+        family: "MedInfo"
+        pubmed_ta: "Lancet Digit Health"
+        issns: ["2589-7500"]
+      - name: "npj Digital Medicine"
+        family: "MedInfo"
+        pubmed_ta: "NPJ Digit Med"
+        issns: ["2398-6352"]
+      - name: "NEJM AI"
+        family: "MedInfo"
+        pubmed_ta: "NEJM AI"
+        issns: ["2836-9386"]
+      - name: "Artificial Intelligence in Medicine"
+        family: "MedInfo"
+        pubmed_ta: "Artif Intell Med"
+        issns: ["0933-3657", "1873-2860"]
+      - name: "IEEE Journal of Biomedical and Health Informatics"
+        family: "MedInfo"
+        pubmed_ta: "IEEE J Biomed Health Inform"
+        issns: ["2168-2194", "2168-2208"]
+      - name: "Journal of Medical Internet Research"
+        family: "MedInfo"
+        pubmed_ta: "J Med Internet Res"
+        issns: ["1438-8871"]
+      - name: "Journal of the American Medical Informatics Association"
+        family: "MedInfo"
+        pubmed_ta: "J Am Med Inform Assoc"
+        issns: ["1067-5027", "1527-974X"]
+      - name: "Computer Methods and Programs in Biomedicine"
+        family: "MedInfo"
+        pubmed_ta: "Comput Methods Programs Biomed"
+        issns: ["0169-2607", "1872-7565"]
+      - name: "Journal of Biomedical Informatics"
+        family: "MedInfo"
+        pubmed_ta: "J Biomed Inform"
+        issns: ["1532-0464", "1532-0480"]
+      - name: "JMIR mHealth and uHealth"
+        family: "MedInfo"
+        pubmed_ta: "JMIR Mhealth Uhealth"
+        issns: ["2291-5222"]
+      - name: "JMIR Mental Health"
+        family: "MedInfo"
+        pubmed_ta: "JMIR Ment Health"
+        issns: ["2368-7959"]
+      - name: "Computers in Biology and Medicine"
+        family: "MedInfo"
+        pubmed_ta: "Comput Biol Med"
+        issns: ["0010-4825", "1879-0534"]
+      - name: "International Journal of Medical Informatics"
+        family: "MedInfo"
+        pubmed_ta: "Int J Med Inform"
+        issns: ["1386-5056", "1872-8243"]
+      - name: "JAMIA Open"
+        family: "MedInfo"
+        pubmed_ta: "JAMIA Open"
+        issns: ["2574-2531"]
+      - name: "Journal of Healthcare Informatics Research"
+        family: "MedInfo"
+        pubmed_ta: "J Healthc Inform Res"
+        issns: ["2509-4971", "2509-498X"]
+      - name: "JMIR Medical Informatics"
+        family: "MedInfo"
+        pubmed_ta: "JMIR Med Inform"
+        issns: ["2291-9694"]
+      - name: "BMJ Health & Care Informatics"
+        family: "MedInfo"
+        pubmed_ta: "BMJ Health Care Inform"
+        issns: ["2632-1009"]
+      - name: "JMIR Serious Games"
+        family: "MedInfo"
+        pubmed_ta: "JMIR Serious Games"
+        issns: ["2291-9279"]
+      - name: "BMC Medical Informatics and Decision Making"
+        family: "MedInfo"
+        pubmed_ta: "BMC Med Inform Decis Mak"
+        issns: ["1472-6947"]
+      - name: "PLOS Digital Health"
+        family: "MedInfo"
+        pubmed_ta: "PLOS Digit Health"
+        issns: ["2767-3170"]
+
+# 识别观点/社论/来信等非原创研究体裁（用于分层展示与 --exclude-commentary）
+commentary_pub_types:
+  - "Editorial"
+  - "Comment"
+  - "Letter"
+  - "News"
+  - "Interview"
+  - "Published Erratum"
+  - "Perspective"
+  - "Viewpoint"
+  - "Personal Narrative"
+
+# 通用 MeSH 与方法学噪音停用词（避免人类/成人/性别等泛词霸榜）
+generic_mesh_stopwords:
+  - "humans"
+  - "human"
+  - "adult"
+  - "aged"
+  - "aged, 80 and over"
+  - "middle aged"
+  - "young adult"
+  - "adolescent"
+  - "child"
+  - "female"
+  - "male"
+  - "animals"
+  - "retrospective studies"
+  - "prospective studies"
+  - "cohort studies"
+  - "follow-up studies"
+  - "cross-sectional studies"
+  - "randomized controlled trial"
+  - "clinical trials as topic"
+  - "united states"
+  - "china"
+  - "europe"
+  - "time factors"
+  - "risk factors"
+  - "treatment outcome"
+  - "prognosis"
+  - "medicine"
+  - "biology"
+  - "computer science"
+  - "health care"

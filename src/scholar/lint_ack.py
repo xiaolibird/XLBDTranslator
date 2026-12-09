@@ -320,8 +320,8 @@ def fold_acked_blocks(text: Any, acks: Optional[Dict[str, str]]
         for i, (kind, buf) in enumerate(keep):
             if kind == "h3":
                 n = 0
-                for k2, _b2 in keep[i + 1:]:
-                    if k2 == "h3":
+                for k2, b2 in keep[i + 1:]:
+                    if k2 == "h3" or any(ln.lstrip().startswith("<details") for ln in b2):
                         break
                     if k2 == "h4":
                         n += 1

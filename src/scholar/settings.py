@@ -148,6 +148,40 @@ class ProcessingSettings(BaseModel):
         description="PubMed 检索式（E-utilities term 语法）"
     )
 
+    # 前沿雷达（Step 2.3：医学顶刊与 JCR Medical Informatics 核心刊前沿概念雷达）
+    frontier_radar_enabled: bool = Field(
+        True,
+        description="是否在每周 digest 中运行 Step 2.3 顶刊与医学信息学前沿概念雷达"
+    )
+    frontier_radar_groups: List[str] = Field(
+        default_factory=lambda: ["big4_flagship", "big4_ai_digital", "big4_sisters", "med_informatics_top20"],
+        description="前沿雷达默认关注刊群（见 config/journal_watch.yaml）"
+    )
+    frontier_radar_days: int = Field(
+        0,
+        description="前沿雷达回溯天数（0 = 继承 days_to_fetch，兜底 8 天）"
+    )
+    frontier_radar_source: str = Field(
+        "pubmed",
+        description="前沿雷达检索数据源（pubmed 或 openalex）"
+    )
+    frontier_radar_max_per_journal: int = Field(
+        50,
+        description="前沿雷达单刊最多抓取篇数"
+    )
+    frontier_radar_exclude_commentary: bool = Field(
+        False,
+        description="前沿雷达是否排除社论/来信/评论等非研究体裁"
+    )
+    frontier_radar_summarize: bool = Field(
+        True,
+        description="前沿雷达是否在 filter_mode=llm 时调用 LLM 生成前沿综合解读"
+    )
+    frontier_radar_min_freq: int = Field(
+        2,
+        description="前沿雷达热点概念入榜最小出现篇数"
+    )
+
     # Zotero 联动（B1 全自动写库 + citekey + pandoc 札记）
     # 默认关闭：写库需 Zotero 桌面端在线，无人值守 cron 下可能没开，建议交互式运行。
     zotero_enabled: bool = Field(
@@ -389,6 +423,10 @@ def load_scholar_settings(config="config/scholar.env", *,
     if patch_gemini and settings.llm.provider == "gemini" and settings.llm.model.startswith("gemini"):
         settings.llm.provider = "deepseek"
         logger.info("LLM provider 从 gemini 自动切换为 deepseek（model={}）".format(settings.llm.model))
+    if getattr(settings.gmail, "credentials_path", None):
+        settings.gmail.credentials_path = repo_path(settings.gmail.credentials_path)
+    if getattr(settings.gmail, "token_path", None):
+        settings.gmail.token_path = repo_path(settings.gmail.token_path)
     settings.processing.notes_dir = repo_path(settings.processing.notes_dir)
     settings.processing.output_dir = repo_path(settings.processing.output_dir)
     # closereading 是纯函数模块、不读 settings；叠式分数修复的开关经环境变量桥过去

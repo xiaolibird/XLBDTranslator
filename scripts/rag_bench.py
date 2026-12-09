@@ -37,14 +37,17 @@ import json
 import math
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = REPO / "test" / "data" / "rag_bench_cases.jsonl"
+DEFAULT_EXTENDED_CASES = REPO / "test" / "data" / "rag_bench_extended_cases.jsonl"
 SEARCH_SCRIPT = REPO / "scripts" / "notes_search.py"
 VALID_TYPES = {"paraphrase", "en_paraphrase", "zh_oneline", "en_title", "legacy_5case",
-               "acronym"}
+               "acronym", "cjk_phrase", "citekey_lookup", "filtered"}
 
 
 def ndcg_at_k(ranked, gold, k: int = 10) -> float:
@@ -93,8 +96,41 @@ def load_cases(path: Path):
     return cases
 
 
+def _case_extra_args(case: dict) -> List[str]:
+    """把单条 case 上的扩展过滤字段转成 notes_search CLI 参数。"""
+    extra: List[str] = []
+    for field, flag in (
+        ("tier", "--tier"),
+        ("month", "--month"),
+        ("series", "--series"),
+        ("year_from", "--year-from"),
+        ("year_to", "--year-to"),
+        ("venue", "--venue"),
+        ("project", "--project"),
+        ("status", "--status"),
+    ):
+        val = case.get(field)
+        if val is not None and val != "":
+            extra.extend([flag, str(val)])
+    tags = case.get("tags") if case.get("tags") is not None else case.get("tag")
+    if isinstance(tags, str):
+        tags = [tags] if tags else []
+    if isinstance(tags, list):
+        for t in tags:
+            if t:
+                extra.extend(["--tag", str(t)])
+    if case.get("full_text_only"):
+        extra.append("--full-text-only")
+    if case.get("include_muted"):
+        extra.append("--include-muted")
+    if case.get("include_archived"):
+        extra.append("--include-archived")
+    return extra
+
+
 def run_one(query: str, mode: str, level: str, limit: int, lanes: str = "both",
-            rerank: str = "auto", role: str = "", book: str = ""):
+            rerank: str = "auto", role: str = "", book: str = "",
+            rerank_pool: int = 0, extra_args: Optional[List[str]] = None):
     """跑一条 query，返回 (rank(1-based，未命中 None 用于 gold 判定的候选列表), error)。"""
     cmd = [sys.executable, str(SEARCH_SCRIPT), query,
            "--json", "--mode", mode, "--limit", str(limit), "--paper-lanes", lanes]
@@ -108,6 +144,10 @@ def run_one(query: str, mode: str, level: str, limit: int, lanes: str = "both",
         cmd += ["--rerank"]
     elif rerank == "off":
         cmd += ["--no-rerank"]
+    if rerank_pool and rerank_pool > 0:
+        cmd += ["--rerank-pool", str(rerank_pool)]
+    if extra_args:
+        cmd += list(extra_args)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO), timeout=120)
     except subprocess.TimeoutExpired:
@@ -135,9 +175,98 @@ def run_one(query: str, mode: str, level: str, limit: int, lanes: str = "both",
     return [r["citekey"] for r in data.get("results", [])], None
 
 
+def run_batch(cases: List[dict], mode: str, default_level: str, limit: int,
+              lanes: str = "both", rerank: str = "auto",
+              rerank_pool: int = 0) -> List[Tuple[Optional[List[str]], Optional[str]]]:
+    """用 notes_search.py --batch 批量跑 case；相同参数签名合批，保持原始顺序返回。"""
+    indexed_groups: Dict[Tuple[str, ...], List[Tuple[int, dict]]] = defaultdict(list)
+    for idx, c in enumerate(cases):
+        eff_level = c.get("level") or default_level
+        sig: List[str] = [eff_level]
+        if c.get("role"):
+            sig.extend(["--role", str(c["role"])])
+        if c.get("book"):
+            sig.extend(["--book", str(c["book"])])
+        sig.extend(_case_extra_args(c))
+        indexed_groups[tuple(sig)].append((idx, c))
+
+    out: List[Tuple[Optional[List[str]], Optional[str]]] = [(None, "未执行")] * len(cases)
+    for sig, group in indexed_groups.items():
+        eff_level = sig[0]
+        extra = list(sig[1:])
+        queries_text = "\n".join(c["query"].replace("\n", " ").strip() for _i, c in group) + "\n"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tf:
+            tf.write(queries_text)
+            tmp_path = Path(tf.name)
+        try:
+            cmd = [sys.executable, str(SEARCH_SCRIPT),
+                   "--batch", str(tmp_path),
+                   "--json", "--mode", mode, "--limit", str(limit), "--paper-lanes", lanes]
+            if eff_level != "auto":
+                cmd += ["--level", eff_level]
+            if rerank == "on":
+                cmd += ["--rerank"]
+            elif rerank == "off":
+                cmd += ["--no-rerank"]
+            if rerank_pool and rerank_pool > 0:
+                cmd += ["--rerank-pool", str(rerank_pool)]
+            cmd.extend(extra)
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, cwd=str(REPO),
+                    timeout=max(120, 30 * len(group)),
+                )
+            except subprocess.TimeoutExpired:
+                for orig_idx, _c in group:
+                    out[orig_idx] = (None, "notes_search --batch 超时")
+                continue
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if proc.returncode in (2, 3):
+            raise RuntimeError("notes_search 环境失败（exit {}）：{}".format(
+                proc.returncode, proc.stderr.strip()[:300]))
+        if proc.returncode not in (0, 1):
+            raise RuntimeError("notes_search 崩溃（exit {}）：{}".format(
+                proc.returncode, proc.stderr.strip()[:300]))
+
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        parsed = []
+        try:
+            for ln in lines:
+                parsed.append(json.loads(ln))
+        except json.JSONDecodeError:
+            if proc.returncode == 1:
+                raise RuntimeError("notes_search 疑似崩溃（exit 1 且 stdout 非 JSON）：{}".format(
+                    proc.stderr.strip()[:300] or proc.stdout[:200]))
+            for orig_idx, _c in group:
+                out[orig_idx] = (None, "输出不是 JSONL：{}".format(proc.stdout[:200]))
+            continue
+
+        if len(parsed) != len(group):
+            if proc.returncode == 1 and not parsed:
+                raise RuntimeError("notes_search 疑似崩溃（exit 1 且 stdout 为空）：{}".format(
+                    proc.stderr.strip()[:300]))
+            for orig_idx, _c in group:
+                out[orig_idx] = (
+                    None, "批量返回条数不匹配：期望 {} 实际 {}".format(len(group), len(parsed))
+                )
+            continue
+
+        for (orig_idx, _c), data in zip(group, parsed):
+            out[orig_idx] = ([r["citekey"] for r in data.get("results", [])], None)
+
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="札记库检索质量 benchmark")
-    ap.add_argument("--cases", default=str(DEFAULT_CASES))
+    ap.add_argument("--cases", default=None, help="显式指定单个 case JSONL 路径（覆盖 --suite）")
+    ap.add_argument("--suite", choices=["standard", "extended", "all"], default="standard",
+                    help="case 集：standard=默认87条 extended=扩展专项 all=合并全部")
     ap.add_argument("--mode", choices=["dense", "hybrid", "sparse"], default="hybrid")
     ap.add_argument("--level", choices=["auto", "paper", "highlight"], default="auto")
     ap.add_argument("--type", dest="only_type", choices=sorted(VALID_TYPES),
@@ -148,18 +277,41 @@ def main() -> int:
     ap.add_argument("--rerank", choices=["auto", "on", "off"], default="auto",
                     help="透传 notes_search 的重排开关（A/B 对照）：auto=跟 notes_search "
                          "默认（hybrid 开、dense/sparse 关）；on/off=显式 --rerank/--no-rerank")
+    ap.add_argument("--rerank-pool", type=int, default=0,
+                    help="透传 notes_search --rerank-pool（>0 时生效）")
+    ap.add_argument("--batch", action="store_true",
+                    help="用 notes_search.py --batch 批量跑（一次加载模型，加速评测）")
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
-    cases_path = Path(args.cases)
-    if not cases_path.exists():
-        print("case 文件不存在：{}".format(cases_path), file=sys.stderr)
-        return 2
+    if args.cases:
+        case_paths = [Path(args.cases)]
+    elif args.suite == "extended":
+        case_paths = [DEFAULT_EXTENDED_CASES]
+    elif args.suite == "all":
+        case_paths = [DEFAULT_CASES, DEFAULT_EXTENDED_CASES]
+    else:
+        case_paths = [DEFAULT_CASES]
+
+    for cp in case_paths:
+        if not cp.exists():
+            print("case 文件不存在：{}".format(cp), file=sys.stderr)
+            return 2
+
+    cases = []
+    seen_ids = set()
     try:
-        cases = load_cases(cases_path)
+        for cp in case_paths:
+            loaded = load_cases(cp)
+            for c in loaded:
+                if c["id"] in seen_ids:
+                    raise ValueError("case id 重复：{}".format(c["id"]))
+                seen_ids.add(c["id"])
+            cases.extend(loaded)
     except ValueError as e:
         print("case 文件非法：{}".format(e), file=sys.stderr)
         return 2
+
     if args.only_type:
         cases = [c for c in cases if c["type"] == args.only_type]
         if not cases:
@@ -168,11 +320,29 @@ def main() -> int:
 
     results = []
     try:
-        for c in cases:
-            eff_level = c.get("level") or args.level
-            ranked, err = run_one(c["query"], args.mode, eff_level, args.limit,
-                                  lanes=args.paper_lanes, rerank=args.rerank,
-                                  role=c.get("role", ""), book=c.get("book", ""))
+        if args.batch:
+            batch_out = run_batch(
+                cases, args.mode, args.level, args.limit,
+                lanes=args.paper_lanes, rerank=args.rerank,
+                rerank_pool=args.rerank_pool,
+            )
+            pairs = list(zip(cases, batch_out))
+        else:
+            pairs = []
+            for c in cases:
+                eff_level = c.get("level") or args.level
+                kw = {}
+                if args.rerank_pool and args.rerank_pool > 0:
+                    kw["rerank_pool"] = args.rerank_pool
+                extra = _case_extra_args(c)
+                if extra:
+                    kw["extra_args"] = extra
+                ranked, err = run_one(c["query"], args.mode, eff_level, args.limit,
+                                      lanes=args.paper_lanes, rerank=args.rerank,
+                                      role=c.get("role", ""), book=c.get("book", ""), **kw)
+                pairs.append((c, (ranked, err)))
+
+        for c, (ranked, err) in pairs:
             if ranked is None:
                 results.append({**c, "rank": None, "error": err})
                 continue

@@ -20,7 +20,7 @@ from .fulltext import (
     ipv4_client, resolve_oa_pdf, europepmc_fulltext, europepmc_pmcid,
 )
 from ..utils.logger import get_logger
-from ..utils.json_tools import strip_code_fences as _strip_json
+from ..utils.json_tools import loads_lenient, strip_code_fences as _strip_json
 
 logger = get_logger(__name__)
 
@@ -570,6 +570,8 @@ def parse_closeread(response: str) -> Optional[CloseReading]:
     try:
         data = json.loads(_strip_json(response))
     except Exception:
+        data = loads_lenient(response)
+    if not isinstance(data, dict):
         return None
     raw_sections = data.get("sections") if isinstance(data, dict) else None
     if not isinstance(raw_sections, list):
@@ -821,16 +823,28 @@ def read_tail_appendix(cr: CloseReading, seg: PaperSegment, tail_text: str,
         if diag is not None:
             diag["tail_skipped"] = "尾段去掉参考文献（{} 字符）后仅 {} 字符".format(n_refs, len(body.strip()))
         return ""
+    tail_diag: Optional[dict] = {} if diag is not None else None
     cr2 = deep_close_read(seg, body, research_interests, llm, model=model,
-                          source=source, from_full_text=True, max_chunks=max_chunks)
+                          source=source, from_full_text=True, max_chunks=max_chunks,
+                          diag=tail_diag)
     if cr2 is None or not cr2.sections:
         if diag is not None:
-            diag["tail_failed"] = True
+            diag["tail_failed"] = (tail_diag or {}).get("llm_error") or True
         return ""
     for sec in cr2.sections:
         sec.heading = "附录·" + sec.heading
     cr.sections.extend(cr2.sections)
     cr.n_chunks = (cr.n_chunks or 0) + (cr2.n_chunks or 0)
+    merged_models = list(cr.chunk_models or [])
+    for m in (cr2.chunk_models or []):
+        if m and m not in merged_models:
+            merged_models.append(m)
+    if cr2.served_model and cr2.served_model not in merged_models:
+        merged_models.append(cr2.served_model)
+    if merged_models:
+        cr.chunk_models = merged_models
+    if cr2.fell_back:
+        cr.fell_back = True
     if cr2.synth_truncated:
         cr.synth_truncated = True
         cr.synth_dropped_chunks = (cr.synth_dropped_chunks or 0) + (cr2.synth_dropped_chunks or 0)
@@ -958,13 +972,19 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
                     verify_text = full_text + "\n" + fed
             verify_citable_numbers(cr, verify_text, seg.paper_id[:8])
             return cr
-    cr = close_read(seg, full_text, research_interests, llm, model=model,
+    single_text = (
+        full_text[:AUTO_MAX_CHARS]
+        if from_full and len(full_text) > AUTO_MAX_CHARS
+        else full_text
+    )
+    single_verify = single_text if from_full else verify_text
+    cr = close_read(seg, single_text, research_interests, llm, model=model,
                     from_full_text=from_full, source=source, raw_chars=raw_chars, diag=diag)
     if cr is not None:
         if from_full:
             _set_truncation_causes(cr, pdf_ex)
         # 数字回查压在唯一出口上：deep 与单跳两条路径的精读都过同一道闸
-        verify_citable_numbers(cr, verify_text, seg.paper_id[:8])
+        verify_citable_numbers(cr, single_verify, seg.paper_id[:8])
     return cr
 
 

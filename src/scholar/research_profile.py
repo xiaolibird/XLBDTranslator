@@ -1,23 +1,20 @@
 # -*- coding: utf-8 -*-
-"""研究方向单点配置的加载器。
+"""研究方向单点与多主题配置加载器。
 
-换研究方向只改 config/research_profile.yaml 一处；本模块负责把它加载给
-settings.py（ProcessingSettings.research_interests / whitelist 默认值） /
-whitelist_filter_prompt.md 的注入点（经 workflow.py 填充 {{INCLUSION_DIMS}}/
-{{EXCLUSION_DIMS}}） / journal_screen.py / pdf_ingest.py / vault.py 五处消费方。
+支持两层模式：
+1. 默认配置 `config/research_profile.yaml`（profile 名为 `"default"`），保持现有行为与测试契约。
+2. 命名 profile `config/profiles/<name>.yaml`：
+   - 默认以 `"default"`（或 `extends:` 指定的父 profile）为基底深度合并，`key: null` 表示删除继承键；
+   - `standalone: true` 表示从零定义新研究主题，不继承默认方向与黑名单词表。
 
-加载优先级：env > yaml > 内嵌默认。
-- env 覆盖不在本模块处理：各消费方自己的字段（如 ProcessingSettings.research_interests）
-  用 `Field(default_factory=...)` 接到 get_profile()，pydantic-settings 的 env 源本就
-  优先于 default_factory，本模块只需要管“yaml 有没有、有就用、没有/坏了就退内嵌默认”这一层。
-- 内嵌默认（_DEFAULT_PROFILE）与 yaml 文件里的默认值逐字一致，是本文件重构前散落在
-  settings.py / whitelist_filter_prompt.md / journal_screen.py / pdf_ingest.py /
-  vault.py 里的旧方向文本，保证 yaml 缺失或损坏时 filter-v3 裁决行为不突变。
+激活优先级：显式参数 > 环境变量 `SCHOLAR_PROFILE` > `config/active_profile` > `"default"`。
 """
 import copy
 from functools import lru_cache
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .paths import repo_path
 from ..utils.logger import get_logger
@@ -30,6 +27,63 @@ except ImportError:  # pragma: no cover - 兜底：环境缺 pyyaml 时不炸，
 logger = get_logger("research_profile")
 
 PROFILE_FILE = repo_path("config/research_profile.yaml")
+PROFILES_DIR = repo_path("config/profiles")
+ACTIVE_PROFILE_FILE = repo_path("config/active_profile")
+DEFAULT_PROFILE_NAME = "default"
+ENV_PROFILE_KEY = "SCHOLAR_PROFILE"
+
+_VALID_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_PROFILE_CACHE_EPOCH = 0
+
+_DEFAULT_DANGER_FLAGS = (
+    'R1. 文中主张 "attention weights reveal causal structure" 或\n'
+    '    "causal graph learned from observational EHR" → 标记为\n'
+    '    OVERCLAIM_PRECEDENT（可作为本文 scope statement 的反例引用）。\n'
+    'R2. 文中提供与本文相反的实证结论 → 标记为 THREAT。\n'
+    'R3. 已使用 ≥3 个独立数据库做外部验证 → 标记为 BENCHMARK。'
+)
+
+_STANDALONE_DANGER_FLAGS = (
+    "R1. 文中出现方法学/因果结论明显越界声明 → 标记为 OVERCLAIM_PRECEDENT。\n"
+    "R2. 文中提供与本研究主线相反的实证结论 → 标记为 THREAT。\n"
+    "R3. 已使用 ≥3 个独立数据集/队列做外部验证 → 标记为 BENCHMARK。"
+)
+
+_DEFAULT_FEW_SHOT_EXAMPLES = """# 示例（少样本裁决参考，仅校准边界，不得机械模仿命中词）
+以下 4 条为典型边界案例：X2（纯填补增量）与 B（缺失感知建模）的分界、证据不足时的
+MAYBE、以及 THREAT 且 MUST_ENGAGE 的反例捕获。示例 id 特意取六位数 900001-900004 区间：
+PubMed esearch 单次 retmax 硬上限 10000，真实输入 id 物理上不可能进入六位数区间，与
+示例 id 不存在碰撞风险；**输出中不得出现示例 id，只输出 `## 待裁决论文` 中出现过的 id**。
+
+输入：
+```json
+[
+  {"id": 900001, "title": "ImputeFormer: A Transformer Imputer for Multivariate Clinical Time Series",
+   "abstract": "We propose a new transformer-based imputer achieving 12% lower RMSE than SAITS on MIMIC-IV vitals, with no downstream prediction task evaluated."},
+  {"id": 900002, "title": "Mask-Aware Attention for ICU Mortality Prediction under Missing Labs",
+   "abstract": "We embed a learnable per-feature missingness mask into the attention mechanism of an ICU mortality model, showing the mask itself carries prognostic signal beyond imputation quality."},
+  {"id": 900003, "title": "Association between Nurse Staffing Ratios and Sepsis Outcomes: A Single-Center Cohort",
+   "abstract": "Retrospective cohort of 800 patients; abstract does not report missing-data handling or model details, unclear whether missingness was analyzed."},
+  {"id": 900004, "title": "Attention Weights in EHR Transformers Do Not Recover the True Causal Graph",
+   "abstract": "We show empirically that attention weights from EHR transformer models fail to recover ground-truth causal structure in semi-synthetic experiments, contradicting prior claims of causal interpretability."}
+]
+```
+
+输出：
+```json
+{
+  "verdicts": [
+    {"id": 900001, "decision": "EXCLUDE", "bucket": [], "exclude_reason": "X2", "flags": [], "role": "NONE",
+     "one_line": "纯填补 RMSE 增量，无下游/机制分析", "confidence": 0.85},
+    {"id": 900002, "decision": "INCLUDE", "bucket": ["B"], "exclude_reason": null, "flags": [], "role": "CITE_SUPPORT",
+     "one_line": "缺失掩码嵌入具预后信号，非单纯插补", "confidence": 0.8},
+    {"id": 900003, "decision": "MAYBE", "bucket": [], "exclude_reason": null, "flags": [], "role": "BACKGROUND",
+     "one_line": "摘要未披露缺失处理方式，证据不足判定", "confidence": 0.3},
+    {"id": 900004, "decision": "INCLUDE", "bucket": ["E"], "exclude_reason": null, "flags": ["THREAT"], "role": "MUST_ENGAGE",
+     "one_line": "反例：attention 权重不可靠恢复因果图，须正面应对", "confidence": 0.9}
+  ]
+}
+```"""
 
 # 内嵌默认：逐字对应 config/research_profile.yaml 的默认值。
 _DEFAULT_PROFILE: Dict[str, Any] = {
@@ -109,6 +163,9 @@ _DEFAULT_PROFILE: Dict[str, Any] = {
         # venue 基准 / 临床场景
         "MIMIC", "eICU", "AmsterdamUMCdb", "HiRID", "ICU",
         "sepsis", "AKI", "acute kidney injury", "CKD", "mortality prediction",
+        "ARDS", "CRRT", "SOFA", "emergency",
+        # 相邻方法基础（I 维度）
+        "TabPFN", "fairness", "diffusion", "flow matching",
     ],
     "journal_blacklist_categories": {
         "A-医学影像视觉": [
@@ -150,16 +207,83 @@ _DEFAULT_PROFILE: Dict[str, Any] = {
     "bucket_labels": {
         "A": "缺失机制方法学", "B": "缺失感知建模", "C": "缺失与因果",
         "D": "跨域跨中心迁移", "E": "对抗性证据", "F": "多库ICU基准", "G": "临床落地场景",
+        "H": "重症急诊肾脏临床", "I": "相邻方法基础",
     },
 }
 
+# 多主题扩展字段（默认 profile 与命名 profile 共用；不在 _DEFAULT_PROFILE 中直接列出，
+# 以保持未知键告警与单文件兜底行为的既有测试契约不变）。
+_EXTENDED_FIELD_DEFAULTS: Dict[str, Any] = {
+    "name": "",
+    "description": "",
+    "standalone": False,
+    "extends": "",
+    "domain_transfer_note": "",
+    "danger_flags": _DEFAULT_DANGER_FLAGS,
+    "must_keep_buckets": ["C", "E"],
+    "few_shot_examples": _DEFAULT_FEW_SHOT_EXAMPLES,
+    "search_queries": {},
+    "auto_triage_criteria": "",
+    "topics_file": "config/topics.yaml",
+}
 
-# 开放式目录键：换研究方向时应当能"新增类目/新增维度"，而不是只能覆盖既有
-# 类目——journal_blacklist_categories（黑名单类目，如新增 "F-新类目"）与
-# bucket_labels（筛选维度，如新增 "H"）都是此类。这两个键在 _deep_merge_
-# defaults 递归进入时会打开 allow_new_keys，其余嵌套字典（journal_screen /
-# pdf_ingest 的子键）字段固定，不在此列，仍按未知键即丢弃处理。
-_OPEN_ENDED_DICT_KEYS = frozenset({"journal_blacklist_categories", "bucket_labels"})
+_EXTENDED_TOP_KEYS = frozenset(_EXTENDED_FIELD_DEFAULTS.keys())
+_EXTENDED_JOURNAL_SCREEN_KEYS = frozenset({"covid_filter_enabled", "exemptions"})
+_OPEN_ENDED_DICT_KEYS = frozenset({"journal_blacklist_categories", "bucket_labels", "search_queries"})
+
+
+def _bump_epoch() -> None:
+    global _PROFILE_CACHE_EPOCH
+    _PROFILE_CACHE_EPOCH += 1
+
+
+def get_profile_cache_epoch() -> int:
+    return _PROFILE_CACHE_EPOCH
+
+
+def clear_profile_cache() -> None:
+    _load_cached.cache_clear()
+    _load_named_cached.cache_clear()
+    _bump_epoch()
+
+
+def _validate_profile_name(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean or not _VALID_PROFILE_NAME_RE.match(clean):
+        raise ValueError(
+            "非法 profile 名称 {!r}（仅允许字母/数字/下划线/连字符，且须以字母或数字开头）".format(name)
+        )
+    return clean
+
+
+def get_active_profile_name() -> str:
+    """解析当前激活的 profile 名：SCHOLAR_PROFILE 环境变量 > config/active_profile > 'default'。"""
+    env_name = os.environ.get(ENV_PROFILE_KEY, "").strip()
+    if env_name:
+        return env_name
+    if ACTIVE_PROFILE_FILE.exists():
+        try:
+            for line in ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    return s
+        except OSError as e:
+            logger.warning("读取 active_profile 失败（{}），回退 default: {}".format(ACTIVE_PROFILE_FILE, e))
+    return DEFAULT_PROFILE_NAME
+
+
+def apply_profile_arg(profile_name: Optional[str]) -> Optional[str]:
+    """供 CLI `--profile` 调用：校验 profile 存在、写入进程 env 并清缓存。"""
+    if not profile_name:
+        return None
+    clean = _validate_profile_name(profile_name)
+    if clean != DEFAULT_PROFILE_NAME:
+        p = PROFILES_DIR / "{}.yaml".format(clean)
+        if not p.exists():
+            raise FileNotFoundError("找不到 profile 文件: {}".format(p))
+    os.environ[ENV_PROFILE_KEY] = clean
+    clear_profile_cache()
+    return clean
 
 
 def _deep_merge_defaults(
@@ -169,32 +293,23 @@ def _deep_merge_defaults(
     allow_new_keys: bool = False,
     path_prefix: str = "",
 ) -> Dict[str, Any]:
-    """yaml 里没写的键回落内嵌默认；只做浅层字典递归，够本模块的受控配置用。
-
-    对每个键单独兜底，而不是整份 yaml 一炸就全落默认：键值留空（None）或类型与默认值不符
-    （如该是 str 写成了 list）时，只让这一个键回落默认并 warn，其余正常覆盖的键不受影响。
-
-    额外两类静默失效在此兜底：
-    - yaml 顶层出现 defaults 里没有的野键（典型是拼错了真实键名，如 interests 写成
-      intrests）——本该覆盖的键其实没生效，只是没人告诉你，直接跳过并 warn。
-    - 列表值里混入非字符串元素（如 yaml 手误漏了引号写成数字/布尔）——过滤掉并 warn，
-      不让脏元素混进 prompt/黑名单词表。
-
-    allow_new_keys=True（仅 _OPEN_ENDED_DICT_KEYS 两个键递归时打开）是上述"未知键即
-    丢弃"策略的唯一例外：journal_blacklist_categories / bucket_labels 是开放式目录，
-    yaml 新增类目/新增维度应当生效，而不是被当成拼写错误丢弃。新键的值类型按该目录内
-    既有条目的类型（dict-of-list 则新键须是 List[str]；dict-of-str 则新键须是 str）
-    校验，类型不符仍拒绝并 warn（不并入)。
-
-    warn 文案统一带 path_prefix 拼出的完整路径（如
-    "journal_blacklist_categories.F-新类目"），方便定位到底是哪层配置写错了。
-
-    本模块 getter 已对 list 做副本返回；不要直接 mutate get_profile() 的返回值
-    （它是路径级缓存的共享对象）。
-    """
+    """yaml 里没写的键回落内嵌默认；处理受控默认配置与扩展可选字段。"""
     merged = copy.deepcopy(defaults)
     for k, v in loaded.items():
         full_path = "{}.{}".format(path_prefix, k) if path_prefix else k
+
+        # 顶层扩展字段（danger_flags / must_keep_buckets / search_queries / ...）
+        if not path_prefix and k in _EXTENDED_TOP_KEYS:
+            if v is not None:
+                merged[k] = copy.deepcopy(v)
+            continue
+
+        # journal_screen 下扩展子键（covid_filter_enabled / exemptions）
+        if path_prefix == "journal_screen" and k in _EXTENDED_JOURNAL_SCREEN_KEYS:
+            if v is not None:
+                merged[k] = copy.deepcopy(v)
+            continue
+
         if k not in defaults:
             if allow_new_keys and defaults:
                 sample = next(iter(defaults.values()))
@@ -226,6 +341,7 @@ def _deep_merge_defaults(
                 "research_profile.yaml 含未知键 {}（不在默认 profile 结构中，"
                 "可能是拼写错误，该键已忽略、不会生效）".format(full_path))
             continue
+
         default_v = defaults[k]
         if v is None:
             logger.warning("research_profile.yaml 键 {} 为空，回落内嵌默认".format(full_path))
@@ -264,9 +380,57 @@ def _deep_merge_defaults(
     return merged
 
 
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """用于命名 profile 的深度合并：`override[k] is None` 删除该键；字典递归；列表/标量覆盖。"""
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _standalone_skeleton() -> Dict[str, Any]:
+    return {
+        "name": "",
+        "description": "",
+        "standalone": True,
+        "interests": "",
+        "inclusion_dims": "",
+        "exclusion_dims": "",
+        "journal_screen": {
+            "covid_filter_enabled": False,
+            "covid_safeguard_keywords": [],
+            "omics_ehr_signal_keywords": [],
+            "exemptions": {},
+        },
+        "pdf_ingest": {
+            "contamination_example_terms": [],
+        },
+        "whitelist_keywords": [],
+        "journal_blacklist_categories": {},
+        "bucket_labels": {},
+        "danger_flags": _STANDALONE_DANGER_FLAGS,
+        "must_keep_buckets": [],
+        "few_shot_examples": "",
+        "search_queries": {},
+        "auto_triage_criteria": "",
+        "topics_file": "config/topics.yaml",
+    }
+
+
+def _strip_nones(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_nones(v) for k, v in obj.items() if v is not None}
+    return copy.deepcopy(obj)
+
+
 @lru_cache(maxsize=None)
 def _load_cached(path_str: str) -> Dict[str, Any]:
-    """按路径缓存加载结果；path_str 是缓存键，测试用不同路径即可绕开旧缓存。"""
+    """按路径缓存单文件加载结果；path_str 是缓存键，测试用不同路径即可绕开旧缓存。"""
     path = Path(path_str)
     if yaml is None:
         logger.warning("pyyaml 未安装，research_profile 使用内嵌默认")
@@ -280,7 +444,6 @@ def _load_cached(path_str: str) -> Dict[str, Any]:
     except Exception as e:
         logger.warning("research_profile.yaml 解析失败（{}），使用内嵌默认: {}".format(path, e))
         return copy.deepcopy(_DEFAULT_PROFILE)
-    # safe_load 能解析出非 dict 顶层结构（纯文本、列表……），此时结构不对，整份回落内嵌默认。
     if not isinstance(loaded, dict):
         logger.warning(
             "research_profile.yaml 顶层结构应为 dict，实际 {}（{}），使用内嵌默认".format(
@@ -293,48 +456,371 @@ def _load_cached(path_str: str) -> Dict[str, Any]:
         return copy.deepcopy(_DEFAULT_PROFILE)
 
 
-def get_profile(path: Optional[Path] = None) -> Dict[str, Any]:
+def _read_yaml_dict(path: Path) -> Dict[str, Any]:
+    if yaml is None:
+        raise RuntimeError("pyyaml 未安装，无法加载 profile: {}".format(path))
+    with path.open("r", encoding="utf-8") as f:
+        loaded = yaml.safe_load(f)
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError("profile 顶层结构应为 YAML 映射（dict），实际 {}：{}".format(
+            type(loaded).__name__, path))
+    return loaded
+
+
+def _resolve_named_profile(name: str, _visited: Tuple[str, ...] = ()) -> Dict[str, Any]:
+    clean = _validate_profile_name(name)
+    if clean in _visited:
+        raise ValueError("profile 继承存在循环: {}".format(" -> ".join((*_visited, clean))))
+    if clean == DEFAULT_PROFILE_NAME:
+        base = copy.deepcopy(_load_cached(str(PROFILE_FILE)))
+        base.setdefault("name", DEFAULT_PROFILE_NAME)
+        return base
+
+    path = PROFILES_DIR / "{}.yaml".format(clean)
+    if not path.exists():
+        raise FileNotFoundError("找不到命名 profile 文件: {}".format(path))
+    override = _read_yaml_dict(path)
+
+    if override.get("standalone") is True:
+        merged = _deep_merge(_standalone_skeleton(), _strip_nones(override))
+        merged["standalone"] = True
+        merged.setdefault("name", clean)
+        return merged
+
+    parent_name = str(override.get("extends") or DEFAULT_PROFILE_NAME).strip() or DEFAULT_PROFILE_NAME
+    base = _resolve_named_profile(parent_name, _visited=(*_visited, clean))
+    # 确保非 standalone 继承时即使 parent 为 default 也可安全继承扩展默认
+    merged = _deep_merge(base, override)
+    merged["standalone"] = bool(override.get("standalone", base.get("standalone", False)))
+    merged["name"] = str(override.get("name") or clean)
+    return merged
+
+
+@lru_cache(maxsize=None)
+def _load_named_cached(name: str, profiles_dir_str: str, default_file_str: str) -> Dict[str, Any]:
+    return _resolve_named_profile(name)
+
+
+def get_profile(path: Optional[Path] = None, *, name: Optional[str] = None) -> Dict[str, Any]:
     """加载研究方向配置（带缓存）。
 
     Args:
-        path: 仅测试用，指定替代路径以绕开默认文件与缓存；生产代码留空即可。
+        path: 仅测试/单文件加载用，指定具体 YAML 路径（传它时跳过命名 profile 解析）。
+        name: 指定命名 profile（如 `'oncology'`）；留空时按 `SCHOLAR_PROFILE` /
+              `config/active_profile` / `'default'` 解析。
     """
-    p = path if path is not None else PROFILE_FILE
-    return _load_cached(str(p))
+    if path is not None:
+        return _load_cached(str(path))
+    target = name.strip() if name else get_active_profile_name()
+    if target == DEFAULT_PROFILE_NAME:
+        return _load_cached(str(PROFILE_FILE))
+    return _load_named_cached(target, str(PROFILES_DIR), str(PROFILE_FILE))
 
 
-def get_default_research_interests(path: Optional[Path] = None) -> str:
-    return get_profile(path)["interests"]
+def list_profiles() -> List[Dict[str, Any]]:
+    """列出全部可用 profile（含 'default' 及 config/profiles/*.yaml，跳过 '_' 开头模板）。"""
+    active = get_active_profile_name()
+    items: List[Dict[str, Any]] = []
+
+    default_prof = _load_cached(str(PROFILE_FILE))
+    items.append({
+        "name": DEFAULT_PROFILE_NAME,
+        "active": active == DEFAULT_PROFILE_NAME,
+        "standalone": False,
+        "description": str(default_prof.get("description") or "默认研究方向（config/research_profile.yaml）"),
+        "path": str(PROFILE_FILE),
+    })
+
+    if PROFILES_DIR.exists():
+        for p in sorted(PROFILES_DIR.glob("*.yaml")):
+            if p.name.startswith("_"):
+                continue
+            pname = p.stem
+            try:
+                raw = _read_yaml_dict(p)
+                standalone = bool(raw.get("standalone", False))
+                desc = str(raw.get("description") or "").strip()
+                err = ""
+            except Exception as e:
+                standalone = False
+                desc = ""
+                err = str(e)
+            items.append({
+                "name": pname,
+                "active": active == pname,
+                "standalone": standalone,
+                "description": desc,
+                "path": str(p),
+                **({"error": err} if err else {}),
+            })
+    return items
 
 
-def get_inclusion_dims(path: Optional[Path] = None) -> str:
-    return get_profile(path)["inclusion_dims"]
+def validate_profile(profile_or_name: Union[str, Dict[str, Any], None] = None) -> List[str]:
+    """校验 profile 完整性与交叉字段一致性；返回错误信息列表（空列表表示通过）。"""
+    try:
+        if isinstance(profile_or_name, dict):
+            prof = profile_or_name
+        elif isinstance(profile_or_name, str) and profile_or_name.strip():
+            prof = get_profile(name=profile_or_name.strip())
+        else:
+            prof = get_profile()
+    except Exception as e:
+        return ["无法加载 profile: {}".format(e)]
+
+    errors: List[str] = []
+    if not isinstance(prof.get("interests"), str) or not prof["interests"].strip():
+        errors.append("缺少或为空: interests（研究主题描述）")
+    if not isinstance(prof.get("inclusion_dims"), str) or not prof["inclusion_dims"].strip():
+        errors.append("缺少或为空: inclusion_dims（纳入维度）")
+    if not isinstance(prof.get("exclusion_dims"), str) or not prof["exclusion_dims"].strip():
+        errors.append("缺少或为空: exclusion_dims（排除维度）")
+
+    bl = prof.get("bucket_labels")
+    if not isinstance(bl, dict) or not bl:
+        errors.append("缺少或为空: bucket_labels（至少定义一个维度映射）")
+    elif not all(isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip() for k, v in bl.items()):
+        errors.append("bucket_labels 键值须均为非空字符串")
+
+    wl = prof.get("whitelist_keywords")
+    if not isinstance(wl, list) or not wl or not all(isinstance(w, str) and w.strip() for w in wl):
+        errors.append("whitelist_keywords 须为非空字符串列表")
+
+    mk = prof.get("must_keep_buckets")
+    if mk is not None:
+        if not isinstance(mk, list) or not all(isinstance(x, str) for x in mk):
+            errors.append("must_keep_buckets 须为字符串列表")
+        elif isinstance(bl, dict) and bl:
+            unknown = [x for x in mk if x not in bl]
+            if unknown:
+                errors.append("must_keep_buckets 包含未在 bucket_labels 定义的键: {}".format(unknown))
+
+    bl_cats = prof.get("journal_blacklist_categories")
+    if bl_cats is not None:
+        if not isinstance(bl_cats, dict):
+            errors.append("journal_blacklist_categories 须为字典")
+        else:
+            for cat, words in bl_cats.items():
+                if not isinstance(cat, str) or not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+                    errors.append("journal_blacklist_categories[{}] 须为字符串列表".format(cat))
+
+    sq = prof.get("search_queries")
+    if sq is not None:
+        if not isinstance(sq, dict):
+            errors.append("search_queries 须为按检索源分键的字典")
+        else:
+            for src, qs in sq.items():
+                if isinstance(qs, str):
+                    continue
+                if not isinstance(qs, list) or not all(isinstance(q, str) for q in qs):
+                    errors.append("search_queries[{}] 须为字符串或字符串列表".format(src))
+    return errors
 
 
-def get_exclusion_dims(path: Optional[Path] = None) -> str:
-    return get_profile(path)["exclusion_dims"]
+def set_active_profile(name: str) -> Path:
+    """校验并切换 `config/active_profile`。"""
+    clean = _validate_profile_name(name)
+    prof = get_profile(name=clean)
+    errs = validate_profile(prof)
+    if errs:
+        raise ValueError("profile {!r} 校验失败: {}".format(clean, "; ".join(errs)))
+    ACTIVE_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ACTIVE_PROFILE_FILE.write_text(clean + "\n", encoding="utf-8")
+    clear_profile_cache()
+    return ACTIVE_PROFILE_FILE
 
 
-def get_covid_safeguard_keywords(path: Optional[Path] = None) -> List[str]:
-    return list(get_profile(path)["journal_screen"]["covid_safeguard_keywords"])
+def _resolve_prof_arg(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if profile is not None:
+        return profile
+    return get_profile(path)
 
 
-def get_omics_ehr_signal_keywords(path: Optional[Path] = None) -> List[str]:
-    return list(get_profile(path)["journal_screen"]["omics_ehr_signal_keywords"])
+def get_default_research_interests(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    return _resolve_prof_arg(path, profile).get("interests", "")
 
 
-def get_contamination_example_terms(path: Optional[Path] = None) -> List[str]:
-    return list(get_profile(path)["pdf_ingest"]["contamination_example_terms"])
+def get_inclusion_dims(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    return _resolve_prof_arg(path, profile).get("inclusion_dims", "")
 
 
-def get_whitelist_keywords(path: Optional[Path] = None) -> List[str]:
-    return list(get_profile(path)["whitelist_keywords"])
+def get_exclusion_dims(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    return _resolve_prof_arg(path, profile).get("exclusion_dims", "")
 
 
-def get_journal_blacklist_categories(path: Optional[Path] = None) -> Dict[str, List[str]]:
-    categories = get_profile(path)["journal_blacklist_categories"]
+def get_covid_safeguard_keywords(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    js = _resolve_prof_arg(path, profile).get("journal_screen") or {}
+    return list(js.get("covid_safeguard_keywords") or [])
+
+
+def get_omics_ehr_signal_keywords(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    js = _resolve_prof_arg(path, profile).get("journal_screen") or {}
+    return list(js.get("omics_ehr_signal_keywords") or [])
+
+
+def is_covid_filter_enabled(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> bool:
+    prof = _resolve_prof_arg(path, profile)
+    js = prof.get("journal_screen") or {}
+    if "covid_filter_enabled" in js and js["covid_filter_enabled"] is not None:
+        return bool(js["covid_filter_enabled"])
+    return not bool(prof.get("standalone", False))
+
+
+def get_journal_screen_exemptions(
+    path: Optional[Path] = None,
+    profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, List[str]]:
+    """返回 `{黑名单类目前缀或精确名: 豁免词列表}`。
+
+    向后兼容：若未显式写 `exemptions["D-"]` 但配了 `omics_ehr_signal_keywords`，
+    则自动将其挂载到 `"D-"`（当非 standalone 或显式提供时）。
+    """
+    prof = _resolve_prof_arg(path, profile)
+    js = prof.get("journal_screen") or {}
+    out: Dict[str, List[str]] = {}
+    raw_ex = js.get("exemptions")
+    if isinstance(raw_ex, dict):
+        for prefix, words in raw_ex.items():
+            if isinstance(words, list):
+                out[str(prefix)] = [str(w) for w in words if isinstance(w, str) and w.strip()]
+    omics = js.get("omics_ehr_signal_keywords") or []
+    if omics and "D-" not in out and "D-纯组学测序" not in out:
+        out["D-"] = [str(w) for w in omics if isinstance(w, str) and w.strip()]
+    return out
+
+
+def get_contamination_example_terms(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    pi = _resolve_prof_arg(path, profile).get("pdf_ingest") or {}
+    return list(pi.get("contamination_example_terms") or [])
+
+
+def get_whitelist_keywords(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    return list(_resolve_prof_arg(path, profile).get("whitelist_keywords") or [])
+
+
+def get_journal_blacklist_categories(
+    path: Optional[Path] = None,
+    profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, List[str]]:
+    categories = _resolve_prof_arg(path, profile).get("journal_blacklist_categories") or {}
     return {cat: list(words) for cat, words in categories.items()}
 
 
-def get_bucket_labels(path: Optional[Path] = None) -> Dict[str, str]:
-    return dict(get_profile(path)["bucket_labels"])
+def get_bucket_labels(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    return dict(_resolve_prof_arg(path, profile).get("bucket_labels") or {})
+
+
+def get_bucket_legend_markdown(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    labels = get_bucket_labels(path, profile=profile)
+    if not labels:
+        return "（未定义维度）"
+    return " · ".join("{}-{}".format(k, v) for k, v in labels.items())
+
+
+def get_bucket_keys_spec(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    labels = get_bucket_labels(path, profile=profile)
+    keys = sorted(labels.keys())
+    if not keys:
+        return '"A".."G"'
+    if len(keys) >= 2 and all(len(k) == 1 for k in keys):
+        ords = [ord(k) for k in keys]
+        if ords == list(range(ords[0], ords[-1] + 1)):
+            return '"{}".."{}"'.format(keys[0], keys[-1])
+    return " | ".join('"{}"'.format(k) for k in keys)
+
+
+def get_must_keep_buckets(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    prof = _resolve_prof_arg(path, profile)
+    if "must_keep_buckets" in prof and prof["must_keep_buckets"] is not None:
+        return list(prof["must_keep_buckets"])
+    if prof.get("standalone"):
+        return []
+    return list(_EXTENDED_FIELD_DEFAULTS["must_keep_buckets"])
+
+
+def get_must_keep_rule_text(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    buckets = get_must_keep_buckets(path, profile=profile)
+    if not buckets:
+        return "- 宁可 MAYBE 不可 EXCLUDE：核心关键维度证据存疑时一律不低于 MAYBE。"
+    if len(buckets) == 1:
+        joined = buckets[0]
+    elif len(buckets) == 2:
+        joined = "{} 或 {}".format(buckets[0], buckets[1])
+    else:
+        joined = "、".join(buckets[:-1]) + " 或 " + buckets[-1]
+    return "- 宁可 MAYBE 不可 EXCLUDE：与 {} 沾边的一律不低于 MAYBE。".format(joined)
+
+
+def get_danger_flags_text(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    prof = _resolve_prof_arg(path, profile)
+    raw = prof.get("danger_flags")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, list) and raw:
+        lines: List[str] = []
+        for idx, item in enumerate(raw, 1):
+            if isinstance(item, str):
+                lines.append(item.strip())
+            elif isinstance(item, dict):
+                code = str(item.get("code") or "R{}".format(idx)).strip()
+                rule = str(item.get("rule") or "").strip()
+                flag = str(item.get("flag") or "").strip()
+                if rule and flag:
+                    lines.append("{}. {} → 标记为 {}。".format(code, rule, flag))
+                elif rule:
+                    lines.append("{}. {}".format(code, rule))
+        if lines:
+            return "\n".join(lines)
+    if prof.get("standalone"):
+        return _STANDALONE_DANGER_FLAGS
+    return _DEFAULT_DANGER_FLAGS
+
+
+def get_few_shot_examples_text(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    prof = _resolve_prof_arg(path, profile)
+    raw = prof.get("few_shot_examples")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, list) and raw:
+        lines = []
+        for ex in raw:
+            if isinstance(ex, str):
+                lines.append(ex.strip())
+            elif isinstance(ex, dict):
+                lines.append("- {}".format(ex))
+        if lines:
+            return "# 示例\n" + "\n".join(lines)
+    if prof.get("standalone"):
+        return "# 示例\n（未额外指定领域示例，严格依据上述纳入与排除维度裁决，禁止输出示例 id。）"
+    return _DEFAULT_FEW_SHOT_EXAMPLES
+
+
+def get_search_queries(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> Dict[str, List[str]]:
+    prof = _resolve_prof_arg(path, profile)
+    raw = prof.get("search_queries") or {}
+    out: Dict[str, List[str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for src, qs in raw.items():
+        key = str(src).strip().lower()
+        if isinstance(qs, str) and qs.strip():
+            out[key] = [qs.strip()]
+        elif isinstance(qs, list):
+            clean = [str(q).strip() for q in qs if isinstance(q, str) and q.strip()]
+            if clean:
+                out[key] = clean
+    return out
+
+
+def get_auto_triage_criteria(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> str:
+    prof = _resolve_prof_arg(path, profile)
+    raw = str(prof.get("auto_triage_criteria") or "").strip()
+    return raw
+
+
+def get_topics_file(path: Optional[Path] = None, profile: Optional[Dict[str, Any]] = None) -> Path:
+    prof = _resolve_prof_arg(path, profile)
+    raw = str(prof.get("topics_file") or "config/topics.yaml").strip() or "config/topics.yaml"
+    return repo_path(raw)

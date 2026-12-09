@@ -186,8 +186,14 @@ def build_prompt(batch: Sequence[Dict[str, Any]]) -> str:
             "filter_note": it.get("one_line") or "",
             "filter_bucket": it.get("bucket") or [],
         })
+    criteria = ""
+    try:
+        from .research_profile import get_auto_triage_criteria
+        criteria = get_auto_triage_criteria()
+    except Exception:
+        criteria = ""
     return "{}\n\n待研判论文（JSON）：\n{}\n\n{}".format(
-        CRITERIA, json.dumps(rows, ensure_ascii=False, indent=1), OUTPUT_SPEC)
+        criteria or CRITERIA, json.dumps(rows, ensure_ascii=False, indent=1), OUTPUT_SPEC)
 
 
 def parse_verdicts(raw: str, valid_ids) -> Dict[str, Dict[str, str]]:
@@ -247,9 +253,13 @@ def triage_items(rows: Sequence[Tuple[Path, Dict[str, Any]]], llm, *, model: Opt
         by_id = {it["paper_id"]: (qp, it) for qp, it in chunk}
         verdicts: Dict[str, Dict[str, str]] = {}
         err = ""
-        for attempt in range(2):                       # 解析失败/漏判重试一次
+        for attempt in range(2):                       # 解析失败/漏判仅重发缺失 ID 并增量合并
+            missing = [it for pid, (_qp, it) in by_id.items() if pid not in verdicts]
+            if not missing:
+                break
             try:
-                verdicts = parse_verdicts(_call(build_prompt([it for _, it in chunk])), set(by_id))
+                got = parse_verdicts(_call(build_prompt(missing)), {it["paper_id"] for it in missing})
+                verdicts.update(got)
                 if len(verdicts) == len(by_id):
                     break
                 err = "漏判 {} 条".format(len(by_id) - len(verdicts))

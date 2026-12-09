@@ -20,8 +20,10 @@ description: 手动把一篇 PDF 文献做**深度全文精读**并归档进本�
 **单篇：**
 ```bash
 cd /Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev
-PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/read_pdf.py ingest <pdf 路径> [--month YYYY-MM] [--title "手动标题"]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/read_pdf.py ingest <pdf 路径> [--month YYYY-MM] [--title "手动标题"] [--profile <name>]
 ```
+
+（`--profile <name>` 可覆盖当前激活的研究方向 profile，按对应研究画像生成「对我研究的联想」。）
 
 **批量**：`ingest` 的 `pdf` 参数实际是 `nargs="+"`，支持多路径混写、目录展开、`-r` 递归子目录；
 一条命令即可把一批 PDF 都推上草稿：
@@ -99,6 +101,7 @@ for p in ps:
 - 先基于**你自己的通读**写分节精读；
 - 再打开 bundle 的 `close_reading_script`，**逐条比对**：每个数字、效应量、样本量、方法主张都回到 PDF 原文核验；
 - 分歧一律**以你从 PDF 亲证的为准**；脚本有而你漏的，抽查属实才保留；脚本编造/串页的，删。
+- **自动数值与逐字引文防线**：脚本侧在产出 `CloseReading` 出口强制运行 `verify_citable_numbers`（将「可引用证据」中数字未能回查到喂入正文的句子降级为普通句，防模型改写/换算或编造数字）；核验包含逐字引句或页码定位时，可用 `src/scholar/quote_verify.py`（`quote_verify`）与下方 `shot_pdf.py` 截图双轨复核原文，不放过抄错或串页。
 
 🖼 **核对数字、表格、图时，看原文版面截图，别只信抽取出来的文本**（2026-09-20 起）：
 ```bash
@@ -228,12 +231,19 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 ```
 （注意是 `--limit`，没有 `--top`。）
 
-### 6. 汇报
+### 6. 汇报与入库后策展
 给用户：归档的 md/docx 路径、本月手动深读篇数、索引撞键组数（非 0 时提示先跑
 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py --fix-collisions`）；若 ingest 提示"索引里已有同文"，
 说明这篇现已成为 keeper（自动浅读版被标 duplicate）。
 
-此后可用 `scholar-notes` skill 按 role/highlights 查这批新入库的文献；写论文取证用
+入库后如需为这批论文打标签、归类项目或调整策展可见状态（不影响原始札记 `.md`），使用 `scripts/manage_library.py`：
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py tag <citekey> --add <tag...>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py project <citekey> <project>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py status <citekey> --set active|muted|archived
+```
+
+此后可用 `scholar-notes` skill 按 role/highlights/tag/project 查这批新入库的文献；写论文取证用
 `scholar-write` skill 按 citable/refutable/method 三轴调证据。
 
 ## 批量协议（多篇 PDF 一起精读）

@@ -197,7 +197,12 @@ def rotate(backup_dir: Path, *, now: datetime, keep_recent: int = KEEP_RECENT,
         if (now.year - y) * 12 + (now.month - m) <= keep_monthly_months:
             keep.add(ts)
     doomed = []
-    for p in sorted(backup_dir.iterdir()):
+    try:
+        entries = sorted(backup_dir.iterdir())
+    except OSError as e:
+        logger.warning("轮换跳过（无法列举备份目录）：{}（{}）".format(backup_dir, e))
+        return []
+    for p in entries:
         if p.is_dir():
             continue
         ts = parse_snapshot_ts(p.name)

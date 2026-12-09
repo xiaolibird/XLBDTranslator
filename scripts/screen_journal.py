@@ -65,6 +65,8 @@ def cmd_search(args, output_dir: Path):
         date_range=date_range,
         max_results=args.max_results,
         email=email,
+        prefilter_blacklist=not args.no_prefilter,
+        exclude_non_research=args.exclude_non_research,
     )
 
     path = screener.save_search_results(result)
@@ -76,7 +78,9 @@ def cmd_search(args, output_dir: Path):
     print("期刊: {}".format(result["journal"]))
     print("日期范围: {} → {}".format(*result["date_range"]))
     print("PubMed 检索: {} 篇".format(result["total_pubmed"]))
-    print("黑名单排除: {} 篇".format(result["blacklist_excluded"]))
+    print("预筛排除: {} 篇".format(result["blacklist_excluded"]))
+    if result.get("non_research_excluded"):
+        print("  其中非研究体裁（社论/来信/评论等）: {} 篇".format(result["non_research_excluded"]))
     print("保留进入 filter: {} 篇".format(len(result["kept"])))
     if result["blacklist_breakdown"]:
         print("\n黑名单命中分布:")
@@ -93,8 +97,12 @@ def cmd_filter(args, output_dir: Path):
     settings = _load_settings()
     screener = JournalScreener(output_dir, settings)
 
-    search_results = screener.load_search_results()
-    result = screener.run_filter(search_results, llm_filter=not args.no_llm)
+    search_results = screener.load_search_results(args.journal)
+    result = screener.run_filter(
+        search_results,
+        prefilter=not args.no_prefilter,
+        llm_filter=not args.no_llm,
+    )
     json_path, md_path = screener.export_candidates(result)
 
     # 打印裁决摘要
@@ -105,7 +113,7 @@ def cmd_filter(args, output_dir: Path):
     print("输入论文: {} 篇".format(result.get("after_blacklist", "?")))
     print("候选论文: {} 篇".format(result.get("candidates_count", "?")))
     if stats:
-        for k in ["INCLUDE", "MAYBE", "EXCLUDE", "THREAT", "BENCHMARK"]:
+        for k in ["INCLUDE", "MAYBE", "UNDECIDED", "EXCLUDE", "THREAT", "BENCHMARK", "OVERCLAIM_PRECEDENT"]:
             if k in stats and stats[k]:
                 print("  {}: {}".format(k, stats[k]))
 
@@ -155,11 +163,24 @@ def main():
                     help="执行阶段: search（检索+黑名单）、filter（续跑筛选）、all（一步到底）")
     ap.add_argument("--no-llm", action="store_true",
                     help="filter 阶段跳过 LLM，仅用关键词白名单生成候选（DeepSeek 不可用时）")
+    ap.add_argument("--no-prefilter", action="store_true",
+                    help="跳过标题黑名单与白名单关键词预筛（适合顶刊/跨方向全量审查）")
+    ap.add_argument("--exclude-non-research", action="store_true",
+                    help="Stage 1 排除 Editorial/Comment/Letter/Erratum/News 等非研究体裁")
     ap.add_argument("--max-results", type=int, default=DEFAULT_MAX_RESULTS,
                     help="PubMed 最大检索数（默认 %(default)s）")
     ap.add_argument("--output-dir", default="output/journal_screen",
                     help="输出目录（默认 %(default)s）")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
     args = ap.parse_args()
+
+    if args.profile:
+        from src.scholar.research_profile import apply_profile_arg
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("错误: {}".format(e), file=sys.stderr)
+            sys.exit(2)
 
     output_dir = repo_path(args.output_dir)
 

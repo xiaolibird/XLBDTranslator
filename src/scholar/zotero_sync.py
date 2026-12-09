@@ -310,7 +310,8 @@ class ZoteroConnectorClient:
                                        "（多半是作者姓氏里的 U+2010 连字符；与本库兜底键不一致，"
                                        "建议在 Zotero 该条目 Extra 里钉 ASCII 键）".format(key))
                     return key
-            time.sleep(delay)
+            if attempt < retries - 1:
+                time.sleep(delay)
         return None
 
     def _bbt_search_pick(self, term: str, norm_doi: str, title: Optional[str]) -> Optional[str]:

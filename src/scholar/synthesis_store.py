@@ -59,32 +59,32 @@ def _is_synthesis_md(p: Path) -> bool:
     return name.endswith(".md") and name != "INDEX.md" and not name.startswith("_")
 
 
-def _extract_synthesis_text(raw: str, fm: dict) -> str:
+def _extract_synthesis_text(body: str, fm: dict) -> str:
     """提取页面核心检索文本：title + question + 生成块前 800 字（剥表与批注）。"""
     title = str(fm.get("title") or "").strip()
     question = str(fm.get("question") or "").strip()
 
-    body = raw
-    if raw.startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) == 3:
-            body = parts[2]
-    m = GEN_BEGIN_RE.search(body)
+    content = body or ""
+    if content.startswith("---"):
+        _fm, parsed_body = split_frontmatter(content)
+        if parsed_body is not None:
+            content = parsed_body
+    m = GEN_BEGIN_RE.search(content)
     if m:
-        body = body[m.end():]
-    end_idx = body.find(GEN_END)
+        content = content[m.end():]
+    end_idx = content.find(GEN_END)
     if end_idx != -1:
-        body = body[:end_idx]
+        content = content[:end_idx]
 
     # 截断到「## 本页证据」之前，只留摘要/依据/缺口等核心论断
     for marker in ("\n## 本页证据", "\n## 本次召回没覆盖到的"):
-        idx = body.find(marker)
+        idx = content.find(marker)
         if idx != -1:
-            body = body[:idx]
+            content = content[:idx]
             break
 
     lines = []
-    for ln in body.splitlines():
+    for ln in content.splitlines():
         s = ln.strip()
         if not s or s.startswith("|") or s.startswith("<!--"):
             continue
@@ -113,7 +113,7 @@ def collect_synthesis_pages(notes_dir: Path, model: str = "") -> List[SynthesisP
                 continue
             try:
                 raw = p.read_text(encoding="utf-8")
-                fm, _ = split_frontmatter(raw)
+                fm, body = split_frontmatter(raw)
             except Exception:  # noqa: BLE001
                 continue
             if not isinstance(fm, dict):
@@ -124,11 +124,12 @@ def collect_synthesis_pages(notes_dir: Path, model: str = "") -> List[SynthesisP
                 continue
             slug = str(fm.get("topic") or fm.get("qa") or p.stem)
             title = str(fm.get("title") or slug)
-            text = _extract_synthesis_text(raw, fm)
+            text = _extract_synthesis_text(body if body is not None else raw, fm)
             if not text.strip():
                 continue
             rel = str(p.relative_to(notes_dir)).replace("\\", "/")
-            h = hashlib.sha256((model + "\0" + text).encode("utf-8")).hexdigest()[:16]
+            base_model = (model or "").strip().split(":")[0]
+            h = hashlib.sha256((base_model + "\0" + text).encode("utf-8")).hexdigest()[:16]
             pages.append(SynthesisPage(path=rel, kind=kind, slug=slug, title=title, text=text, text_hash=h))
     return pages
 
@@ -146,6 +147,7 @@ def sync_synthesis_store(
     expected = {pg.path: pg for pg in pages}
 
     existing_hash: Dict[str, str] = {}
+    reset_table = bool(full)
     if db_path.exists() and not full:
         conn = sqlite3.connect(str(db_path))
         try:
@@ -155,6 +157,8 @@ def sync_synthesis_store(
             old_model = meta.get("model", "")
             if not old_model or model_matches(old_model, model):
                 existing_hash = dict(conn.execute("SELECT path, text_hash FROM pages"))
+            else:
+                reset_table = True
         finally:
             conn.close()
 
@@ -174,7 +178,7 @@ def sync_synthesis_store(
     try:
         conn.execute(_CREATE_SYN_META)
         conn.execute(_CREATE_SYN_PAGES)
-        if full:
+        if reset_table:
             conn.execute("DELETE FROM pages")
         if to_embed:
             conn.executemany(
@@ -232,7 +236,7 @@ class SynthesisStore:
         self.model = meta.get("model", "")
 
     @classmethod
-    def load(cls, db_path: Path) -> Optional["SynthesisStore"]:
+    def load(cls, db_path: Path, *, expected_model: Optional[str] = None) -> Optional["SynthesisStore"]:
         db_path = Path(db_path)
         if not db_path.exists():
             return None
@@ -240,6 +244,15 @@ class SynthesisStore:
             conn = sqlite3.connect(str(db_path))
             try:
                 meta = {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
+                sv = int(meta.get("schema_version") or 0)
+                if sv != SYNTHESIS_SCHEMA_VERSION:
+                    logger.warning("二阶向量库 schema_version={} 与当前 {} 不一致，已忽略",
+                                   sv, SYNTHESIS_SCHEMA_VERSION)
+                    return None
+                if expected_model and not model_matches(meta.get("model", ""), expected_model):
+                    logger.warning("二阶向量库模型 '{}' 与主库 '{}' 不一致，已忽略",
+                                   meta.get("model", ""), expected_model)
+                    return None
                 dim = int(meta.get("dim") or 0)
                 rows = conn.execute("SELECT path, kind, slug, title, vec FROM pages").fetchall()
             finally:
@@ -248,8 +261,11 @@ class SynthesisStore:
             return None
 
         n = len(rows)
-        if n == 0 or dim <= 0:
+        if n == 0:
             return cls(meta=meta, pages=[], mat=np.zeros((0, 0), dtype=np.float32))
+        if dim <= 0:
+            logger.warning("二阶向量库维度无效（dim={}），已忽略", dim)
+            return None
         mat = np.zeros((n, dim), dtype=np.float32)
         pages: List[dict] = []
         for i, (path, kind, slug, title, blob) in enumerate(rows):
@@ -262,7 +278,12 @@ class SynthesisStore:
     def search(self, query_vec: np.ndarray, *, min_sim: float = 0.55, top_k: int = 2) -> List[dict]:
         if not self.pages or self.mat.size == 0:
             return []
-        scores = self.mat @ query_vec.astype(np.float32)
+        q = query_vec.astype(np.float32)
+        if q.shape[0] != self.mat.shape[1]:
+            logger.warning("二阶向量库维度（{}）与查询向量（{}）不匹配，跳过检索",
+                           self.mat.shape[1], q.shape[0])
+            return []
+        scores = self.mat @ q
         order = np.argsort(-scores)
         out: List[dict] = []
         for idx in order[:top_k]:

@@ -96,8 +96,7 @@ PYTHONPATH=. python3.12 scripts/book_digest.py triage --slug <Slug> --apply
 `books/<Slug>/triage.md` 热力图与深读队列（max ≥ 2 入选）。
 
 **热力图最该看的是空列**：某个研究问题全书没有一章 ≥2，结论是「这本书回答不了它」，
-应去别处取证，**不是**把门槛调低。分诊失败的章按「选中」处理——一次 LLM 故障
-不该静默地把一章从视野里抹掉。
+应去别处取证，**不是**把门槛调低。`book_triage` 对解析失败或 LLM 调用异常的章（非 JSON 对象或报错）统一按 `selected=True`（选中进深读队列）处理——一次模型或解析故障不该静默地把一章从视野里抹掉。
 
 ### 4. read —— 建 draft bundle 并亲读
 
@@ -156,19 +155,19 @@ for pg, q in [("377", "the data supply no evidence for λ: …"), ...]:
 
 bundle >30KB 时分步落盘（同 read-paper 第 4 步的占位符事故）。
 
-### 5. verify —— 引文回验（**不可跳过**）
+### 5. verify —— 引文回验（**不可跳过，未达标退出码 1 硬门禁**）
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py verify --slug <Slug>
+PYTHONPATH=. python3.12 scripts/book_digest.py verify --slug <Slug> [--min-rate 0.8] [--slack 1]
 ```
 
-把每条逐字引句归一化后 grep 回被引页 ±1。未通过的会打印原因：
+把每条逐字引句归一化后 grep 回被引页 `±slack`（默认 ±1）。`quote_verify` 的 `PageIndex` 支持**跨页匹配**（自动剔除短行页眉页脚后拼接相邻页 `_joined([p1, p2])`，并附带去连字符重跑，连全书兜底 `find_anywhere` 同样覆盖相邻跨页；若跨页之间夹着独立图表标题块，仍建议拆回单页引句）。未通过的会打印原因：
 - `页码锚错误：标注 p.X，实际在 p.Y` → 改页锚；
 - `缺页码锚（原文在 p.N）` → 补上；
 - `未找到该引句（可能被改写或杜撰）` → **回原文重抄**，不要微调让它通过；
 - `引句过短` → 引全一点，或改写成不带引号的中文归纳。
 
-通过率 <80% 的章进不了库。实测这道检查抓到过真错误：旧 digest 把 Little & Rubin
+**退出码硬门禁**：只要任一有引句的章（`total > 0`）通过率 `< --min-rate`（默认 0.8），或全书合计通过率 `< --min-rate`，`verify` 直接打印 `⛔` 并返回**退出码 `1`**，阻断自动链路继续往下走；仅当全部已核验章节与合计均达标（或无逐字引句）时才返回 `0`。且通过率 `<80%` 的章在 `finalize` 也会被拒收。实测这道检查抓到过真错误：旧 digest 把 Little & Rubin
 的正式定义 1.1 引成 `"would be meaningful if observed"`，原文是
 `"would be meaningful **for analysis** if observed"`——一条被当作原文定义写进摘要的漏词引文。
 

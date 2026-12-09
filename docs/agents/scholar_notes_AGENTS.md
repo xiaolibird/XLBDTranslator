@@ -26,6 +26,25 @@
 | `topics/weekly/<周一>.md` | **每周人读增量摘要**(只看本周哪些概念页变了、变了什么、哪里要复核;导航层,不是新证据) |
 | `topics/weekly/INDEX.md` | 周度增量摘要目录 |
 
+## 常用 CLI 命令总览(在仓库根加 `PYTHONPATH=.` 运行)
+
+| 脚本 | 职责 | 关键子命令与常用参数 |
+|---|---|---|
+| `scripts/notes_search.py` | 语义 + BM25（英文词 + CJK 2-gram + 缩写 + citekey 泳道）混合检索 | `--role` `--series` `--book` `--year-from` `--year-to` `--venue` `--tag` `--project` `--status` `--include-muted` `--include-archived` `--mode hybrid\|dense\|sparse` `--rerank` / `--no-rerank` `--rerank-pool N` `--cite` `--json` |
+| `scripts/notes_query.py` | 精确子串 AND 匹配（role 硬门槛用它） | `--role citable\|refutable\|method` `--tier` `--month` `--series` `--book` `--cite` `--json` |
+| `scripts/manage_library.py` | 馆藏策展元数据与健康体检（不改写原札记 md） | `stats` `health` `list` `status --set active\|muted\|archived`（与 `RETRACTED` 严格隔离）`tag --add\|--remove` `project` `note` `export-bib` |
+| `scripts/manage_profile.py` | 多研究方向 profile 管理（`config/profiles/*.yaml`） | `list` `show [name]` `use <name>` `create <name> [--standalone] [--from BASE]` `validate [name]` `diff <name>` |
+| `scripts/search_pubs.py` | 临时多源检索与引文滚雪球（不入库，命中库内撤稿标 `⛔ 已撤稿`） | `--source arxiv\|pubmed\|europepmc\|preprints\|openalex\|s2\|all\|multi` `--sort date\|relevance\|cited` `--min-citations` `--oa-only` `--dedup` `--snowball ID --direction refs\|cites\|both` `--profile` `--expand-profile` `--json` |
+| `scripts/frontier_radar.py` | 四大医学顶刊（NEJM / Lancet / JAMA / BMJ）及子刊前沿概念雷达 | `--list` `--group` `--all-groups` `--days` `--baseline-days` `--source pubmed\|openalex` `--exclude-commentary` `--summarize` `--profile` `--json` `--out` |
+| `scripts/screen_journal.py` | 单期刊 PubMed 检索 + 预筛 + filter-v3 批量裁决（产物按 `search_results_<slug>.json` 隔离） | `--stage search\|filter\|all` `--from` `--to` `--no-prefilter` `--exclude-non-research` `--no-llm` `--profile` |
+| `scripts/build_topics.py` | 概念页合成与自检 | `--profile` `--topics-config` `--topic` `--affected-by` `--affected-by-note` `--verify` `--audit` `--dry-run` |
+| `scripts/ask_notes.py` | 问答归档到 `topics/qa/`（混合证据 + 论文标题接地） | `--profile` `-q` `--role` `--min-sim` `--audit` `--strict` `--verify`（`QAAudit.bare_cites` + 排除撤稿/撞键）`--reask` `--reask-all --yes` |
+| `scripts/read_pdf.py` | 手动 PDF 深度精读（出口带 `verify_citable_numbers` 防线） | `ingest [--profile] [--month] [--title]` / `finalize` / `regen` |
+| `scripts/book_digest.py` | 整本书按章精读（`book_triage` 解析失败 `selected=True`，`quote_verify` 支持跨页） | `manifest` / `questions` / `triage --apply` / `read --apply` / `verify`（未达 `--min-rate` 退出码 `1` 硬门禁）/ `finalize` / `status` |
+| `scripts/lint_notes.py` | 知识层体检（撤稿/对撞/陈旧/覆盖缺口/派生物新鲜度） | `--skip-contradictions` `--offline` `--dry-run` `--vault-dir` |
+| `scripts/notes_index.py` & `scripts/notes_embed.py` | 刷新索引与全库/合成向量同步 | `--full` `--fix-collisions` `--fix-inline-citekeys`；`notes_embed.py --synthesis` |
+| `scripts/rag_bench.py` | 检索质量基准回归 | `--suite` `--batch` `--mode` `--rerank` `--rerank-pool` `--paper-lanes` `--json` |
+
 ## 概念页(topics/)——按概念找答案,不是按论文
 
 上面所有文件都是 **paper-centric** 的:回答「某篇论文说了什么」。`topics/` 是另一个轴,
@@ -38,8 +57,8 @@
 - 每条论断后面的 `[@citekey]` 均由**证据编号回译**产生(LLM 只能引用召回集合里的编号,
   越界即剔除;模型自己写出的引用标记——不论带不带方括号——也会被剥离并计入
   `stripped_cites`),citekey 因此不是模型现编的,而是来自召回集合。`scripts/build_topics.py
-  --verify` 会扫描死键(索引里已不存在的旧 citekey)与残留裸引用(`bare_cites`)兜底,
-  看到 ⚠️ 再去核实即可,没有异常时不必逐条复核;
+  --verify` 会扫描死键(索引里已不存在的旧 citekey)与残留裸引用(`bare_cites`)兜底,`--audit`
+  可复查转述与接地审计状态;看到 ⚠️ 再去核实即可,没有异常时不必逐条复核;
 - 页面底部「本页证据」列出全部召回证据及其 `note_file:note_line`,要核验哪句话出自哪里
   照着点进去即可;标 ○ 的是召回了但没被用上的;
 - 「⚔️ 分歧与冲突」一节是**有意保留的矛盾**,不是编辑疏漏——写 critique / discussion 时
@@ -379,8 +398,7 @@ PYTHONPATH=. python scripts/ask_notes.py --verify          # 自检引用是否�
   (首版这一节写的是「库里现在没有证据」,于是产出过一条「库内证据显示这类讨论
   几乎完全缺失」——而库里有一整页 300 行的综述在讲那件事。**答错了还能核对,
   指错方向不会去核对**。)
-- `--verify` 除了死键/失锚,还报**残留证据编号**与**防线版本**:归档页是"生成它那一刻
-  的代码"的快照,低于当前版本的页面会标 ⚠️ 并给出重跑命令(纯本地扫描,不花 LLM)。
+- `--verify` 除了死键/失锚,还通过 `QAAudit.bare_cites` 报生成块内**残留裸引用**(`@key`)与**残留证据编号**,同时有效键集合排除已撤稿条目与撞键(`citekey_collisions`);低于当前防线版本的页面会标 ⚠️ 并给出重跑命令(纯本地扫描,不花 LLM)。另支持 `--profile` 切换研究方向,以及在数字接地(`_grounding_result`)中把所引论文标题纳入校验池。
 
 - **证据不足存根(2026-10-13 起)**:`ask_notes.py` 在召回之后、合成之前按分布判据判一次,
   独立来源不足就归档存根页、**不调 LLM**、退出码仍为 0(终端打 `📭` 一行与判定数字)。
@@ -419,8 +437,7 @@ PYTHONPATH=. python scripts/ask_notes.py --reask-all --dry-run          # 每页
 ## 语义检索(中文找英文表述、换述同义词用)
 
 `jq`/`notes_query.py` 是精确子串匹配；查不到换述表达（如中文"缺失机制不可忽略"查不到英文
-"informative missingness"）时改用 `PYTHONPATH=. python scripts/notes_search.py <查询...>
-[--role ...] [--json]`(默认 `--mode hybrid`=向量+BM25 关键词融合)。句级证据同样只覆盖库内
+"informative missingness"）时改用 `PYTHONPATH=. python scripts/notes_search.py <查询...> [--role ...] [--year-from YYYY] [--year-to YYYY] [--venue VENUE] [--tag TAG] [--project PROJ] [--status active|muted|archived|all] [--include-muted] [--include-archived] [--rerank-pool N] [--json]`(默认 `--mode hybrid`=向量+BM25 关键词含 CJK 2-gram RRF 融合 + citekey 泳道,展示集经 bge-reranker 重排;默认隐藏 `muted`/`archived`,撤稿条独立硬排除)。句级证据同样只覆盖库内
 约四成精读文献(1095/2743,截至 2026-10-13;实时数以 literature_index.json 为准),语义命中若
 标注"该篇无精读句级证据"是真的没有,不是没搜到。
 

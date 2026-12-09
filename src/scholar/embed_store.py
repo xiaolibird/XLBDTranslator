@@ -244,6 +244,7 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
 
         # 压掉内嵌换行：paper 文本用 "\n" 分隔 title/one_line，下游 split("\n") 还原，
         # 多行标题（邮件解析产物）会把标题后半误当 one_line
+        book_key = e.get("book_key") or (citekey if e.get("entry_type") == "book" else None)
         title = (e.get("title") or "").replace("\n", " ").strip()
         one_line = (e.get("one_line") or "").replace("\n", " ").strip()
         abstract = ""
@@ -261,7 +262,7 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
                 id="p:{}".format(citekey), level="paper", citekey=citekey, text=paper_text,
                 role=None, tag=None, section=None, month=month, series=series, tier=tier,
                 bucket=bucket, year=year, has_full_text=has_full_text,
-                note_file=note_file, note_line=note_line,
+                note_file=note_file, note_line=note_line, book_key=book_key,
             ))
         if abstract:
             # 厚召回 chunk（见 docstring：title/one_line 与摘要同文，判词作跨语桥）。
@@ -272,7 +273,7 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
                 text="{}\n{}\n{}".format(title, one_line, abstract[:ABSTRACT_CLIP]),
                 role=None, tag=None, section=None, month=month, series=series, tier=tier,
                 bucket=bucket, year=year, has_full_text=has_full_text,
-                note_file=note_file, note_line=note_line,
+                note_file=note_file, note_line=note_line, book_key=book_key,
             ))
 
         # 章节级 chunk（ch:）——只对专著发射：专著全书只有一条索引条目，没有这一层
@@ -286,8 +287,6 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
                     tier=tier, bucket=bucket, year=year, has_full_text=has_full_text,
                     note_file=note_file, note_line=note_line,
                     chapter=head, book_key=citekey))
-
-        book_key = e.get("book_key") or (citekey if e.get("entry_type") == "book" else None)
         seen_hl: Dict[str, int] = {}
         for h in (e.get("highlights") or []):
             if not isinstance(h, dict):
@@ -339,9 +338,9 @@ def _chapter_headings(entry: dict) -> List[str]:
 
 
 def _text_hash(model: str, text: str) -> str:
-    """模型名织入哈希：换 embedding 模型 = 全体 chunk 自动判过期，不需要额外的
-    "模型是否变了"分支判断——diff 逻辑自然覆盖。"""
-    raw = "{}\x00{}".format(model, text).encode("utf-8")
+    """模型名织入哈希：换 embedding 模型 = 全体 chunk 自动判过期，按基础名归一以兼容 tag 差异。"""
+    base_model = (model or "").strip().split(":")[0]
+    raw = "{}\x00{}".format(base_model, text).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -355,10 +354,12 @@ class SyncStats:
     embedded: int = 0
     embedded_paper: int = 0
     embedded_abstract: int = 0
+    embedded_chapter: int = 0
     embedded_highlight: int = 0
     deleted: int = 0
     deleted_paper: int = 0
     deleted_abstract: int = 0
+    deleted_chapter: int = 0
     deleted_highlight: int = 0
     # meta_refreshed：text_hash 未变（无需重嵌）的行数——历史语义保持不变（消费方按
     # "total - embedded" 理解它）。真正执行 UPDATE 的行数在 meta_updated：
@@ -618,10 +619,12 @@ def sync_store(db_path, index: dict, client, *, full: bool = False,
             embedded=len(to_embed_ids),
             embedded_paper=sum(1 for cid in to_embed_ids if expected[cid][0].level == "paper"),
             embedded_abstract=sum(1 for cid in to_embed_ids if expected[cid][0].level == "abstract"),
+            embedded_chapter=sum(1 for cid in to_embed_ids if expected[cid][0].level == "chapter"),
             embedded_highlight=sum(1 for cid in to_embed_ids if expected[cid][0].level == "highlight"),
             deleted=len(to_delete_ids),
             deleted_paper=sum(1 for cid in to_delete_ids if existing_level.get(cid) == "paper"),
             deleted_abstract=sum(1 for cid in to_delete_ids if existing_level.get(cid) == "abstract"),
+            deleted_chapter=sum(1 for cid in to_delete_ids if existing_level.get(cid) == "chapter"),
             deleted_highlight=sum(1 for cid in to_delete_ids if existing_level.get(cid) == "highlight"),
             meta_refreshed=len(meta_refresh_ids),
             meta_updated=len(meta_update_ids),

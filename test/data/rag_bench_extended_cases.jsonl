@@ -1,0 +1,14 @@
+{"id": "cjk-001", "type": "cjk_phrase", "query": "黎曼流形 双曲嵌入 图表示", "gold": ["fei2025Survey"]}
+{"id": "cjk-002", "type": "cjk_phrase", "query": "儿童 VA-ECMO 死亡预测 PICU", "gold": ["ying2026Evaluation"]}
+{"id": "cjk-003", "type": "cjk_phrase", "query": "图对抗训练 动态正则化 鲁棒性", "gold": ["feng2021Graph"]}
+{"id": "cjk-004", "type": "cjk_phrase", "query": "文本反推 检查前概率 胸片模型", "gold": ["wang2026Revisiting"]}
+{"id": "cjk-005", "type": "cjk_phrase", "query": "缺失记录模式 缺失机制诊断 EHR", "gold": ["voss2012Comparing"]}
+{"id": "ck-001", "type": "citekey_lookup", "query": "fei2025Survey", "gold": ["fei2025Survey"]}
+{"id": "ck-002", "type": "citekey_lookup", "query": "wang2026Revisiting", "gold": ["wang2026Revisiting"]}
+{"id": "ck-003", "type": "citekey_lookup", "query": "voss2012", "gold": ["voss2012Comparing"]}
+{"id": "ck-004", "type": "citekey_lookup", "query": "tang2024Harnessing Nature Medicine", "gold": ["tang2024Harnessing"]}
+{"id": "ck-005", "type": "citekey_lookup", "query": "rakotoarison2022Learning", "gold": ["rakotoarison2022Learning"]}
+{"id": "flt-001", "type": "filtered", "query": "图对抗训练 鲁棒性", "year_from": 2020, "year_to": 2022, "venue": "IEEE Transactions on Knowledge and Data Engineering", "gold": ["feng2021Graph"]}
+{"id": "flt-002", "type": "filtered", "query": "EHR 缺失机制 缺失记录", "year_from": 2011, "year_to": 2013, "venue": "American Medical Informatics", "gold": ["voss2012Comparing"]}
+{"id": "flt-003", "type": "filtered", "query": "双曲嵌入 黎曼流形", "year_from": 2024, "year_to": 2026, "venue": "ACM Computing Surveys", "series": "manual", "gold": ["fei2025Survey"]}
+{"id": "flt-004", "type": "filtered", "query": "胸片 检查前概率 高风险", "year_from": 2025, "year_to": 2026, "series": "manual", "gold": ["wang2026Revisiting"]}

@@ -1,0 +1,88 @@
+# 研究方向 Profile 模板（复制到 config/profiles/<name>.yaml 使用）
+# 切换命令：python scripts/manage_profile.py use <name>
+# 校验命令：python scripts/manage_profile.py validate <name>
+
+name: ""
+description: ""
+
+# true = 彻底从零定义新研究领域（不继承默认研究主题、黑名单词表与 COVID 过滤）
+# false = 基于 default 深度合并（设置 `key: null` 可删除继承键）
+standalone: true
+
+# 研究迁移动机备注（可选，仅供人读）
+domain_transfer_note: ""
+
+# 论文主题与研究定位（注入 LLM 筛选与精读联想）
+interests: |
+  论文主题：<一句话说明核心研究问题、研究对象与方法定位>。
+  核心关注：<列出 2-4 个关键机制/临床或方法问题>。
+
+# 纳入维度（决定 bucket 标签与候选池边界）
+inclusion_dims: |
+  # 纳入维度（命中任一 → 进入候选池）
+  A. 核心方法学：<定义本方向核心方法/识别/建模条件>。
+  B. 应用与验证：<定义关键数据集、验证方式或目标人群>。
+  C. 对抗性证据（**必须捕获**）：<定义推翻核心假设的反例研究>。
+
+# 排除维度（决定 X1..Xn 排除理由）
+exclusion_dims: |
+  # 排除维度（命中 → drop，除非强命中关键维度）
+  X1. 与本研究无关的相邻领域或纯基础实验。
+  X2. 综述/观点文，且不提供可引用的定量证据或分类框架。
+  X3. 无实验或无方法细节的短评/会议摘要。
+
+# 维度中文名映射（用于 Obsidian vault tag 与 MOC 页）
+bucket_labels:
+  A: 核心方法学
+  B: 应用与验证
+  C: 对抗性证据
+
+# 宁可 MAYBE 不可 EXCLUDE 的重点维度键（默认空列表则采用通用证据存疑规则）
+must_keep_buckets:
+  - A
+  - C
+
+# 独立标注的危险/价值信号（R1..Rn）
+danger_flags:
+  - code: R1
+    rule: "文中出现因果或方法越界声明"
+    flag: OVERCLAIM_PRECEDENT
+  - code: R2
+    rule: "文中提供与本研究相反的实证结论"
+    flag: THREAT
+  - code: R3
+    rule: "已使用 >= 3 个独立数据集或队列做外部验证"
+    flag: BENCHMARK
+
+# 关键词粗筛/回退白名单
+whitelist_keywords:
+  - "benchmark"
+  - "external validation"
+
+# 期刊筛选标题黑名单与领域豁免词
+journal_blacklist_categories:
+  X-明显不相关:
+    - "blockchain"
+    - "3D print"
+
+journal_screen:
+  covid_filter_enabled: false
+  covid_safeguard_keywords: []
+  exemptions: {}
+
+# 防知识污染示例术语（告知精读汇总模型勿将本领域术语强加给未提及的论文）
+pdf_ingest:
+  contamination_example_terms: []
+
+# 自动入库预判准则（留空则沿用默认策略；迁移领域建议重写）
+auto_triage_criteria: ""
+
+# 本主题多源检索 query（供 workflow 定时检索与 search_pubs.py --expand-profile 使用）
+search_queries:
+  pubmed: []
+  arxiv: []
+  europepmc: []
+  openalex: []
+
+# 对应概念页配置路径（可为本主题另建 config/topics_<name>.yaml）
+topics_file: "config/topics.yaml"

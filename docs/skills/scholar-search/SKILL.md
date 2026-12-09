@@ -6,10 +6,10 @@ description: 对话式临时检索 arXiv/PubMed 学术文献（不入库、只�
 > 真相源：本文件在仓库 `docs/skills/scholar-search/SKILL.md`；改完须跑
 > `bash scripts/install_skills.sh` 同步到 `~/.claude/skills/`。
 
-# 临时文献检索（arXiv + PubMed，不入库）
+# 临时文献检索与顶刊前沿雷达（不入库）
 
-复用 XLBDTranslator 流水线的检索客户端，公开 API、无需密钥。命中结果会对照
-`literature_index.json` 自动标注「📚 已在札记库（citekey）」。
+复用 XLBDTranslator 流水线的多源检索客户端，公开 API、无需主库密钥（`s2` 可选 `S2_API_KEY`）。
+命中结果会对照 `literature_index.json` 自动标注「📚 已在札记库（citekey）」，若库内已标撤稿则额外标出 `⛔ 已撤稿`。
 
 ## 用法
 
@@ -19,15 +19,17 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 ```
 
 选项：
-- `--source {arxiv,pubmed,all}` 默认 all（两库都搜、不去重）
-- `--max N` 每源最大条数，默认 15，**上限 100**（超过会被收敛到 100；PubMed 走 GET 拼 PMID，护栏防 URL 过长）
-- `--days N` 只要最近 N 天；**或** `--from YYYY-MM-DD --to YYYY-MM-DD` 历史区间。两者**互斥**，
-  `--from`/`--to` 必须成对出现
-- `--abstract` 打印完整摘要（默认截 240 字符）
-- `--json` 结构化输出（你要做二次加工/筛选时用这个）。输出是对象
-  `{"results": [...], "failures": ["arXiv"|"PubMed"]}`：`results` 是命中数组（`published`
-  序列化为 `YYYY-MM-DD` 字符串），`failures` 非空表示该源检索失败、结果**可能不完整**
-  （退出码仍为 0，务必检查这个字段，别把半份结果当全部）
+- `--source {arxiv,pubmed,europepmc,preprints,openalex,s2,all,multi}`：默认 `all`（arXiv + PubMed，不去重）；`multi` = arXiv + PubMed + EuropePMC + OpenAlex（默认自动去重）；`preprints` = EuropePMC 预印本（medRxiv / bioRxiv，`SRC:PPR`）；`s2` = Semantic Scholar
+- `--max N`：每源最大条数，默认 15，**上限 100**（超过会被收敛到 100；PubMed 走 GET 拼 PMID，护栏防 URL 过长）
+- `--days N`：只要最近 N 天；**或** `--from YYYY-MM-DD --to YYYY-MM-DD` 历史区间。两者**互斥**，`--from`/`--to` 必须成对出现
+- `--sort {date,relevance,cited}`：排序方式（默认 `date`；`relevance` / `cited` 在支持的源如 OpenAlex / EuropePMC 生效）
+- `--min-citations N`：最低被引数过滤（OpenAlex / S2）
+- `--oa-only`：仅开放获取文献（OpenAlex）
+- `--dedup`：多源结果合并去重（`--source multi` 默认开启，`--source all` 需显式加 `--dedup`）
+- `--snowball ID` / `--direction {refs,cites,both}`：按 DOI / arXiv / PMID / OpenAlex ID 做引文滚雪球检索（OpenAlex 主路 + S2 回退；`refs` 参考文献、`cites` 施引文献、`both` 双向，可省略 `query`）
+- `--profile PROFILE` / `--expand-profile`：指定研究方向 profile 名（`config/profiles/<name>.yaml`）；加 `--expand-profile` 按该 profile 的 `search_queries` 自动展开多源检索（可省略 `query`）
+- `--abstract`：打印完整摘要（默认截 240 字符）
+- `--json`：结构化输出 `{"results": [...], "failures": [...]}`。`results[]` 含 `published`（`YYYY-MM-DD`）、`in_library`、`in_library_retracted`（bool）、`citation_count`、`relation`（滚雪球时为 `reference`/`citation`）；`failures` 含失败源标签（`arXiv` / `PubMed` / `EuropePMC` / `Preprints` / `OpenAlex` / `S2`），非空表示结果**可能不完整**（退出码仍为 0，务必检查）
 
 退出码 / 失败区分（重要）：
 - 有结果或"真的没命中"→ 退出 0（无命中时打印 `没有命中。`）。
@@ -36,9 +38,9 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 - 部分源失败（如 arXiv 挂了但 PubMed 有结果）→ 退出 0；文本模式结尾行标注哪个源被跳过，
   `--json` 模式则看 `failures` 字段（退出码不体现部分失败）。
 
-## 检索式怎么写（重要——两库都只按发表日期降序，无相关度排序；检索式松了会混进弱相关新文）
+## 检索式与排序（arXiv/PubMed 需收紧检索式；OpenAlex/multi 可用 --sort）
 
-两库 API 都**没有**按相关度排序的能力（本脚本也不提供 `--sort`），只能靠收紧检索式提高信噪比。
+arXiv 与 PubMed 默认按发表日期降序，检索式松了容易混进弱相关新文；需要按相关度或高被引筛选时，可切到 `--source openalex` / `--source multi` 并配合 `--sort relevance|cited`、`--min-citations`、`--oa-only`。
 
 - **arXiv**：用字段语法收紧。`ti:"graph transformer"`、`abs:"missing not at random"`、
   `cat:cs.LG AND all:"EHR"`。裸词组默认全字段 AND，容易漂。
@@ -53,28 +55,49 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 1. 用户："有没有电子病历里缺失数据不是随机缺失（MNAR）的插补新方法"
    - PubMed：`("missing not at random"[tiab] OR "MNAR"[tiab]) AND ("imputation"[tiab] OR "missing data"[tiab]) AND ("electronic health record*"[tiab] OR "EHR"[tiab])`
    - arXiv：`abs:"missing not at random" AND (abs:imputation OR abs:"missing data") AND cat:stat.ME`
-   - 跑：`... --source all --max 15`
+   - 跑：`... --source multi --dedup --max 15`
 
 2. 用户："图 transformer 做分子性质预测的最新工作"
    - arXiv（此题偏 CS/ML，PubMed 命中少）：`ti:"graph transformer" AND abs:"molecular propert*"`，或放宽 `abs:"graph transformer" AND abs:molecul*`
    - 跑：`'ti:"graph transformer" AND abs:molecul*' --source arxiv --days 180`
    - 若 <3 条，去掉 `ti:` 限定改 `abs:` 再跑一次。
 
-## 跨源去重（`--source all` 时你负责合并）
+3. 引文滚雪球（追溯关键文献上下游）：
+   - 跑：`--snowball 10.1056/NEJMoa1200303 --direction both --max 20 --json`
 
-脚本对 arXiv + PubMed 的结果**不去重**（多个源同时成功时结尾行会标注「未去重」；
-单源检索不涉及）。同一篇预印本常同时
-命中 arXiv 与 PubMed（发表后）。要给用户一份干净列表时，用 `--json` 拿结构化结果、自己合并：
+## 跨源去重与撤稿标记
+
+`--source multi` 与 `--snowball` 会自动调用 `deduplicate_items` 合并去重；`--source all` 默认不去重（多个源同时成功时结尾行标注「未去重」），加 `--dedup` 即合并去重。要自行在呈现层二次合并时规则如下：
 
 - **首选按归一化 DOI 合并**：把 DOI 小写、去 `https://doi.org/`、去尾标点后比较（脚本内部
   `_in_library` 同一套规则）。两条 DOI 相同即同一篇，保留信息更全的一条（通常 PubMed 有期刊/
   PMID，arXiv 有 `arxiv_id` 与预印本链接——可合并两边的 id 一并呈现）。
 - DOI 都缺时退而用 `arxiv_id`（去 `vN` 版本后缀）比较，再退到标题（小写、非字母数字折空格；
   纯 CJK 标题归一为空串、不可比，此时不合并）。
-- 合并只在最终呈现层做；`in_library` 标记以任一条命中为准。
-- **📚 标注的匹配键同上面这套三级回退**：DOI → `arxiv_id`（去 `vN`）→ 归一化标题。
-  新预印本通常无 DOI，此时按 arxiv_id 精确匹配——所以「无 📚 标注 = 确实不在库」
-  对 arXiv 结果同样可信（除非该文在库里只有 PubMed 侧身份且两边都没 DOI，极少见）。
+- **📚 与 `⛔ 已撤稿` 标注**：匹配键同上面三级回退（DOI → `arxiv_id` → 归一化标题）。
+  若命中的库内条目已标撤稿（`retracted` 或 `status == "RETRACTED"`），文本模式打印
+  `📚 已在札记库（<citekey> ⛔ 已撤稿）`，`--json` 为 `"in_library_retracted": true`。
+  看到 `⛔ 已撤稿` 必须在汇报中明确提醒，不可当作有效支撑文献推荐。
+
+## 顶刊前沿热点雷达（frontier_radar.py）
+
+要浏览**四大医学顶刊（NEJM / The Lancet / JAMA / BMJ）及核心子刊 / ICU 刊群 / JCR Medical Informatics Top 20（`med_informatics_top20`）**近期热点概念与增速趋势（定义见 `config/journal_watch.yaml`），使用 `scripts/frontier_radar.py`（只读分析，不产出入库候选；单刊全量筛选走 `screen-journal`）。每周滚动 `digest` 默认在 Step 2.3 自动运行（覆盖 `big4_flagship` + `big4_ai_digital` + `big4_sisters` + `med_informatics_top20`），独立落盘 `output/scholar_digest/frontier_radar_YYYY-MM-DD.{md,json}` 并把 Top 8 概念嵌入本周 digest Markdown，历史 `--month`/`--since` 回填自动跳过（可用 `--no-frontier-radar` / `--frontier-groups` 控制）：
+
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/frontier_radar.py --list
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/frontier_radar.py --group big4_flagship --days 90
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/frontier_radar.py --group big4_flagship --group med_informatics_top20 --days 30
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/frontier_radar.py --all-groups --days 60 --baseline-days 180 --source openalex --exclude-commentary --summarize --profile <name> --json --out output/frontier_radar.json
+```
+
+常用参数：
+- `--list`：列出 `config/journal_watch.yaml` 里的刊群与期刊后退出
+- `--group GROUP`：选择关注刊群（可重复或逗号分隔，默认 `big4_flagship`）；`--all-groups` 纳入全部配置刊群
+- `--days N`：最近前沿窗口天数（默认 90）；`--baseline-days N`：可选基线比较窗口（接在当前窗口前，>0 时计算概念增速）
+- `--source {pubmed,openalex}`：`pubmed`（默认，带 MeSH）或 `openalex`（带概念与被引）
+- `--exclude-commentary`：排除社论/来信/评论，只统计原创研究与综述
+- `--summarize`：调用 LLM 生成前沿简报解读（可配 `--profile <name>` 对照研究主线）
+- `--json` / `--out PATH`：输出机器可读 JSON 或把 Markdown/JSON 简报落盘到指定路径
 
 ## 汇报格式
 

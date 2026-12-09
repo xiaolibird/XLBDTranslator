@@ -17,7 +17,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar.paths import repo_path               # noqa: E402
-from src.scholar.vault import write_vault          # noqa: E402
+from src.scholar.vault import (                     # noqa: E402
+    META_JSON, collect_paper_filenames, write_vault, write_vault_meta,
+)
 from src.scholar.topics import (                   # noqa: E402
     sync_topics_to_vault, VAULT_TOPICS_DIR, load_topic_specs, TopicError, DEFAULT_CONFIG,
 )
@@ -25,7 +27,7 @@ from src.scholar.qa import sync_qa_to_vault, VAULT_QA_DIR   # noqa: E402
 from src.scholar.topic_weekly import (                     # noqa: E402
     sync_weekly_to_vault, VAULT_WEEKLY_DIR,
 )
-from src.scholar.notes_index import INDEX_JSON     # noqa: E402
+from src.scholar.notes_index import INDEX_JSON, load_index_file  # noqa: E402
 
 
 def main() -> int:
@@ -42,6 +44,8 @@ def main() -> int:
                          "（X6/B1，见 sync_topics_to_vault 的 specs= 参数）")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 篇（调试用）")
     ap.add_argument("--dry-run", action="store_true", help="只算不写")
+    ap.add_argument("--topics-only", action="store_true",
+                    help="仅增量同步 02-主题（概念页/问答/每周增量）并更新 _meta.json，不重跑单篇笔记")
     ap.add_argument("--force-regen", action="store_true",
                     help="强制重写生成块（用户区尽力保留）；同时把原本卡住的 conflict 笔记"
                          "（哨兵被删/frontmatter 改坏/生成块内被手写批注）也直接覆盖")
@@ -63,27 +67,47 @@ def main() -> int:
         print("找不到索引：{}\n先跑：PYTHONPATH=. python scripts/notes_index.py".format(index_path),
               file=sys.stderr)
         return 2
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        assert isinstance(index.get("papers"), list)
-    except Exception as exc:
-        print("索引损坏（{}）：{}".format(type(exc).__name__, index_path), file=sys.stderr)
+    index, err = load_index_file(index_path)
+    if err:
+        print("索引损坏或不可用（{}）：{}".format(err, index_path), file=sys.stderr)
         return 2
 
     vault_dir = Path(args.vault_dir).expanduser()
-    try:
-        rep = write_vault(index, notes_dir, vault_dir,
-                          include_maybe=args.include_maybe,
-                          include_abstract_only=args.include_abstract_only,
-                          k=args.neighbors,
-                          dry_run=args.dry_run, limit=args.limit,
-                          force_regen=args.force_regen)
-    except OSError as exc:
-        # 权限/磁盘满等：给可读提示而不是裸 traceback，且与 conflict 的退出码 1 区分开。
-        # 注意此时可能已写入部分文件（无事务），提示用户重跑即可收敛。
-        print("写盘失败（{}）：{}\n已写入的部分文件保留，修复后重跑即可收敛。".format(
-            type(exc).__name__, exc), file=sys.stderr)
-        return 2
+    if args.topics_only:
+        prev_meta: dict = {}
+        try:
+            prev_raw = json.loads((vault_dir / META_JSON).read_text(encoding="utf-8"))
+            if isinstance(prev_raw, dict):
+                prev_meta = prev_raw
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            prev_meta = {}
+        rep = {
+            "selected": 0, "new": 0, "merged": 0, "unchanged": 0,
+            "moc_pages": 0, "written": 0,
+            "conflicts": [],
+            "slice_failures": list(prev_meta.get("slice_failures") or ()),
+            "counts": dict(prev_meta.get("counts") or {}) if isinstance(prev_meta.get("counts"), dict) else {},
+            "filenames": collect_paper_filenames(
+                index,
+                include_maybe=args.include_maybe,
+                include_abstract_only=args.include_abstract_only,
+                limit=args.limit,
+            ),
+        }
+    else:
+        try:
+            rep = write_vault(index, notes_dir, vault_dir,
+                              include_maybe=args.include_maybe,
+                              include_abstract_only=args.include_abstract_only,
+                              k=args.neighbors,
+                              dry_run=args.dry_run, limit=args.limit,
+                              force_regen=args.force_regen)
+        except OSError as exc:
+            # 权限/磁盘满等：给可读提示而不是裸 traceback，且与 conflict 的退出码 1 区分开。
+            # 注意此时可能已写入部分文件（无事务），提示用户重跑即可收敛。
+            print("写盘失败（{}）：{}\n已写入的部分文件保留，修复后重跑即可收敛。".format(
+                type(exc).__name__, exc), file=sys.stderr)
+            return 2
 
     # 概念页同步（output/scholar_notes/topics/ -> vault/02-主题/）。放在 write_vault
     # 之后是因为它要用 rep["filenames"] 把 `[@citekey]` 转成能点开的 wiki 链接。
@@ -130,11 +154,28 @@ def main() -> int:
         print("每周增量摘要同步写盘失败（{}）：{}".format(type(exc).__name__, exc), file=sys.stderr)
         return 2
 
+    extra_conflicts = (
+        list(trep.get("conflicts") or ())
+        + list(qrep.get("conflicts") or ())
+        + list(wrep.get("conflicts") or ())
+    )
+    if not args.dry_run:
+        try:
+            write_vault_meta(
+                vault_dir, notes_dir, index, rep,
+                slice_failures=rep.get("slice_failures") or [],
+                extra_conflicts=extra_conflicts,
+            )
+        except OSError as exc:
+            print("写入 _meta.json 失败（{}）：{}".format(type(exc).__name__, exc), file=sys.stderr)
+            return 2
+
     print("\n{}".format("=" * 66))
     print("{} vault: {}".format("【dry-run】" if args.dry_run else "✅", vault_dir))
-    print("  文献 {} 篇（新建 {} · 更新 {} · 未变 {}）· 索引页 {} 个 · 写盘 {} 个文件".format(
-        rep["selected"], rep["new"], rep["merged"], rep["unchanged"],
-        rep["moc_pages"], rep["written"]))
+    if not args.topics_only:
+        print("  文献 {} 篇（新建 {} · 更新 {} · 未变 {}）· 索引页 {} 个 · 写盘 {} 个文件".format(
+            rep["selected"], rep["new"], rep["merged"], rep["unchanged"],
+            rep["moc_pages"], rep["written"]))
     if trep.get("new") or trep.get("merged") or trep.get("unchanged"):
         print("  🧭 概念页 {} 页（新建 {} · 更新 {} · 未变 {}）→ {}/".format(
             trep["new"] + trep["merged"] + trep["unchanged"], trep["new"], trep["merged"],

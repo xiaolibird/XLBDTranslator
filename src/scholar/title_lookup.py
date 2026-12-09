@@ -90,6 +90,9 @@ def confident_title_hit(entry_title: str, entry_authors: List[str], entry_year,
 
 # ---------------- 联网 ----------------
 
+_LAST_QUERY_TLS = threading.local()
+
+
 def query_openalex(title: str, email: str, client) -> Tuple[Optional[Dict[str, Any]], bool]:
     """返回 (命中|None, 源是否答上)。
 
@@ -98,6 +101,7 @@ def query_openalex(title: str, email: str, client) -> Tuple[Optional[Dict[str, A
     因此必须记成「没答上」而不是「源里没有」，否则一整批尾巴会被永久判成 no_hit。
     """
     from .fulltext import polite_get
+    _LAST_QUERY_TLS.transient = False
     # 记忆里踩过：无 DOI 的 PMLR 论文必须用 filter=title.search，别用 search=（那会全走 arXiv 侧）
     q = re.sub(r"[^\w\s\-]", " ", _ELLIPSIS_RE.sub("", title or ""))[:200]
     params = {"filter": "title.search:{}".format(q), "per-page": 3}
@@ -106,15 +110,19 @@ def query_openalex(title: str, email: str, client) -> Tuple[Optional[Dict[str, A
     try:
         r = polite_get(client, OPENALEX_API, params=params, timeout=30.0)
         if r.status_code != 200:
+            txt = (getattr(r, "text", None) or "").lower()
+            if r.status_code != 429 and "insufficient budget" not in txt:
+                _LAST_QUERY_TLS.transient = True
             return None, False
         results = (r.json() or {}).get("results") or []
     except Exception as e:                                        # noqa: BLE001
         logger.warning("  ⚠️ OpenAlex 检索失败（{}）: {}".format((title or "")[:40], e))
+        _LAST_QUERY_TLS.transient = True
         return None, False
     best = None
     for w in results:
         t = w.get("title") or w.get("display_name") or ""
-        sim = title_similarity(title, t)
+        sim = truncation_aware_similarity(title, t)
         if best is None or sim > best["sim"]:
             doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
             authors = [((a.get("author") or {}).get("display_name") or "") for a in (w.get("authorships") or [])]
@@ -137,9 +145,10 @@ def enrich_from_openalex_title(meta, email: str, client,
         return False
     if exhausted is not None and exhausted.is_set():
         return None
+    _LAST_QUERY_TLS.transient = False
     hit, answered = query_openalex(meta.title or "", email, client)
     if not answered:
-        if exhausted is not None:
+        if not getattr(_LAST_QUERY_TLS, "transient", False) and exhausted is not None:
             exhausted.set()
         return None
     year = meta.publication_date.year if getattr(meta, "publication_date", None) else None

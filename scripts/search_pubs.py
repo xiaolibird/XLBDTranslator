@@ -21,11 +21,57 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.scholar.academic_search import AcademicSearchClient  # noqa: E402
-from src.scholar.notes_index import INDEX_JSON                # noqa: E402
+from src.scholar.academic_search import AcademicSearchClient, deduplicate_items  # noqa: E402
+from src.scholar.notes_index import INDEX_JSON                                 # noqa: E402
+from src.scholar.research_profile import apply_profile_arg, get_search_queries  # noqa: E402
 
 INDEX_PATH = PROJECT_ROOT / "output" / "scholar_notes" / INDEX_JSON
 MAX_CAP = 100  # PubMed efetch 走 GET，PMID 拼进 URL；上限护栏防 URL 过长/被拒
+
+_SOURCE_LABELS = {
+    "arxiv": "arXiv",
+    "pubmed": "PubMed",
+    "europepmc": "EuropePMC",
+    "preprints": "Preprints",
+    "openalex": "OpenAlex",
+    "s2": "S2",
+}
+
+
+def _load_retracted_keys() -> set:
+    try:
+        data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
+        papers = (data.get("papers") if isinstance(data, dict) else None) or []
+        entries = papers.values() if isinstance(papers, dict) else papers
+        return {
+            e.get("citekey")
+            for e in entries
+            if isinstance(e, dict)
+            and (e.get("retracted") or str(e.get("status") or "").upper() == "RETRACTED")
+            and e.get("citekey")
+        }
+    except Exception:
+        return set()
+
+
+def _best_effort_email_and_key():
+    try:
+        from src.scholar.settings import load_scholar_settings
+        st = load_scholar_settings(require=False)
+        email = getattr(st.processing, "external_email", "") or ""
+        api_key = getattr(st.processing, "pubmed_api_key", "") or ""
+        return email, api_key
+    except Exception:
+        return "", ""
+
+
+def _open_search_client(email: str = ""):
+    if email:
+        try:
+            return AcademicSearchClient(email=email)
+        except TypeError:
+            pass
+    return AcademicSearchClient()
 
 
 def _norm_title(t: str) -> str:
@@ -110,20 +156,22 @@ def _parse_date(s: str) -> date:
 
 def main():
     ap = argparse.ArgumentParser(
-        description="临时检索 arXiv/PubMed 学术文献（不入库、只报结果，命中标注是否已在本机札记库）。",
+        description="多源学术文献检索 CLI（不入库、只报结果，命中标注是否在札记库与撤稿状态）。",
         epilog=(
             "示例：\n"
             "  search_pubs.py '\"missing not at random\"[tiab]' --source pubmed --max 3\n"
             "  search_pubs.py 'ti:\"graph transformer\"' --source arxiv --max 5\n"
-            "  search_pubs.py 'MNAR imputation' --days 90 --json\n"
-            "排序：两库均按发表日期降序（API 无相关度排序能力）；检索式松了会混进弱相关新文，"
-            "请用字段语法收紧（arXiv: ti:/abs:/cat:；PubMed: [tiab] 加引号短语）。"
+            "  search_pubs.py 'sepsis digital twin' --source multi --dedup --days 180\n"
+            "  search_pubs.py --snowball 10.1056/NEJMoa1200303 --direction both --json\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("query", help="检索式（两库通用；PubMed 支持字段语法如 [tiab]，arXiv 支持 ti:/abs:/cat:）")
-    ap.add_argument("--source", choices=["arxiv", "pubmed", "all"], default="all",
-                    help="检索哪个源，默认 all（两库都搜、不去重）")
+    ap.add_argument("query", nargs="?", default="",
+                    help="检索式（PubMed 支持 [tiab]，arXiv 支持 ti:/abs:/cat:；--snowball 或 --expand-profile 时可省略）")
+    ap.add_argument("--source",
+                    choices=["arxiv", "pubmed", "europepmc", "preprints", "openalex", "s2", "all", "multi"],
+                    default="all",
+                    help="检索源：all=arXiv+PubMed；multi=arXiv+PubMed+EuropePMC+OpenAlex")
     ap.add_argument("--max", type=int, default=15,
                     help=f"每个源的最大结果数（默认 15，上限 {MAX_CAP}）")
     ap.add_argument("--days", type=int, default=None,
@@ -132,12 +180,31 @@ def main():
                     metavar="YYYY-MM-DD", help="起始日期（须与 --to 配对；与 --days 互斥）")
     ap.add_argument("--to", dest="date_to", type=_parse_date, default=None,
                     metavar="YYYY-MM-DD", help="结束日期（须与 --from 配对）")
+    ap.add_argument("--sort", choices=["date", "relevance", "cited"], default="date",
+                    help="排序方式：date / relevance / cited")
+    ap.add_argument("--min-citations", type=int, default=None, help="最低被引数过滤（OpenAlex/S2）")
+    ap.add_argument("--oa-only", action="store_true", help="仅开放获取文献（OpenAlex）")
+    ap.add_argument("--dedup", action="store_true", help="多源结果合并去重（--source multi 默认开启）")
+    ap.add_argument("--snowball", default="", metavar="ID",
+                    help="按 DOI / arXiv / PMID / OpenAlex ID 做引文滚雪球检索")
+    ap.add_argument("--direction", choices=["refs", "cites", "both"], default="both",
+                    help="滚雪球方向：refs(参考文献) / cites(施引文献) / both")
+    ap.add_argument("--profile", default="", help="指定研究方向 profile 名")
+    ap.add_argument("--expand-profile", action="store_true",
+                    help="按激活 profile 的 search_queries 自动展开多源检索")
     ap.add_argument("--abstract", action="store_true", help="打印完整摘要（默认截 240 字符）")
     ap.add_argument("--json", action="store_true", help="输出 JSON（date 序列化为 YYYY-MM-DD 字符串，供 agent 消费）")
     args = ap.parse_args()
 
-    if not args.query.strip():
-        ap.error("检索式为空")
+    if args.profile:
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print(f"❌ {e}", file=sys.stderr)
+            sys.exit(2)
+
+    if not args.snowball and not args.expand_profile and not (args.query or "").strip():
+        ap.error("检索式为空（或传 --snowball / --expand-profile）")
     if (args.date_from is None) != (args.date_to is None):
         ap.error("--from 与 --to 必须成对出现")
     if args.days is not None and args.date_from is not None:
@@ -150,36 +217,103 @@ def main():
     date_range = (args.date_from, args.date_to) if args.date_from else None
 
     index_keys = _load_index_keys()
+    retracted_keys = _load_retracted_keys()
     results = []
-    failures = []  # 区分「检索失败」与「真的没命中」：失败源记这里
-    with AcademicSearchClient() as client:
-        if args.source in ("arxiv", "all"):
-            try:
-                results += client.search_arxiv(args.query, max_results=args.max,
-                                               days=args.days, date_range=date_range)
-            except Exception as e:
-                print(f"⚠️ arXiv 检索失败: {e}", file=sys.stderr)
-                failures.append("arXiv")
-        if args.source in ("pubmed", "all"):
-            try:
-                results += client.search_pubmed(args.query, max_results=args.max,
-                                                days=args.days, date_range=date_range)
-            except Exception as e:
-                print(f"⚠️ PubMed 检索失败: {e}", file=sys.stderr)
-                failures.append("PubMed")
+    failures = []
 
-    # 请求的全部源都失败 → 这不是「没命中」，退出码非 0，避免误导为空结果
+    if args.source == "multi":
+        selected_sources = ["arxiv", "pubmed", "europepmc", "openalex"]
+    elif args.source == "all":
+        selected_sources = ["arxiv", "pubmed"]
+    else:
+        selected_sources = [args.source]
+
+    if args.snowball:
+        email, _ = _best_effort_email_and_key()
+        with _open_search_client(email) as client:
+            try:
+                results = client.snowball_citations(
+                    args.snowball, direction=args.direction, max_results=args.max,
+                )
+            except Exception as e:
+                print(f"滚雪球检索失败: {e}", file=sys.stderr)
+                sys.exit(2)
+        attempted = ["Snowball({})".format(args.direction)]
+    else:
+        prof_queries = get_search_queries() if args.expand_profile else {}
+        # 测试 monkeypatch AcademicSearchClient() 时不触发无关设置告警：单源/all 无扩展参数时保持默认空 email
+        use_settings = args.source not in ("arxiv", "pubmed", "all") or args.expand_profile or args.sort != "date"
+        email, pubmed_key = _best_effort_email_and_key() if use_settings else ("", "")
+
+        def _queries_for(src_key: str):
+            qs = list(prof_queries.get(src_key) or [])
+            if (args.query or "").strip():
+                if not qs:
+                    qs = [args.query.strip()]
+                elif args.query.strip() not in qs:
+                    qs = [args.query.strip()] + qs
+            return qs
+
+        with _open_search_client(email) as client:
+            for src_key in selected_sources:
+                label = _SOURCE_LABELS[src_key]
+                qs = _queries_for(src_key)
+                if not qs:
+                    continue
+                for q in qs:
+                    try:
+                        if src_key == "arxiv":
+                            kw = {"max_results": args.max, "days": args.days, "date_range": date_range}
+                            if args.sort != "date":
+                                kw["sort"] = args.sort
+                            results += client.search_arxiv(q, **kw)
+                        elif src_key == "pubmed":
+                            kw = {"max_results": args.max, "days": args.days, "date_range": date_range}
+                            if args.sort != "date":
+                                kw["sort"] = args.sort
+                            if pubmed_key:
+                                kw["api_key"] = pubmed_key
+                            results += client.search_pubmed(q, **kw)
+                        elif src_key == "europepmc":
+                            results += client.search_europepmc(
+                                q, max_results=args.max, days=args.days, date_range=date_range, sort=args.sort,
+                            )
+                        elif src_key == "preprints":
+                            results += client.search_europepmc(
+                                q, max_results=args.max, days=args.days, date_range=date_range,
+                                preprints_only=True, sort=args.sort,
+                            )
+                        elif src_key == "openalex":
+                            results += client.search_openalex(
+                                q, max_results=args.max, days=args.days, date_range=date_range,
+                                sort=args.sort, min_citations=args.min_citations, oa_only=args.oa_only,
+                            )
+                        elif src_key == "s2":
+                            results += client.search_s2(
+                                q, max_results=args.max, days=args.days, date_range=date_range,
+                                min_citations=args.min_citations,
+                            )
+                    except Exception as e:
+                        print(f"⚠️ {label} 检索失败: {e}", file=sys.stderr)
+                        if label not in failures:
+                            failures.append(label)
+        attempted = [_SOURCE_LABELS[k] for k in selected_sources]
+
     if failures and not results:
         print(f"检索失败（{'/'.join(failures)}），未能获取结果。"
               f"常见原因：网络/代理故障或 API 限流。", file=sys.stderr)
         sys.exit(2)
 
+    did_dedup = bool(results and (args.dedup or args.source == "multi"))
+    if did_dedup:
+        results = deduplicate_items(results)
+
     for it in results:
-        it["in_library"] = _in_library(it, index_keys)
+        ck = _in_library(it, index_keys)
+        it["in_library"] = ck
+        it["in_library_retracted"] = bool(ck and ck in retracted_keys)
 
     if args.json:
-        # 包成 {"results","failures"}：部分源失败时退出码仍为 0，纯数组会让 JSON 消费方
-        # 只看到半份结果却无从察觉另一源已挂——failures 非空即须提示"可能不完整"。
         print(json.dumps({"results": results, "failures": failures},
                          ensure_ascii=False, default=str, indent=2))
         return
@@ -190,10 +324,16 @@ def main():
     for i, it in enumerate(results, 1):
         authors = it.get("authors") or []
         author_str = ", ".join(authors[:3]) + (" 等" if len(authors) > 3 else "")
-        lib = f"  📚 已在札记库（{it['in_library']}）" if it.get("in_library") else ""
+        if it.get("in_library"):
+            ret_mark = " ⛔ 已撤稿" if it.get("in_library_retracted") else ""
+            lib = f"  📚 已在札记库（{it['in_library']}{ret_mark}）"
+        else:
+            lib = ""
         pub = it.get("published") or "?"
-        print(f"\n[{i}] {it['title']}{lib}")
-        print(f"    {it['source']} | {pub} | {it.get('journal') or '-'} | {author_str}")
+        rel = f"[{it['relation']}] " if it.get("relation") else ""
+        cites = f" | cited:{it['citation_count']}" if it.get("citation_count") else ""
+        print(f"\n[{i}] {rel}{it['title']}{lib}")
+        print(f"    {it['source']} | {pub} | {it.get('journal') or '-'}{cites} | {author_str}")
         ids = " ".join(filter(None, [
             f"doi:{it['doi']}" if it.get("doi") else None,
             f"arXiv:{it['arxiv_id']}" if it.get("arxiv_id") else None,
@@ -206,12 +346,13 @@ def main():
         ab = (it.get("abstract") or "").strip()
         if ab:
             print(f"    {ab if args.abstract else ab[:240] + ('…' if len(ab) > 240 else '')}")
-    # 结尾行按**实际生效的源**生成：此前写死「arXiv+PubMed 未去重」，单源检索或
-    # 一源失败时既误导来源、又暗示做过一次不存在的跨源合并（skill 文档还把这行当判据引）。
-    attempted = [s for s, key in (("arXiv", "arxiv"), ("PubMed", "pubmed"))
-                 if args.source in (key, "all")]
     ok_sources = [s for s in attempted if s not in failures]
-    dedup_note = f"{'+'.join(ok_sources)} 未去重；" if len(ok_sources) > 1 else ""
+    if args.snowball:
+        dedup_note = "已合并去重；"
+    elif len(ok_sources) > 1:
+        dedup_note = f"{'+'.join(ok_sources)} {'已去重' if did_dedup else '未去重'}；"
+    else:
+        dedup_note = ""
     tail = f"（{'/'.join(failures)} 检索失败已跳过）" if failures else ""
     print(f"\n共 {len(results)} 条（{dedup_note}📚 = 札记库已收录）{tail}")
 

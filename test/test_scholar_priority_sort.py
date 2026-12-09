@@ -137,6 +137,7 @@ def _mock_pipeline_steps(wf, monkeypatch, segments):
 
     monkeypatch.setattr(wf, "_step_parse_emails", fake_parse)
     monkeypatch.setattr(wf, "_step_fetch_external_sources", lambda: None)
+    monkeypatch.setattr(wf, "_step_run_frontier_radar", lambda: None)
     monkeypatch.setattr(wf, "_step_filter_papers", lambda: None)
     monkeypatch.setattr(wf, "_step_generate_output",
                         lambda: DigestOutput(digest_id="t", segments=wf.segments))

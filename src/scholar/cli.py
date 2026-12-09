@@ -70,6 +70,10 @@ def add_digest_arguments(parser):
     parser.add_argument('--no-mark-read', action='store_true', help='不标记邮件为已读')
     parser.add_argument('--external', action='store_true', help='启用 PubMed/arXiv 外部检索来源')
     parser.add_argument('--no-external', action='store_true', help='禁用 PubMed/arXiv 外部检索来源')
+    parser.add_argument('--frontier-radar', action='store_true', help='启用医学顶刊与医学信息学前沿雷达（Step 2.3）')
+    parser.add_argument('--no-frontier-radar', action='store_true', help='禁用前沿雷达（Step 2.3）')
+    parser.add_argument('--frontier-groups', type=str, default=None,
+                        help='覆盖前沿雷达关注刊群（逗号分隔，如 big4_flagship,med_informatics_top20）')
     parser.add_argument('--zotero', action='store_true', help='digest 后写入 Zotero 并生成 pandoc 札记（需 Zotero 在线）')
     parser.add_argument('--no-zotero', action='store_true', help='禁用 Zotero 联动')
     parser.add_argument('--close-read', action='store_true', help='对高优先级 top-N 做全文精读（句级三色联想）')
@@ -149,6 +153,17 @@ def run_digest(args, settings):
     if getattr(args, 'no_external', False):
         settings.processing.external_sources_enabled = False
 
+    # 前沿雷达开关与刊群（--frontier-radar / --no-frontier-radar / --frontier-groups 覆盖配置）
+    if getattr(args, 'frontier_radar', False):
+        settings.processing.frontier_radar_enabled = True
+    if getattr(args, 'no_frontier_radar', False):
+        settings.processing.frontier_radar_enabled = False
+    frontier_groups_raw = getattr(args, 'frontier_groups', None)
+    if frontier_groups_raw is not None:
+        parsed_groups = [g.strip() for g in str(frontier_groups_raw).split(',') if g.strip()]
+        if parsed_groups:
+            settings.processing.frontier_radar_groups = parsed_groups
+
     # Zotero 联动开关（--zotero / --no-zotero 覆盖配置）
     if getattr(args, 'zotero', False):
         settings.processing.zotero_enabled = True
@@ -168,8 +183,9 @@ def run_digest(args, settings):
             settings.processing.filter_mode = 'keyword'
             logger.info("Dry Run 模式：过滤模式回退为 keyword（不调用 LLM）")
         settings.processing.external_sources_enabled = False
+        settings.processing.frontier_radar_enabled = False
         settings.processing.zotero_enabled = False
-        logger.info("Dry Run 模式：跳过 PubMed/arXiv 外部检索与 Zotero 写库（不发网络请求）")
+        logger.info("Dry Run 模式：跳过 PubMed/arXiv 外部检索、前沿雷达与 Zotero 写库（不发网络请求）")
 
     # 打印启动信息
     logger.info("=" * 60)
@@ -184,6 +200,10 @@ def run_digest(args, settings):
         len(settings.processing.whitelist)
     ))
     logger.info("  外部检索: {} (PubMed/arXiv)".format('是' if settings.processing.external_sources_enabled else '否'))
+    logger.info("  前沿雷达: {}".format(
+        '是 ({})'.format(','.join(getattr(settings.processing, 'frontier_radar_groups', []) or []))
+        if getattr(settings.processing, 'frontier_radar_enabled', False) else '否'
+    ))
     logger.info("  Zotero 联动: {}".format('是（写库+citekey+札记）' if settings.processing.zotero_enabled else '否'))
     logger.info("  翻译摘要: {}".format('是' if settings.processing.translate_abstracts else '否'))
     # 名不副实提醒：该开关不产出独立总结内容，只决定是否仍跑 LLM 批处理步骤

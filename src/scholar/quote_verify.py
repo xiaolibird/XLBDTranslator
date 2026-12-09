@@ -211,8 +211,9 @@ class PageIndex:
         if not (0 <= idx < len(self._lines)):
             return ""
         num = str(int(printed_page))
+        pat = re.compile(r"(?<!\d)(?<!\d\.)\b" + re.escape(num) + r"\b(?!\.\d)")
         keep = [ln for ln in self._lines[idx]
-                if ln and not (len(ln) <= 80 and num in ln)]
+                if ln and not (len(ln) <= 80 and pat.search(ln))]
         body = " ".join(keep)
         return dehyphenate(body) if dehyphenated else body
 
@@ -254,10 +255,18 @@ class PageIndex:
         for i, text in enumerate(self._norm):
             if needle in text and self._printed_of(i) is not None:
                 return self._printed_of(i)
+        for i in range(len(self._norm) - 1):
+            p1, p2 = self._printed_of(i), self._printed_of(i + 1)
+            if p1 is not None and p2 is not None and needle in self._joined([p1, p2]):
+                return p1
         dh = dehyphenate(needle)
         for i, text in enumerate(self._dehy):
             if dh in text and self._printed_of(i) is not None:
                 return self._printed_of(i)
+        for i in range(len(self._dehy) - 1):
+            p1, p2 = self._printed_of(i), self._printed_of(i + 1)
+            if p1 is not None and p2 is not None and dh in self._joined([p1, p2], dehyphenated=True):
+                return p1
         return None
 
 
@@ -301,11 +310,17 @@ def verify_quote(quote: str, anchor: Optional[str], index: PageIndex,
 # 只回验**逐字原文**引句：中文归纳句是读者的转述，本就不该逐字出现在英文原书里，
 # 拿去 grep 只会产出一堆无意义的 flagged。判据是「句中含成对英文引号包裹的片段」。
 _VERBATIM_RE = re.compile(r'"([^"]{%d,})"' % MIN_QUOTE_CHARS)
+_RAW_ASCII_QUOTE_RE = re.compile(r'"([^"]+)"')
 
 
 def extract_verbatim(text: str) -> List[str]:
     """从一句札记里抽出被英文双引号包裹的逐字引文片段（可有多段）。"""
-    return [m.group(1).strip() for m in _VERBATIM_RE.finditer(normalize(text))]
+    out: List[str] = []
+    for m in _RAW_ASCII_QUOTE_RE.finditer(text or ""):
+        frag = normalize(m.group(1))
+        if len(frag) >= MIN_QUOTE_CHARS:
+            out.append(frag)
+    return out
 
 
 def verify_close_reading(cr, index: PageIndex, slack: int = 1,

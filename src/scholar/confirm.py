@@ -30,7 +30,9 @@
 """
 import hashlib
 import json
+import os
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -73,7 +75,7 @@ def labels_path(notes_dir) -> Path:
 
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name("{}.tmp-{}-{}".format(path.name, os.getpid(), threading.get_ident()))
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
@@ -172,7 +174,11 @@ def items_for_run(run_id: str, digest_json: Path, sidecar: Optional[Path],
     n_skipped = 0
     for s in d.get("segments", []):
         fd = s.get("filter_decision")
-        if not isinstance(fd, dict) or fd.get("verdict") != "included":
+        if not isinstance(fd, dict):
+            continue
+        verdict = fd.get("verdict")
+        stage = fd.get("stage")
+        if verdict not in ("included", "undecided") and stage != "keyword_fallback":
             continue
         meta, pid = s.get("metadata") or {}, s.get("paper_id") or ""
         k = key_of(meta, pid)
@@ -180,8 +186,21 @@ def items_for_run(run_id: str, digest_json: Path, sidecar: Optional[Path],
             n_skipped += 1
             continue
         taken.add(k)
-        cat = "maybe" if fd.get("decision") == "MAYBE" else "include"
+        cat = "include" if (verdict == "included" and fd.get("decision") != "MAYBE") else "maybe"
         items.append(_item(run_id, "digest", cat, pid, meta, fd, s.get("original_abstract"), k, 1.0, 0))
+    for s in d.get("undecided_segments", []):
+        if not isinstance(s, dict):
+            continue
+        fd = s.get("filter_decision")
+        if not isinstance(fd, dict):
+            fd = {"verdict": "undecided", "decision": "MAYBE", "stage": "keyword_fallback", "confidence": None}
+        meta, pid = s.get("metadata") or {}, s.get("paper_id") or ""
+        k = key_of(meta, pid)
+        if k in taken:
+            n_skipped += 1
+            continue
+        taken.add(k)
+        items.append(_item(run_id, "digest", "maybe", pid, meta, fd, s.get("original_abstract"), k, 1.0, 0))
 
     low, high = [], []
     if sidecar and Path(sidecar).exists():
@@ -614,13 +633,17 @@ def run_session(notes_dir, dialogs, *, now: Optional[datetime] = None,
     t_commit = clock()
     dec, sources = [], {}
     keep_dates: Set[str] = set()
+    q_run_dates: Dict[Path, str] = {}
     for qp, it in rows:
         k = it["dedup_key"]
         dec.append((qp, k, "keep" if sel[k] else "drop"))
         changed = sel[k] != bool(it.get("default_checked"))
         sources[k] = SOURCE_USER if changed else SOURCE_DEFAULT
         if sel[k]:
-            keep_dates.add(load_queue(qp).get("run_date", ""))
+            qp_path = Path(qp)
+            if qp_path not in q_run_dates:
+                q_run_dates[qp_path] = load_queue(qp_path).get("run_date", "")
+            keep_dates.add(q_run_dates[qp_path])
     record_decisions(notes_dir, dec, now=t_commit, sources=sources, times=page_time)
     _clear_draft(notes_dir)
     st = selection_stats(rows, sel)

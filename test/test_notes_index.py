@@ -530,6 +530,18 @@ def test_dedup_key_keeps_arxiv_version_deliberately():
     assert dedup_key_fields(None, "2602.15159", "T") == "arxiv:2602.15159"
 
 
+def test_arxiv_revisions_with_distinct_titles_stay_separate():
+    """不同标题的 arXiv 修订版不得仅凭 base id 无条件合并，以免破坏已引用的主题/问答 citekey。"""
+    papers = [
+        _pe("2026-08", "TabImpute: Universal Zero-Shot Imputation for Tabular Data",
+            "arxiv:2510.02625v4", arxiv_id="2510.02625v4", citekey="anonTabimpute"),
+        _pe("2026-08", "One Pipeline, Many Transformers: Pattern-Specific Imputation Specialists for Tabular Missing Data",
+            "arxiv:2510.02625v5", arxiv_id="2510.02625v5", citekey="feitelberg2025Pipeline"),
+    ]
+    res = ni._global_pass(papers)
+    assert all(e["duplicate_of"] is None for e in res)
+
+
 def test_anon_citekey_is_not_an_author_match():
     """两篇互不相干的 anon 条目不得因 citekey 前缀同为 anon 而被当成同作者。"""
     a = {"citekey": "anon2025Foo", "authors": []}

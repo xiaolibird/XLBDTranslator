@@ -17,11 +17,11 @@ import shutil
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..utils.logger import get_logger
 from .notes_index import _SECTION_RE, is_missing_citekey, write_if_changed
-from .research_profile import get_bucket_labels
+from .research_profile import get_bucket_labels, get_bucket_legend_markdown
 
 logger = get_logger(__name__)
 
@@ -972,7 +972,7 @@ README = """# 科研札记 vault
 |---|---|
 | `#札记` | 全库根标记 |
 | `#优先级/` | 高 · 中 · 低 |
-| `#维度/` | A-缺失机制方法学 · B-缺失感知建模 · C-缺失与因果 · D-跨域跨中心迁移 · E-对抗性证据 · F-多库ICU基准 · G-临床落地场景 |
+| `#维度/` | {bucket_legend} |
 | `#角色/` | 必须回应 · 支持性引用 · 对比性引用 · 背景铺垫 |
 | `#旗标/` | 反向结论（THREAT）· 多库外验（BENCHMARK）· 过度声称先例（OVERCLAIM_PRECEDENT） |
 | `#裁决/` | 收录 · 待定 |
@@ -1107,6 +1107,60 @@ def prune_shots(vault_dir: Path, referenced: Set[Tuple[str, str]], extra_notes: 
     return gone
 
 
+def collect_paper_filenames(index: Dict[str, Any], *,
+                            include_maybe: bool = False,
+                            include_abstract_only: bool = False,
+                            limit: int = 0) -> Dict[str, str]:
+    """按选集口径计算 citekey -> vault 笔记文件名（含撞名 X-2 后缀），供 --topics-only 复用。"""
+    entries = select_papers(index, include_maybe=include_maybe,
+                            include_abstract_only=include_abstract_only)
+    if limit:
+        entries = entries[:limit]
+    used_lower: Set[str] = set()
+    return {e["citekey"]: safe_filename(e["citekey"], used_lower) for e in entries}
+
+
+_UNSET_TOPICS_MTIME = object()
+
+
+def write_vault_meta(vault_dir: Path, notes_dir: Path, index: Dict[str, Any],
+                     report: Dict[str, Any], *,
+                     slice_failures: Optional[Sequence[str]] = None,
+                     extra_conflicts: Optional[Sequence[str]] = None,
+                     topics_mtime: Any = _UNSET_TOPICS_MTIME) -> Dict[str, Any]:
+    """原子写入 vault `_meta.json`（含 rglob 概念/问答 mtime 与全量合并 conflicts）。"""
+    vault_dir, notes_dir = Path(vault_dir), Path(notes_dir)
+    if topics_mtime is _UNSET_TOPICS_MTIME:
+        topics_dir = notes_dir / "topics"
+        topics_times = ([p.stat().st_mtime for p in topics_dir.rglob("*.md")]
+                        if topics_dir.exists() else [])
+        topics_mtime_val = max(topics_times) if topics_times else None
+    else:
+        topics_mtime_val = topics_mtime
+    merged_conflicts: List[str] = []
+    seen_c: Set[str] = set()
+    for c in list(report.get("conflicts") or ()) + list(extra_conflicts or ()):
+        cs = str(c)
+        if cs and cs not in seen_c:
+            seen_c.add(cs)
+            merged_conflicts.append(cs)
+    sf = list(report.get("slice_failures") or ()) if slice_failures is None else list(slice_failures)
+    counts = dict(report.get("counts") or {}) if "counts" in report else {
+        k2: v for k2, v in report.items() if isinstance(v, int)
+    }
+    meta = {
+        "vault_schema": VAULT_SCHEMA_VERSION,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "source_index_generated_at": index.get("generated_at"),
+        "source_topics_mtime": topics_mtime_val,
+        "counts": counts,
+        "conflicts": merged_conflicts,
+        "slice_failures": sf,
+    }
+    write_if_changed(vault_dir / META_JSON, json.dumps(meta, ensure_ascii=False, indent=2))
+    return meta
+
+
 def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
                 include_maybe: bool = False, include_abstract_only: bool = False,
                 k: int = 5, dry_run: bool = False,
@@ -1147,7 +1201,7 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
     pages = build_moc_pages(entries)
     pages.update(build_evidence_pages(entries))
     pages[OVERVIEW] = build_overview(entries, index, pages)
-    pages["README.md"] = README
+    pages["README.md"] = README.format(bucket_legend=get_bucket_legend_markdown())
     report["moc_pages"] = len(pages) - 2
 
     if dry_run:
@@ -1325,14 +1379,9 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
     topics_dir = notes_dir / "topics"
     topics_times = ([p.stat().st_mtime for p in topics_dir.rglob("*.md")]
                     if topics_dir.exists() else [])
-
-    meta = {"vault_schema": VAULT_SCHEMA_VERSION,
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "source_index_generated_at": index.get("generated_at"),
-            "source_topics_mtime": max(topics_times) if topics_times else None,
-            "counts": {k2: v for k2, v in report.items() if isinstance(v, int)},
-            "conflicts": report["conflicts"], "slice_failures": slice_failures}
-    # 原子写（与全库其余落盘一致）：sync_vault 的 vault_stamp 靠它判新鲜度，进程中途
-    # 被杀留下半截 JSON 虽有兜底（读坏→判陈旧→自愈重建），但没理由独留这一处裸写。
-    write_if_changed(vault_dir / META_JSON, json.dumps(meta, ensure_ascii=False, indent=2))
+    write_vault_meta(
+        vault_dir, notes_dir, index, report,
+        slice_failures=slice_failures,
+        topics_mtime=max(topics_times) if topics_times else None,
+    )
     return report

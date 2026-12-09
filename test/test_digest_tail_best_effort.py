@@ -46,6 +46,7 @@ def _mock_main_steps(wf, monkeypatch):
     monkeypatch.setattr(wf, "_step_fetch_emails", lambda: None)
     monkeypatch.setattr(wf, "_step_parse_emails", lambda: None)
     monkeypatch.setattr(wf, "_step_fetch_external_sources", lambda: None)
+    monkeypatch.setattr(wf, "_step_run_frontier_radar", lambda: None)
     monkeypatch.setattr(wf, "_step_filter_papers", lambda: None)
     monkeypatch.setattr(wf, "_calculate_rule_based_priority", lambda: None)
     monkeypatch.setattr(wf, "_step_generate_output", lambda: output)

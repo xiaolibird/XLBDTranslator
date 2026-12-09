@@ -26,6 +26,8 @@ from typing import Optional, Dict, Any, List, Tuple
 import httpx
 
 from .schema import PaperMetadata
+import dataclasses as _dc
+from urllib.parse import quote
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -202,7 +204,7 @@ def resolve_oa_pdf(
         # --expand 批连熔断都不会跳，可以一路把整批烧成「这篇没有 OA 全文」。不是有界损失。
         if meta.doi and email:
             try:
-                resp = polite_get(c, "{}/{}".format(UNPAYWALL_API, meta.doi),
+                resp = polite_get(c, "{}/{}".format(UNPAYWALL_API, quote(meta.doi, safe="/")),
                                   params={"email": email})
                 if resp.status_code != 200:
                     raise RuntimeError("HTTP {}".format(resp.status_code))
@@ -301,6 +303,7 @@ class HostBreaker:
         #（第 1 轮审计 R1-2.4）。
         self.cooldown_sec = float(cooldown_sec)
         self._now = _now or __import__("time").monotonic
+        self._lock = threading.Lock()
         self._fails: Dict[str, int] = {}
         self.tripped: set = set()
         self._tripped_at: Dict[str, float] = {}
@@ -314,59 +317,69 @@ class HostBreaker:
         except Exception:                         # noqa: BLE001
             return ""
 
+    def is_blocked(self, url_or_host: str) -> bool:
+        """当前宿主是否处于熔断封锁中（冷却到期后返回 False，交由 allow 半开放行）。"""
+        h = (url_or_host or "").lower() if (url_or_host and "://" not in url_or_host) else self.host_of(url_or_host)
+        if not h:
+            return False
+        with self._lock:
+            if h not in self.tripped:
+                return False
+            tripped_at = self._tripped_at.get(h)
+            if tripped_at is not None and self.cooldown_sec > 0 and (self._now() - tripped_at) >= self.cooldown_sec:
+                return False
+            return True
+
     def allow(self, url: str) -> bool:
         h = self.host_of(url)
-        if h not in self.tripped:
-            return True
-        if self.cooldown_sec > 0 and (self._now() - self._tripped_at.get(h, 0.0)) >= self.cooldown_sec:
-            # 半开：放行这一次；连败计数留在阈值-1，下一次失败立刻重新跳闸
-            self.tripped.discard(h)
-            self._fails[h] = self.failures - 1
-            logger.info("  熔断冷却到期，半开放行一次：{}".format(h))
-            return True
-        return False
+        with self._lock:
+            if h not in self.tripped:
+                return True
+            tripped_at = self._tripped_at.get(h)
+            if tripped_at is not None and self.cooldown_sec > 0 and (self._now() - tripped_at) >= self.cooldown_sec:
+                # 半开：放行这一次；连败计数留在阈值-1，下一次失败立刻重新跳闸
+                self.tripped.discard(h)
+                self._fails[h] = self.failures - 1
+                logger.info("  熔断冷却到期，半开放行一次：{}".format(h))
+                return True
+            return False
 
     def record(self, url: str, ok: bool) -> None:
         h = self.host_of(url)
         if not h:
             return
-        if ok:
-            self._fails[h] = 0
-            return
-        self._fails[h] = self._fails.get(h, 0) + 1
-        if self._fails[h] >= self.failures and h not in self.tripped:
-            self.tripped.add(h)
-            self._tripped_at[h] = self._now()
-            self.n_trips += 1
-            logger.warning("  ⛔ {} 连续 {} 次限流/失败，本进程内暂停请求该宿主（{:.0f}s 后半开放行一次）"
-                           .format(h, self._fails[h], self.cooldown_sec))
+        with self._lock:
+            if ok:
+                self._fails[h] = 0
+                return
+            self._fails[h] = self._fails.get(h, 0) + 1
+            if self._fails[h] >= self.failures and h not in self.tripped:
+                self.tripped.add(h)
+                self._tripped_at[h] = self._now()
+                self.n_trips += 1
+                logger.warning("  ⛔ {} 连续 {} 次限流/失败，本进程内暂停请求该宿主（{:.0f}s 后半开放行一次）"
+                               .format(h, self._fails[h], self.cooldown_sec))
 
     def reset(self) -> None:
-        self._fails.clear()
-        self.tripped.clear()
-        self._tripped_at.clear()
+        with self._lock:
+            self._fails.clear()
+            self.tripped.clear()
+            self._tripped_at.clear()
 
 
-# 进程级熔断器：额外四路（择优预解析、候选下载、四路检索）共享。
 HOST_BREAKER = HostBreaker()
-
-# 主链路 EPMC 全文回退**专用**熔断器，与四路的 HOST_BREAKER 隔离。四路是锦上添花——OpenAlex
-# 抖一次、四路被限流跳闸，绝不该把主链路的 JATS 全文回退一并切断（那才是雪中送炭：PDF 被反爬
-# 挡死的 Elsevier/MDPI/OUP 全靠它）。europepmc_pmcid / europepmc_fulltext 缺省走它，
-# route_epmc_render 那条四路显式传 HOST_BREAKER（第 2 轮审计 R2-1.1）。
 EPMC_BREAKER = HostBreaker()
 
-# europepmc_pmcid 结果缓存：同一批里 route_epmc_render（四路）、close_read_segments 的第二遍、
-# europepmc_fulltext 的精读回退会重复问同一 DOI/PMID。只缓存**命中**（非 None）——成功查到 pmcid
-# 是进程生命周期内的稳定事实，重复问只会再打一次 ebi.ac.uk（第 2 轮审计 R2-1.3：实测同 query
-# 重复 3~4 次，range(2) 已撤、这里再收掉命中重复）。None 不缓存：那可能是未收录（稳定）也可能
-# 是一次 429 抖动（暂时），缓存会把一次抖动变成本批永久缺失。
+_PMCID_LOCK = threading.Lock()
 _PMCID_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+_PMCID_MISS_CACHE: Dict[Tuple[int, str, str], None] = {}
 
 
 def reset_pmcid_cache() -> None:
     """清空 europepmc_pmcid 结果缓存（进程级状态，测试用）。"""
-    _PMCID_CACHE.clear()
+    with _PMCID_LOCK:
+        _PMCID_CACHE.clear()
+        _PMCID_MISS_CACHE.clear()
 
 
 @_dc.dataclass
@@ -382,20 +395,22 @@ class RouteBudget:
     skipped_routes: int = 0        # 因宿主熔断被跳过的路数（整批累计）
     exhausted: bool = False        # 额度是否已用完（之后的候选只走主链路）
     _warned: bool = False
+    _lock: threading.Lock = _dc.field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self):
         HOST_BREAKER.failures = max(1, int(self.breaker_failures))
         EPMC_BREAKER.failures = max(1, int(self.breaker_failures))
 
     def take(self) -> bool:
-        if self.calls >= self.max_calls:
-            self.exhausted = True
-            if not self._warned:
-                logger.warning("  ⚠️ 额外通道本批额度 {} 次已用完，其余候选只走主链路".format(self.max_calls))
-                self._warned = True
-            return False
-        self.calls += 1
-        return True
+        with self._lock:
+            if self.calls >= self.max_calls:
+                self.exhausted = True
+                if not self._warned:
+                    logger.warning("  ⚠️ 额外通道本批额度 {} 次已用完，其余候选只走主链路".format(self.max_calls))
+                    self._warned = True
+                return False
+            self.calls += 1
+            return True
 
 
 class _SyntheticResponse:
@@ -412,6 +427,21 @@ class _SyntheticResponse:
 
     def raise_for_status(self):
         raise RuntimeError(self.text)
+
+
+_WAF_ANTIBOT_MARKERS = ("cloudflare", "just a moment", "captcha", "challenge-platform", "ddos-guard")
+
+
+def _is_nonretryable_block(resp) -> bool:
+    code = getattr(resp, "status_code", 0)
+    txt = (getattr(resp, "text", None) or "").lower()
+    if code == 429 and "insufficient budget" in txt:
+        return True
+    if code == 403:
+        hdrs = {str(k).lower(): str(v).lower() for k, v in (getattr(resp, "headers", None) or {}).items()}
+        if "cf-mitigated" in hdrs or any(m in txt for m in _WAF_ANTIBOT_MARKERS):
+            return True
+    return False
 
 
 def polite_get(client, url: str, *, retries: int = _POLITE_RETRIES,
@@ -439,6 +469,9 @@ def polite_get(client, url: str, *, retries: int = _POLITE_RETRIES,
                 # 返回 []），但按**终局失败**计——否则 5xx 潮（如 export.arxiv.org 的 503）永不跳闸，
                 # 一整批会被记成 no_output 永久跳过（第 3 轮审计 R3-A1）。
                 br.record(url, r.status_code < 500)
+                return r
+            if _is_nonretryable_block(r):
+                br.record(url, False)
                 return r
             if i < n - 1:                 # 最后一轮失败后不再白等（死候选曾多等 31s）
                 _sleep(delay)
@@ -469,7 +502,7 @@ def route_arxiv_title(meta: PaperMetadata, client) -> List[Tuple[str, str]]:
         return []
     try:
         # 走 polite_get：export.arxiv.org 对连发请求回 429/503，且要过 HOST_BREAKER 那道闸
-        r = polite_get(client, "http://export.arxiv.org/api/query",
+        r = polite_get(client, "https://export.arxiv.org/api/query",
                        params={"search_query": 'ti:"{}"'.format(title[:180]), "max_results": 1},
                        timeout=30.0)
         if r.status_code != 200:
@@ -510,7 +543,7 @@ def route_openalex(meta: PaperMetadata, client, email: str = "") -> List[Tuple[s
     if not doi:
         return []
     try:
-        r = polite_get(client, "https://api.openalex.org/works/doi:{}".format(doi),
+        r = polite_get(client, "https://api.openalex.org/works/doi:{}".format(quote(doi, safe="/")),
                        params={"mailto": email} if email else None,
                        headers={"User-Agent": "{} mailto:{}".format(_BROWSER_UA, email)} if email else None,
                        timeout=30.0)
@@ -534,7 +567,7 @@ def route_s2(meta: PaperMetadata, client) -> List[Tuple[str, str]]:
     if not doi:
         return []
     try:
-        r = polite_get(client, "https://api.semanticscholar.org/graph/v1/paper/DOI:{}".format(doi),
+        r = polite_get(client, "https://api.semanticscholar.org/graph/v1/paper/DOI:{}".format(quote(doi, safe="/")),
                        params={"fields": "openAccessPdf"}, timeout=30.0)
         if r.status_code != 200:
             return []
@@ -591,9 +624,11 @@ def extra_route_candidates(meta: PaperMetadata, client, *, email: str = "",
     seen = set()
     ran = 0
     for route in EXTRA_ROUTES:
+        if not _route_applicable(route, meta):
+            continue
         host = _ROUTE_HOSTS.get(route.__name__, "")
-        if host and host in HOST_BREAKER.tripped:
-            if budget is not None and _route_applicable(route, meta):
+        if host and HOST_BREAKER.is_blocked(host):
+            if budget is not None:
                 budget.skipped_routes += 1
             continue
         if budget is not None and not budget.take():
@@ -745,8 +780,12 @@ def europepmc_pmcid(doi: Optional[str] = None, pmid: Optional[str] = None,
     if not doi and not pmid:
         return None
     key = (doi or "", pmid or "")
-    if key in _PMCID_CACHE:
-        return _PMCID_CACHE[key]
+    miss_key = (id(client), key[0], key[1]) if client is not None else None
+    with _PMCID_LOCK:
+        if key in _PMCID_CACHE:
+            return _PMCID_CACHE[key]
+        if miss_key is not None and miss_key in _PMCID_MISS_CACHE:
+            return None
     query = 'DOI:"{}"'.format(doi) if doi else "EXT_ID:{}".format(pmid)
     own = client is None
     c = client or ipv4_client(timeout=timeout)
@@ -759,14 +798,24 @@ def europepmc_pmcid(doi: Optional[str] = None, pmid: Optional[str] = None,
         resp.raise_for_status()
         hits = ((resp.json() or {}).get("resultList") or {}).get("result") or []
         if not hits:
-            return None                               # 未收录：None 不缓存（见 _PMCID_CACHE 注释）
+            if miss_key is not None:
+                with _PMCID_LOCK:
+                    _PMCID_MISS_CACHE[miss_key] = None
+            return None
         hit = hits[0]
         # inEPMC=Y 才代表全文在 EPMC 站内可取；只有 pmcid 而 inEPMC=N 的取回来是 404
         if (hit.get("inEPMC") or "").upper() != "Y":
+            if miss_key is not None:
+                with _PMCID_LOCK:
+                    _PMCID_MISS_CACHE[miss_key] = None
             return None
         result = hit.get("pmcid") or None
         if result:
-            _PMCID_CACHE[key] = result
+            with _PMCID_LOCK:
+                _PMCID_CACHE[key] = result
+        elif miss_key is not None:
+            with _PMCID_LOCK:
+                _PMCID_MISS_CACHE[miss_key] = None
         return result
     except Exception as e:
         logger.warning("  ⚠️ Europe PMC 检索失败（{}）: {}".format(doi or pmid, e))

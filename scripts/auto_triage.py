@@ -27,7 +27,7 @@ from src.scholar import thresholds as TH                           # noqa: E402
 from src.scholar.llm_client import LLMClient                       # noqa: E402
 from src.scholar.notes_index import INDEX_JSON                     # noqa: E402
 from src.scholar.paths import repo_path                            # noqa: E402
-from src.scholar.schema import ScholarSettings                     # noqa: E402
+from src.scholar.settings import load_scholar_settings             # noqa: E402
 from src.utils.logger import get_logger                            # noqa: E402
 
 import confirm_ingest as CI                                        # noqa: E402  （复用 sync/入库编排）
@@ -39,6 +39,7 @@ NOTIFY_TITLE = "Scholar 自动筛选"
 def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None, call=None) -> int:
     ap = argparse.ArgumentParser(description="周 digest 自动筛选")
     ap.add_argument("--config", default="config/scholar.env")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
     ap.add_argument("--notes-dir", default="output/scholar_notes")
     ap.add_argument("--digest-dir", default="output/scholar_digest")
     ap.add_argument("--date", default="", metavar="YYYY-MM-DD", help="只处理该 digest run 日期")
@@ -46,6 +47,14 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
     ap.add_argument("--no-ingest", action="store_true", help="落盘决策后不触发入库")
     ap.add_argument("--lookback-days", type=int, default=TH.CONFIRM_QUEUE_LOOKBACK_DAYS)
     args = ap.parse_args(argv)
+
+    if args.profile:
+        from src.scholar.research_profile import apply_profile_arg
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("❌ {}".format(e), file=sys.stderr)
+            return 2
 
     now = now or datetime.now()
     today = today or now.date()
@@ -101,21 +110,27 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
     if only:
         retry_dates &= only
 
+    settings = load_scholar_settings(args.config, require=False)
+    top_n = getattr(settings.processing, "closeread_top_n", 5)
+
     tr = AT.Triage()
     if rows:
-        if llm is None:
-            cfg = repo_path(args.config)
-            settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
+        own_llm = llm is None
+        if own_llm:
             llm = LLMClient(settings.llm)
             model = settings.llm.filter_model or settings.llm.model
         else:
             model = None
         try:
-            lib = AT.library_titles(notes_dir / INDEX_JSON)
-        except Exception as e:                                    # noqa: BLE001 —— 去重是加分项，读不出不阻断
-            logger.warning("读不出库内标题，跳过标题去重：{}".format(e))
-            lib = {}
-        tr = AT.triage_items(rows, llm, model=model, lib_titles=lib, call=call)
+            try:
+                lib = AT.library_titles(notes_dir / INDEX_JSON)
+            except Exception as e:                                    # noqa: BLE001 —— 去重是加分项，读不出不阻断
+                logger.warning("读不出库内标题，跳过标题去重：{}".format(e))
+                lib = {}
+            tr = AT.triage_items(rows, llm, model=model, lib_titles=lib, call=call)
+        finally:
+            if own_llm and llm is not None:
+                llm.close()
         if not args.dry_run:
             AT.apply(notes_dir, tr, now=now)
             keep_dates = {C.load_queue(qp).get("run_date", "") for qp, _, _ in tr.keep} - {""}
@@ -125,7 +140,10 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
 
     ingest_note = ""
     if retry_dates and not args.no_ingest and not args.dry_run:
-        res = CI.ingest_confirmed(notes_dir, retry_dates, notify=notify, runner=runner, now=now)
+        res = CI.ingest_confirmed(
+            notes_dir, retry_dates, notify=notify, runner=runner, now=now,
+            config=args.config, digest_dir=args.digest_dir, top_n=top_n,
+        )
         ingest_note = "；".join("{} 周 退出码 {}（0/3=成功或全已在库）".format(w, rc) for w, rc in res.items())
         print("入库子任务：{}".format(ingest_note))
     elif retry_dates and args.no_ingest:
@@ -141,7 +159,7 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
         print("报告：{}".format(out))
         if not args.dry_run:
             notify(NOTIFY_TITLE, "{}（报告 {}）".format(AT.notify_text(tr), out.name))
-        if tr.undecided and not (tr.keep or tr.drop_llm or tr.drop_dup):
+        if tr.undecided and not (tr.keep or tr.drop_llm):
             return 1                                              # LLM 整体不可用
     return 1 if health_alert else 0
 

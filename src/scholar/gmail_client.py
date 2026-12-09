@@ -60,6 +60,13 @@ class GmailClient:
         
         self._creds: Optional[Credentials] = None
         self._service = None
+
+    def _scholar_senders(self) -> List[str]:
+        senders = list(self.SCHOLAR_SENDERS)
+        extra = getattr(getattr(self.settings, 'processing', None), 'scholar_sender', None)
+        if extra and str(extra).strip() and str(extra).strip().lower() not in [s.lower() for s in senders]:
+            senders.append(str(extra).strip())
+        return senders
         
     @property
     def service(self):
@@ -361,15 +368,18 @@ class GmailClient:
             received_at = datetime.fromtimestamp(int(internal_date) / 1000)
         elif 'date' in headers:
             try:
-                received_at = parsedate_to_datetime(headers['date'])
+                dt = parsedate_to_datetime(headers['date'])
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone().replace(tzinfo=None)
+                received_at = dt
             except (TypeError, ValueError):
                 pass
         
         # 检查是否为 Google Scholar 邮件
         sender = headers.get('from', '')
         is_scholar = any(
-            scholar_sender in sender.lower() 
-            for scholar_sender in self.SCHOLAR_SENDERS
+            scholar_sender.lower() in sender.lower()
+            for scholar_sender in self._scholar_senders()
         )
         
         # 提取 Scholar Alert 的查询词（从主题中）
@@ -425,7 +435,7 @@ class GmailClient:
         
         # 发件人过滤
         sender_query = ' OR '.join([
-            f'from:{sender}' for sender in self.SCHOLAR_SENDERS
+            f'from:{sender}' for sender in self._scholar_senders()
         ])
         
         # 扩展主题关键词，涵盖引用提醒和相关研究

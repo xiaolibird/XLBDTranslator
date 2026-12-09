@@ -38,7 +38,11 @@ from src.scholar.embed_store import (                                     # noqa
 )
 from src.scholar.llm_client import LLMClient                              # noqa: E402
 from src.scholar.notes_index import load_index_file                       # noqa: E402
-from src.scholar.research_profile import get_default_research_interests   # noqa: E402
+from src.scholar.research_profile import (                               # noqa: E402
+    apply_profile_arg,
+    get_default_research_interests,
+    get_topics_file,
+)
 from src.scholar import topics as T                                       # noqa: E402
 from src.scholar import topic_weekly as W                                 # noqa: E402
 from src.scholar.thresholds import TOPIC_MIN_INDEPENDENT_SOURCES         # noqa: E402
@@ -103,7 +107,8 @@ def main() -> int:
     T.install_parent_death_watchdog()
     ap = argparse.ArgumentParser(description="从札记库句级证据合成概念页（topic pages）")
     ap.add_argument("--config", default="config/scholar.env")
-    ap.add_argument("--topics-config", default=T.DEFAULT_CONFIG, help="概念页定义（yaml）")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
+    ap.add_argument("--topics-config", default=None, help="概念页定义（yaml，默认取激活 profile 的 topics_file）")
     ap.add_argument("--prompt", default=T.DEFAULT_PROMPT, help="合成 prompt 模板")
     ap.add_argument("--topic", action="append", default=[],
                     help="只构建指定 slug（可重复）；缺省构建全部")
@@ -142,13 +147,26 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="列出配置里的概念页后退出")
     ap.add_argument("--verify", action="store_true",
                     help="只自检已生成的页面（引用是否仍可追溯），不调 LLM、不改文件")
+    ap.add_argument("--audit", action="store_true",
+                    help="--verify 的同义开关：审计已生成的概念页（含死键/裸引/残留编号/失锚），"
+                         "任一页不通过返回退出码 1")
     args = ap.parse_args()
     if args.weekly_digest and not (args.affected_by or args.affected_by_note):
         print("❌ --weekly-digest 只用于 --affected-by/--affected-by-note 路由模式", file=sys.stderr)
         return 2
 
+    if args.profile:
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("❌ {}".format(e), file=sys.stderr)
+            return 2
+
+    topics_cfg = repo_path(args.topics_config) if args.topics_config else get_topics_file()
+    args.topics_config = str(topics_cfg)
+
     try:
-        specs = T.load_topic_specs(repo_path(args.topics_config))
+        specs = T.load_topic_specs(topics_cfg)
     except T.TopicError as e:
         print("❌ {}".format(e), file=sys.stderr)
         return 2
@@ -190,20 +208,21 @@ def main() -> int:
     if index is None:
         return 2
 
-    if args.verify:
+    if args.verify or args.audit:
         audits = T.audit_topic_pages(topics_dir, index)
         if not audits:
             print("没有已生成的概念页：{}".format(topics_dir))
             return 0
         print("自检 {} 页（索引 generated_at = {}）\n".format(
             len(audits), index.get("generated_at")))
-        print("{:<30} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6}".format(
-            "概念页", "引用", "死键", "裸引", "证据", "失锚", "引用率"))
+        print("{:<30} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6}".format(
+            "概念页", "引用", "死键", "裸引", "残留", "证据", "失锚", "引用率"))
         bad = 0
         for a in audits:
-            print("{:<30} {:>6} {:>6} {:>6} {:>7} {:>7} {:>5.0%}{}".format(
-                a.slug, a.n_cites, len(a.dead_keys), len(a.bare_cites), a.n_evidence,
-                len(a.unanchored), a.used_ratio, "  ⏳旧" if a.stale else ""))
+            print("{:<30} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>5.0%}{}".format(
+                a.slug, a.n_cites, len(a.dead_keys), len(a.bare_cites),
+                len(a.residual_refs), a.n_evidence, len(a.unanchored), a.used_ratio,
+                "  ⏳旧" if a.stale else ""))
             if a.dead_keys:
                 print("     ⚠️ 死键（索引里不存在，粘进 pandoc 会渲染成 (key?)）：{}".format(
                     ", ".join(a.dead_keys[:6])))
@@ -213,6 +232,9 @@ def main() -> int:
                 # 去挂书目，且它没经过编号回译，是能绕开死键检测的编造通道。
                 print("     ⚠️ 裸引用（不带方括号的 @key，历史遗留页面才会出现）：{}".format(
                     ", ".join(a.bare_cites[:6])))
+            if a.residual_refs:
+                print("     ⚠️ 残留编号（正文里的 E<n>，摘去写稿后毫无意义）：{}".format(
+                    ", ".join(a.residual_refs[:8])))
             if a.unanchored:
                 print("     ⚠️ 失锚（原句已不在该篇 highlights 里）：{}".format(
                     ", ".join(a.unanchored[:6])))

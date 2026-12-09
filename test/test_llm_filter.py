@@ -445,7 +445,7 @@ def test_schema_defaults_carry_full_wordlists():
     """扩充后的词表迁入 schema 默认值；黑名单保持保守（不含影像/基因等 X1 词，交给 LLM）"""
     from src.scholar.schema import ProcessingSettings
     p = ProcessingSettings()
-    assert len(p.whitelist) == 52
+    assert len(p.whitelist) == 60
     assert len(p.blacklist) == 21
     assert p.filter_mode == "llm"
     # 黑名单不含会误杀对抗性证据的 X1 词（影像/基因/信号），这些交给 LLM 依 X1..X7 判定

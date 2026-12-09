@@ -23,7 +23,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from src.scholar.notes_index import INDEX_JSON, is_missing_citekey, load_index_file  # noqa: E402
+from src.scholar.notes_index import INDEX_JSON, is_missing_citekey, is_retracted, load_index_file  # noqa: E402
 
 INDEX_PATH = REPO / "output" / "scholar_notes" / INDEX_JSON  # 模块级常量，向后兼容
 
@@ -83,6 +83,8 @@ def main() -> int:
     ap.add_argument("--book", default=None, metavar="CITEKEY",
                     help="只看某本书（专著的 citekey，或编著各章所属书的 book_key）")
     ap.add_argument("--full-text-only", action="store_true", help="只要有全文精读的条目")
+    ap.add_argument("--include-retracted", action="store_true",
+                    help="包含已标记 RETRACTED 的撤稿条目（默认排除，避免误引）")
     ap.add_argument("--limit", type=int, default=10, help="最多显示条数（默认 10，0=不限）")
     ap.add_argument("--cite", action="store_true", help="只输出可直接粘贴的 [@a; @b] 引用串")
     ap.add_argument("--json", action="store_true", dest="as_json", help="结构化输出（含 total）")
@@ -119,6 +121,7 @@ def main() -> int:
 
     results = []
     skipped_missing = 0
+    skipped_retracted = 0
     for e in index["papers"]:
         if not isinstance(e, dict) or e.get("duplicate_of") or not e.get("citekey"):
             continue
@@ -126,6 +129,9 @@ def main() -> int:
         # 三处消费方都拦截了它，这里必须一致，否则 --cite 会吐出书目里查无此人的死引用。
         if is_missing_citekey(e):
             skipped_missing += 1
+            continue
+        if not args.include_retracted and is_retracted(e):
+            skipped_retracted += 1
             continue
         if args.tier and e.get("priority_tier") != args.tier:
             continue
@@ -149,6 +155,9 @@ def main() -> int:
     if skipped_missing:
         print("⚠️ {} 条占位键（MISSING-KEY，无 Zotero citekey）条目已跳过——补 citekey 后"
               "重跑 notes_index.py 重建索引".format(skipped_missing), file=sys.stderr)
+    if skipped_retracted:
+        print("ℹ️ 已跳过 {} 条标记为 RETRACTED 的撤稿条目（需要查看请加 --include-retracted）".format(
+            skipped_retracted), file=sys.stderr)
 
     if args.as_json:
         print(json.dumps({
@@ -158,6 +167,8 @@ def main() -> int:
                 "citekey": e.get("citekey"), "title": e.get("title"), "year": e.get("year"),
                 "one_line": e.get("one_line"), "priority_tier": e.get("priority_tier"),
                 "series": e.get("series"), "month": e.get("month"), "match_source": src,
+                "reading_depth": e.get("reading_depth"),
+                "flags": list(e.get("flags") or []),
                 "note": "{}:{}".format(e.get("note_file"), e.get("note_line")),
                 "highlights": hits,
             } for e, hits, src in shown],
@@ -187,9 +198,12 @@ def main() -> int:
         len(results), len(shown),
         "· role={}({})".format(args.role, ROLE_HINT[args.role]) if args.role else ""))
     for e, hits, src in shown:
-        print("[@{}] ({}) {} {}".format(
+        depth = e.get("reading_depth") or ("missing" if e.get("has_full_text_reading") else "none")
+        flags = list(e.get("flags") or [])
+        flag_str = (" · ⚑ " + "/".join(flags)) if flags else ""
+        print("[@{}] ({}) {} {} [depth:{}{}]".format(
             e.get("citekey"), e.get("year") or "?", TIER_EMOJI.get(e.get("priority_tier"), ""),
-            (e.get("title") or "")[:90]))
+            (e.get("title") or "")[:90], depth, flag_str))
         if e.get("one_line"):
             print("    ⭐ {}".format(e["one_line"]))
         if src == "title":

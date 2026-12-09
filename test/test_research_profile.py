@@ -91,7 +91,7 @@ FIXTURE_OMICS_KEYWORDS = [
 
 FIXTURE_CONTAMINATION_TERMS = ["MNAR", "缺失指纹", "跨中心迁移"]
 
-# 重构前散落在 settings.py ProcessingSettings.whitelist 里的 52 词白名单，
+# 重构前散落在 settings.py ProcessingSettings.whitelist 里的白名单，
 # 独立于实现固定下来，防止实现和 fixture 一起漂移。
 FIXTURE_WHITELIST_KEYWORDS = [
     "EHR", "Electronic Health Record", "EMR", "Electronic Medical Record",
@@ -106,6 +106,8 @@ FIXTURE_WHITELIST_KEYWORDS = [
     "Semi-supervised", "Active Learning",
     "MIMIC", "eICU", "AmsterdamUMCdb", "HiRID", "ICU",
     "sepsis", "AKI", "acute kidney injury", "CKD", "mortality prediction",
+    "ARDS", "CRRT", "SOFA", "emergency",
+    "TabPFN", "fairness", "diffusion", "flow matching",
 ]
 
 # 重构前散落在 journal_screen.py JOURNAL_BLACKLIST_CATEGORIES 里的 A-E 五类词表。
@@ -147,10 +149,11 @@ FIXTURE_JOURNAL_BLACKLIST_CATEGORIES = {
     ],
 }
 
-# 重构前散落在 vault.py BUCKET_LABEL 里的 A-G 维度中文名。
+# 重构前散落在 vault.py BUCKET_LABEL 里的 A-I 维度中文名。
 FIXTURE_BUCKET_LABELS = {
     "A": "缺失机制方法学", "B": "缺失感知建模", "C": "缺失与因果",
     "D": "跨域跨中心迁移", "E": "对抗性证据", "F": "多库ICU基准", "G": "临床落地场景",
+    "H": "重症急诊肾脏临床", "I": "相邻方法基础",
 }
 
 
@@ -179,10 +182,10 @@ def test_default_pdf_ingest_contamination_terms_match_pre_refactor_text():
 
 
 def test_default_whitelist_keywords_match_pre_refactor_text():
-    """settings.py ProcessingSettings.whitelist 外置后，默认值须与重构前逐字一致
+    """settings.py ProcessingSettings.whitelist 外置后，默认值须与 fixture 一致
     （包括顺序——keyword 模式预筛命中优先级依赖顺序）。"""
     assert get_whitelist_keywords() == FIXTURE_WHITELIST_KEYWORDS
-    assert len(get_whitelist_keywords()) == 52
+    assert len(get_whitelist_keywords()) == len(FIXTURE_WHITELIST_KEYWORDS)
 
 
 def test_default_journal_blacklist_categories_match_pre_refactor_text():
@@ -342,17 +345,17 @@ def test_journal_blacklist_categories_new_category_takes_effect(tmp_path):
 
 def test_bucket_labels_new_dimension_takes_effect(tmp_path):
     """开放式目录例外：bucket_labels 允许 yaml 新增筛选维度（如换研究方向后
-    新增的 "H"），不当成拼写错误的野键丢弃。未覆盖的 A-G 维度仍回落内嵌默认。"""
+    新增的 "J"），不当成拼写错误的野键丢弃。未覆盖的 A-I 维度仍回落内嵌默认。"""
     custom = tmp_path / "new_dimension.yaml"
     custom.write_text(
         "bucket_labels:\n"
-        "  H: \"新维度H名\"\n",
+        "  J: \"新维度J名\"\n",
         encoding="utf-8",
     )
 
     labels = get_bucket_labels(path=custom)
-    assert labels["H"] == "新维度H名"
-    for k in "ABCDEFG":
+    assert labels["J"] == "新维度J名"
+    for k in "ABCDEFGHI":
         assert labels[k] == FIXTURE_BUCKET_LABELS[k]
 
 
@@ -376,7 +379,7 @@ def test_open_ended_dict_new_key_type_mismatch_still_rejected(tmp_path, monkeypa
         "journal_blacklist_categories:\n"
         "  \"F-新类目\": \"不该是字符串\"\n"
         "bucket_labels:\n"
-        "  H:\n"
+        "  J:\n"
         "    - \"不该是列表\"\n",
         encoding="utf-8",
     )
@@ -385,10 +388,10 @@ def test_open_ended_dict_new_key_type_mismatch_still_rejected(tmp_path, monkeypa
     assert "F-新类目" not in categories
 
     labels = get_bucket_labels(path=custom)
-    assert "H" not in labels
+    assert "J" not in labels
 
     assert any("journal_blacklist_categories.F-新类目" in w for w in warnings)
-    assert any("bucket_labels.H" in w for w in warnings)
+    assert any("bucket_labels.J" in w for w in warnings)
 
 
 def test_unknown_top_level_key_warns_and_is_ignored(tmp_path, monkeypatch):

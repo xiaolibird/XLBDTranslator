@@ -19,7 +19,9 @@ from .academic_search import AcademicSearchClient, item_to_segment
 from .research_profile import (
     get_covid_safeguard_keywords,
     get_journal_blacklist_categories,
-    get_omics_ehr_signal_keywords,
+    get_journal_screen_exemptions,
+    get_profile_cache_epoch,
+    is_covid_filter_enabled,
 )
 from .schema import DigestStatus, FilterDecision, PaperMetadata, PaperSegment, ScholarSettings
 from ..utils.logger import get_logger
@@ -50,6 +52,50 @@ JOURNAL_BLACKLIST_CATEGORIES = get_journal_blacklist_categories()
 # 词表来自 config/research_profile.yaml（journal_screen.covid_safeguard_keywords）
 COVID_SAFEGUARD_KEYWORDS = get_covid_safeguard_keywords()
 
+_SCREEN_PROFILE_EPOCH = get_profile_cache_epoch()
+_KW_REGEX_CACHE: Dict[Tuple[str, bool], Optional[re.Pattern]] = {}
+
+
+def _refresh_profile_globals_if_needed() -> None:
+    """仅当 profile cache epoch 变化时刷新模块词表与正则缓存，保留测试直接 monkeypatch 全局的能力。"""
+    global JOURNAL_BLACKLIST_CATEGORIES, COVID_SAFEGUARD_KEYWORDS, _SCREEN_PROFILE_EPOCH
+    epoch = get_profile_cache_epoch()
+    if epoch != _SCREEN_PROFILE_EPOCH:
+        JOURNAL_BLACKLIST_CATEGORIES = get_journal_blacklist_categories()
+        COVID_SAFEGUARD_KEYWORDS = get_covid_safeguard_keywords()
+        _KW_REGEX_CACHE.clear()
+        _SCREEN_PROFILE_EPOCH = epoch
+
+
+def _compile_kw_pattern(word: str, *, allow_suffix: bool) -> Optional[re.Pattern]:
+    w = (word or "").lower().strip()
+    if not w:
+        return None
+    key = (w, allow_suffix)
+    if key in _KW_REGEX_CACHE:
+        return _KW_REGEX_CACHE[key]
+    if re.fullmatch(r"[a-z0-9 \-]+", w):
+        suffix = (
+            r"(?:e?s|y|ical|ic|istic|ing)?"
+            if allow_suffix and len(w) > 3
+            else (r"(?:s)?" if allow_suffix else "")
+        )
+        pat = re.compile(r"\b{}{}\b".format(re.escape(w), suffix))
+    else:
+        pat = None
+    _KW_REGEX_CACHE[key] = pat
+    return pat
+
+
+def _kw_in_text(text_lower: str, word: str, *, allow_suffix: bool = True) -> bool:
+    w = (word or "").lower().strip()
+    if not w:
+        return False
+    pat = _compile_kw_pattern(w, allow_suffix=allow_suffix)
+    if pat is not None:
+        return pat.search(text_lower) is not None
+    return w in text_lower
+
 # ---------------------------------------------------------------- 匹配逻辑
 
 
@@ -63,21 +109,16 @@ def _esc_cell(text: Any) -> str:
 
 
 def _match_title_only(title: str, keywords: List[str]) -> Optional[str]:
-    """在标题中匹配关键词列表，返回命中的第一个词，无命中返回 None。
-
-    规则：
-    - ASCII 词按整词边界 + 常见后缀容忍（\\b{word}(?:e?s|y|ical|istic|ing)?\\b）
-      → 例如 "radiolog" 可命中 radiology/radiological, "histolog" 可命中 histology
-    - 中文词按包含匹配
-    - 空关键词静默跳过
-    """
+    """在标题中匹配关键词列表，返回命中的第一个词，无命中返回 None。"""
     title_lower = (title or "").lower()
     for word in keywords:
-        w = word.lower().strip()
+        w = (word or "").lower().strip()
         if not w:
             continue
         if re.fullmatch(r'[a-z0-9 \-]+', w):
-            if re.search(r'\b{}(?:e?s|y|ical|ic|istic|ing)?\b'.format(re.escape(w)), title_lower):
+            # 保留 >3 字符词根后缀容忍（radiolog -> radiological），短缩写仍严格按词边界防误杀
+            suffix = r'(?:e?s|y|ical|ic|istic|ing)?' if len(w) > 3 else r'(?:s)?'
+            if re.search(r'\b{}{}\b'.format(re.escape(w), suffix), title_lower):
                 return word
         elif w in title_lower:
             return word
@@ -86,33 +127,47 @@ def _match_title_only(title: str, keywords: List[str]) -> Optional[str]:
 
 def _hit_blacklist(title: str) -> Optional[Tuple[str, str]]:
     """返回 (category_label, hit_keyword)，或 None。"""
+    _refresh_profile_globals_if_needed()
     title_lower = (title or "").lower()
+    exemptions = get_journal_screen_exemptions()
     for cat, words in JOURNAL_BLACKLIST_CATEGORIES.items():
         hit = _match_title_only(title, words)
         if hit is not None:
-            # D-分类有特殊规则：如果标题同时出现 EHR/electronic health record
-            # 或 clinical prediction 等临床词，不算命中（组学+EHR 可能是相关论文）
-            if cat == "D-纯组学测序":
-                # 词表来自 config/research_profile.yaml（journal_screen.omics_ehr_signal_keywords）
-                ehr_signal = get_omics_ehr_signal_keywords()
-                if any(s.lower() in title_lower for s in ehr_signal):
-                    continue  # 不排除：组学 + EHR 组合可能是相关的
+            exempt = False
+            for prefix, signal_words in exemptions.items():
+                if cat == prefix or cat.startswith(prefix):
+                    if any(_kw_in_text(title_lower, s, allow_suffix=True) for s in signal_words):
+                        exempt = True
+                        break
+            if exempt:
+                continue
             return (cat, hit)
     return None
 
 
 def _hit_covid(title: str) -> bool:
     """COVID 专项：标题含 COVID/SARS-CoV-2 且不含保护词 → 排除。"""
+    _refresh_profile_globals_if_needed()
     title_lower = (title or "").lower()
     if not re.search(r'\b(?:covid-?19|sars-cov-?2|coronavirus)\b', title_lower):
         return False
     for kw in COVID_SAFEGUARD_KEYWORDS:
-        if kw.lower() in title_lower:
+        if _kw_in_text(title_lower, kw, allow_suffix=True):
             return False  # 保护词命中 → 不排除
     return True
 
 
 # ---------------------------------------------------------------- 筛选器
+
+
+_NON_RESEARCH_PUB_TYPES = frozenset({
+    "editorial", "comment", "letter", "published erratum", "news", "interview",
+})
+
+
+def _journal_slug(journal_name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", (journal_name or "").lower()).strip("_")
+    return slug or "journal"
 
 
 class JournalScreener:
@@ -136,16 +191,11 @@ class JournalScreener:
         date_range: Tuple[date, date],
         max_results: int = 5000,
         email: str = "",
+        *,
+        prefilter_blacklist: bool = True,
+        exclude_non_research: bool = False,
     ) -> Dict[str, Any]:
-        """PubMed 检索期刊全量论文 + 标题级黑名单预筛。
-
-        Returns:
-            dict with keys:
-            - journal, date_range, total_pubmed, blacklist_excluded
-            - blacklist_breakdown: {category: count}
-            - kept: [{title, abstract, authors, doi, pmid, published, ...}]
-            - excluded_blacklist: [{...}] (for audit)
-        """
+        """PubMed 检索期刊全量论文 + 标题级黑名单与非研究体裁预筛。"""
         s, e = date_range
         query = '"{}"[Journal]'.format(journal_name)
         logger.info("PubMed 检索: {}, {} → {}", query, s, e)
@@ -159,13 +209,28 @@ class JournalScreener:
         kept: List[Dict[str, Any]] = []
         excluded: List[Dict[str, Any]] = []
         breakdown: Dict[str, int] = {}
+        non_research_excluded = 0
 
+        covid_enabled = prefilter_blacklist and is_covid_filter_enabled()
         for it in items:
             title = it.get("title", "")
-            title_lower = (title or "").lower()
 
-            # 检查 COVID
-            if _hit_covid(title):
+            if exclude_non_research:
+                pts = {str(pt).strip().lower() for pt in (it.get("pub_types") or []) if pt}
+                if pts & _NON_RESEARCH_PUB_TYPES:
+                    it["_blacklist_hit"] = ",".join(sorted(pts & _NON_RESEARCH_PUB_TYPES))
+                    it["_blacklist_category"] = "G-非研究体裁"
+                    excluded.append(it)
+                    breakdown["G-非研究体裁"] = breakdown.get("G-非研究体裁", 0) + 1
+                    non_research_excluded += 1
+                    continue
+
+            if not prefilter_blacklist:
+                kept.append(it)
+                continue
+
+            # 检查 COVID（可由 profile.journal_screen.covid_filter_enabled 关闭）
+            if covid_enabled and _hit_covid(title):
                 reason = "COVID 专项（无保护词命中）"
                 it["_blacklist_hit"] = reason
                 it["_blacklist_category"] = "F-COVID"
@@ -198,6 +263,7 @@ class JournalScreener:
             "generated_at": datetime.now().isoformat(),
             "total_pubmed": total,
             "blacklist_excluded": len(excluded),
+            "non_research_excluded": non_research_excluded,
             "blacklist_breakdown": breakdown,
             "kept": kept,
             "excluded_blacklist": excluded,
@@ -205,21 +271,30 @@ class JournalScreener:
         return result
 
     def save_search_results(self, result: Dict[str, Any]) -> Path:
-        """保存 Stage 1 结果到 JSON。"""
-        out = self.output_dir / "search_results.json"
+        """保存 Stage 1 结果到按期刊 slug 命名的 JSON。"""
+        jname = result.get("journal") or ""
+        fname = "search_results_{}.json".format(_journal_slug(jname)) if jname else "search_results.json"
+        out = self.output_dir / fname
         with open(out, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2, default=str)
         logger.info("Stage 1 结果已保存: {}", out)
         return out
 
-    def load_search_results(self) -> Dict[str, Any]:
-        """加载 Stage 1 结果。"""
-        out = self.output_dir / "search_results.json"
-        if not out.exists():
-            raise FileNotFoundError(
-                "找不到 search_results.json，请先跑 --stage search。\n"
-                "  预期路径: {}".format(out))
-        return json.loads(out.read_text(encoding="utf-8"))
+    def load_search_results(self, journal_name: str = "") -> Dict[str, Any]:
+        """加载 Stage 1 结果：优先按期刊 slug 找 `search_results_<slug>.json`，回落旧版 `search_results.json`。"""
+        candidates: List[Path] = []
+        if journal_name:
+            candidates.append(self.output_dir / "search_results_{}.json".format(_journal_slug(journal_name)))
+        candidates.append(self.output_dir / "search_results.json")
+        for p in candidates:
+            if p.exists():
+                return json.loads(p.read_text(encoding="utf-8"))
+        slugged = sorted(self.output_dir.glob("search_results_*.json"))
+        if not journal_name and len(slugged) == 1:
+            return json.loads(slugged[0].read_text(encoding="utf-8"))
+        raise FileNotFoundError(
+            "找不到期刊筛选 Stage 1 结果文件，请先跑 --stage search。\n"
+            "  预期路径: {}".format(candidates[0]))
 
     def keyword_prefilter(self, items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
         """用配置的白名单关键词预筛：标题或摘要命中任一词 → 保留，否则 → 跳过。

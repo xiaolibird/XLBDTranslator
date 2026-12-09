@@ -57,13 +57,22 @@ description: 用本机科研札记文献库支撑论文写作：按 role 轴(可
 | 中文概念找英文文献表述、换一种说法、或 notes_query 查询空手 | `scripts/notes_search.py`（语义检索，支持 `--role`/`--cite`/`--json`，参数面与 notes_query 对齐但 JSON schema 不同） |
 
 ```bash
-/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py <中文或英文查询...> --role citable|refutable|method [--cite] [--json]
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py <中文或英文查询...> \
+  --role citable|refutable|method [--year-from YYYY] [--year-to YYYY] [--venue VENUE] \
+  [--tag TAG] [--project PROJ] [--status active|muted|archived|all] [--include-muted] [--include-archived] \
+  [--rerank-pool N] [--cite] [--json]
 ```
-`--mode` 默认 `hybrid`（dense 向量 + BM25 关键词 RRF 融合，展示集默认再经 bge-reranker 重排——头行会标「已重排」，余弦分不再单调递减，判强弱看分不看位次），也可 `--mode dense`/`--mode sparse`。
-两路都跑过、结果按 citekey 去重合并即可。**注意覆盖面**：句级证据（highlights）只覆盖库内约四成
+`--mode` 默认 `hybrid`（dense 向量 + BM25 关键词含 CJK 2-gram RRF 融合 + citekey 泳道，展示集默认经 bge-reranker 重排——可用 `--rerank-pool N` 控制重排候选池大小，头行会标「已重排」，余弦分不再单调递减，判强弱看分不看位次），也可 `--mode dense`/`--mode sparse`。结构化过滤（`--year-from`/`--year-to`/`--venue`/`--tag`/`--project`/`--status`，默认隐藏 `muted`/`archived`）便于按稿件项目或年份精确收窄候选；**注意覆盖面**：句级证据（highlights）只覆盖库内约四成
 条目（精确数见 output/scholar_notes/AGENTS.md，实时数以 literature_index.json 为准）——`notes_search` 命中若标注"该篇无精读句级证据"，
 只是语义命中了标题/一句话用处，不能当句级可引证据用；真要引用还得回 `notes_query`/原文核实有没有
 对应句子。
+两路都跑过、结果按 citekey 去重合并即可。
+
+如引用**概念页**结论，先检查页面可追溯性与转述审计：
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/build_topics.py --verify
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/build_topics.py --audit
+```
 
 ### 2. 写稿
 
@@ -105,6 +114,10 @@ pandoc draft.md -f markdown-smart --citeproc --bibliography="$BIB" -s --css=pape
 ```
 
 指定期刊样式加 `--csl=<style>.csl`（CSL 样式库：https://github.com/citation-style-language/styles）。
+如投稿需按项目/标签导出干净的 `.bib` 子集（自动排除撤稿条目），用 `manage_library.py export-bib`：
+```bash
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py export-bib [--project <proj>] [--tag <tag>] [--out refs.bib]
+```
 札记本身的渲染另有现成脚本 `scripts/render_notes.sh`。
 
 ### 中文出稿的三个坑（都踩过）
@@ -119,6 +132,8 @@ pandoc draft.md -f markdown-smart --citeproc --bibliography="$BIB" -s --css=pape
 
 ## 硬规则
 
+- **撤稿硬闸（严禁引用 `RETRACTED` / `⛔ 已撤稿`）**：已打 `⚑ RETRACTED` 的条目会从 `all_references.json`、向量库与 `export-bib` 中自动排除；引用前核查 `topics/_lint.md`、跑 `scripts/manage_library.py health`，若在 `search_pubs.py` 中看到 `⛔ 已撤稿` 或被点名撤稿，一律不得作支撑论据引用。
+- **引书先过 `book_digest.py verify` 硬门禁**：引用书籍章节/逐字引句前确认已过回验（`scripts/book_digest.py verify --slug <Slug>` 在任一章或总计未达 `--min-rate` 时返回退出码 `1` 拦截）。
 - **引用前确认无撞键**：`jq '.citekey_collisions' output/scholar_notes/literature_index.json` 应为 `[]`；
   非空先跑 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py --fix-collisions`（否则同键不同文会串引用）。
 - **书目落后于札记时**先刷新：`PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py`

@@ -557,6 +557,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
 
             try:
                 path = parsed.path or '/'
+                if parsed.query:
+                    path = f"{path}?{parsed.query}"
                 conn.request('POST', path, body=data, headers=headers)
                 resp = conn.getresponse()
                 body = resp.read().decode('utf-8', errors='replace')
@@ -594,10 +596,14 @@ class OpenAICompatibleTranslator(BaseTranslator):
           这里只负责拼 /chat/completions——DeepSeek 对带/不带 /v1 的
           base 两种拼法都支持，无需归一化
         """
-        # 本地模式：强制使用 127.0.0.1:11434/v1/chat/completions（Ollama 标准接口）
+        # 本地模式：统一使用 127.0.0.1（避免 localhost DNS 问题），支持自定义本地端口
         if self.is_local:
-            # 统一使用 127.0.0.1 而非 localhost，避免 DNS 解析问题
-            return 'http://127.0.0.1:11434/v1/chat/completions'
+            parsed = urlparse(self.base_url or '')
+            port = parsed.port or 11434
+            base_path = (parsed.path or '').rstrip('/')
+            if not base_path or base_path == '/':
+                return f'http://127.0.0.1:{port}/v1/chat/completions'
+            return f'http://127.0.0.1:{port}{base_path}/chat/completions'
 
         base = (self.base_url or '').rstrip('/')
         return base + '/chat/completions'

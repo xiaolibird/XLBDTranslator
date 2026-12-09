@@ -106,7 +106,7 @@ _SECTION_RE = re.compile(
     r"^## (🔴 高|🟠 中|🟢 低|🔴)\s+(\d+)\.\s+(.*)\s+\[@([^\[\]\s]+)\]\s*$")
 _PRIORITY_RE = re.compile(r"^\*\*优先级\*\*: `([\d.]+)`")
 _DECISION_RE = re.compile(r"`(INCLUDE|MAYBE|EXCLUDE)`")
-_BUCKET_RE = re.compile(r"维度 ([A-G](?:/[A-G])*)")
+_BUCKET_RE = re.compile(r"维度 ([A-Z][A-Z0-9_-]*(?:/[A-Z][A-Z0-9_-]*)*)")
 _ROLE_RE = re.compile(r"角色 (\S+)")
 _CONF_RE = re.compile(r"conf ([\d.]+)")
 _FLAGS_RE = re.compile(r"⚑ (\S+)")
@@ -235,7 +235,7 @@ def parse_note_md(md_path: Path) -> List[Dict[str, Any]]:
                 "tag_counts": {}, "highlights": [],
                 "note_heading": line, "note_line": i, "_cur_section": "",
             }
-            ym = re.match(r"[a-z]*?(\d{4})", citekey)
+            ym = re.match(r"[^\W\d_]*?(\d{4})", citekey)
             if ym:
                 cur["year"] = int(ym.group(1))
             entries.append(cur)
@@ -262,9 +262,14 @@ def parse_note_md(md_path: Path) -> List[Dict[str, Any]]:
             cm = _CONF_RE.search(line)
             if cm:
                 cur["confidence"] = float(cm.group(1))
-            fm = _FLAGS_RE.search(line)
-            if fm:
-                cur["flags"] = fm.group(1).split("/")
+            raw_flags = _FLAGS_RE.findall(line)
+            if raw_flags:
+                seen_fl: List[str] = []
+                for token in raw_flags:
+                    for fl in token.split("/"):
+                        if fl and fl not in seen_fl:
+                            seen_fl.append(fl)
+                cur["flags"] = seen_fl
             continue
         if line.startswith("**一句话用处**: "):
             cur["one_line"] = line[len("**一句话用处**: "):].strip()
@@ -347,6 +352,8 @@ def _merge_csl(entry: Dict[str, Any], item: Dict[str, Any]) -> None:
         entry["doi"] = item["DOI"]
     if item.get("URL") and not entry.get("url"):
         entry["url"] = item["URL"]
+    if item.get("ISBN") and not entry.get("isbn"):
+        entry["isbn"] = item["ISBN"]
     if entry.get("url") and not entry.get("arxiv_id"):
         am = _ARXIV_URL_RE.search(entry["url"])
         if am:
@@ -363,10 +370,16 @@ def _merge_csl(entry: Dict[str, Any], item: Dict[str, Any]) -> None:
     except Exception:
         pass
     if item.get("container-title"):
-        entry["journal"] = item["container-title"]
+        if entry.get("entry_type") == "chapter":
+            if not entry.get("container_title"):
+                entry["container_title"] = item["container-title"]
+        else:
+            entry["journal"] = item["container-title"]
     entry["dedup_key"] = dedup_key_fields(entry["doi"], entry["arxiv_id"], entry["title"],
                                           fallback=entry.get("citekey", ""),
-                                          url=entry.get("url"))
+                                          url=entry.get("url"),
+                                          isbn=entry.get("isbn"),
+                                          chapter_number=entry.get("chapter_number"))
 
 
 def _locate_headings(md_path: Path) -> Dict[str, List[Any]]:
@@ -577,18 +590,22 @@ def _title_tokens(title: Optional[str]) -> Set[str]:
 def _first_surname(e: Dict[str, Any]) -> str:
     """首作者姓氏（小写）；取不到返回 ""（视作「未知」，不参与冲突判定）。
 
+    兼容 `"Last, First"` 与 `"First Last"` 两种格式，以及含非 ASCII 字母的姓氏/citekey。
     authors 为空时退回 citekey 前缀，但 `anon`（元数据解析失败的兜底键）要当未知，
     否则两篇互不相干的 anon 条目会被误判为「同一作者」。
     """
     authors = e.get("authors") or []
     if authors:
-        parts = str(authors[0]).replace(",", " ").split()
-        if parts:
-            s = re.sub(r"[^a-z]", "", parts[-1].lower())
-            if s:
-                return s
-    m = re.match(r"([a-z]+)\d{4}", e.get("citekey") or "")
-    s = m.group(1) if m else ""
+        first = str(authors[0]).strip()
+        if first:
+            head = first.split(",", 1)[0].strip() if "," in first else first
+            parts = head.split()
+            if parts:
+                s = "".join(ch for ch in parts[-1].lower() if ch.isalpha())
+                if s:
+                    return s
+    m = re.match(r"([^\W\d_]+)\d{4}", e.get("citekey") or "")
+    s = m.group(1).lower() if m else ""
     return "" if s == "anon" else s
 
 
@@ -926,7 +943,7 @@ def _stale_inline_shape(dup_key: str, keeper_key: str) -> str:
     return "suffix-keeper" if _is_suffix_key(dup_key, keeper_key) else "stale-dup"
 
 
-_DANGLING_CITE_RE = re.compile(r"\[@([A-Za-z0-9À-￿]+)(?:,[^\]]*)?\]")
+_DANGLING_CITE_RE = re.compile(r"\[@([^\],\s]+)(?:,[^\]]*)?\]")
 
 
 def find_dangling_citations(notes_dir, index: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -948,7 +965,12 @@ def find_dangling_citations(notes_dir, index: Dict[str, Any]) -> List[Dict[str, 
     （`2026-09-04-manual-upgrade-citekey-suffix.md`，实例 shi2025Federated）。
     返回 [{"page": 相对路径, "key": 悬空键}]，按页名+键排序。
     """
-    live = {e.get("citekey") for e in (index.get("papers") or []) if e.get("citekey")}
+    collided = {c.get("citekey") for c in (index.get("citekey_collisions") or []) if c.get("citekey")}
+    live = {
+        e["citekey"]
+        for e in iter_keepers(index, include_retracted=False)
+        if e["citekey"] not in collided
+    }
     topics_dir = Path(notes_dir) / "topics"
     out: List[Dict[str, Any]] = []
     if not topics_dir.is_dir():
@@ -1122,6 +1144,10 @@ def update_index(notes_dir: Path, *, full: bool = False,
             old = {}
     old_months = old.get("months", {})
     old_papers = old.get("papers", [])
+    old_by_file: Dict[str, List[Dict[str, Any]]] = {}
+    for e in old_papers:
+        if isinstance(e, dict) and e.get("note_file"):
+            old_by_file.setdefault(e["note_file"], []).append(e)
 
     files = _note_files(notes_dir)
     months_meta: Dict[str, Any] = {}     # 键为文件 stem（v2）
@@ -1157,7 +1183,7 @@ def update_index(notes_dir: Path, *, full: bool = False,
         force = full or (range_mode and in_range)   # 区间模式：区间内强制重扫
         if (not in_range and prev) or (unchanged and not force):
             # 沿用旧条目（区间外文件即使变化也不动，除非它根本不在旧索引里）
-            entries = [e for e in old_papers if e.get("note_file") == md_path.name]
+            entries = list(old_by_file.get(md_path.name, ()))
             months_meta[stem] = prev
             kept += 1
         else:
@@ -1376,13 +1402,30 @@ def keepers_by_citekey(index: Dict[str, Any], *,
     return out
 
 
+def _csl_lookup_table(items: List[Dict[str, Any]]):
+    """预建单月 CSL 条目的 O(1) 查找表，语义与 _match_csl 完全一致。"""
+    by_doi: Dict[str, Dict[str, Any]] = {}
+    id_counts: Dict[str, int] = {}
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for it in items:
+        d = (it.get("DOI") or "").strip().lower()
+        if d and d not in by_doi:
+            by_doi[d] = it
+        cid = it.get("id")
+        if cid:
+            id_counts[cid] = id_counts.get(cid, 0) + 1
+            if cid not in by_id:
+                by_id[cid] = it
+    return by_doi, id_counts, by_id
+
+
 def build_all_references(index: Dict[str, Any], notes_dir: Path) -> List[Dict[str, Any]]:
     """合并全部月度 references.json → 全局 CSL-JSON 书目（按 id 排序）。
 
     只收 `duplicate_of == null` 的条目（keeper）：跨月重复自然以 keeper 元数据为准，
     但**被判重条目自己的 citekey 不在本书目内**——渲染月度 md 请仍用同名 references.json。
 
-    取 CSL 条目走 `_match_csl`（DOI 优先，citekey 仅在文件内唯一时才用）而非盲按 id 索引：
+    取 CSL 条目走 DOI 优先、citekey 仅在文件内唯一时才用（与 `_match_csl` 一致）而非盲按 id 索引：
     历史 --fix-collisions 曾把 md 与 references.json 的键改岔，盲取会安静地引到另一篇论文。
     命中后强制改写 id 为索引的 citekey（DOI 命中时二者可能不同）。
 
@@ -1399,7 +1442,7 @@ def build_all_references(index: Dict[str, Any], notes_dir: Path) -> List[Dict[st
         logger.warning("  ⚠️ citekey 撞键 {} 组，这些键已从 all_references.json 整体剔除"
                        "（引用会渲染成 ???）；跑 notes_index.py --fix-collisions 修复后重建：{}".format(
                            len(dropped), ", ".join(sorted(dropped))))
-    csl_cache: Dict[str, List[Dict[str, Any]]] = {}
+    csl_cache: Dict[str, Tuple[Dict[str, Dict[str, Any]], Dict[str, int], Dict[str, Dict[str, Any]]]] = {}
     merged: Dict[str, Dict[str, Any]] = {}
     fallbacks: List[str] = []
     missing: List[str] = []
@@ -1424,8 +1467,12 @@ def build_all_references(index: Dict[str, Any], notes_dir: Path) -> List[Dict[st
         item = None
         if ref_file:
             if ref_file not in csl_cache:
-                csl_cache[ref_file] = load_csl_items(notes_dir / ref_file)
-            hit = _match_csl(e, csl_cache[ref_file])
+                csl_cache[ref_file] = _csl_lookup_table(load_csl_items(notes_dir / ref_file))
+            by_doi, id_counts, by_id = csl_cache[ref_file]
+            doi = (e.get("doi") or "").strip().lower()
+            hit = by_doi.get(doi) if doi else None
+            if hit is None and id_counts.get(key) == 1:
+                hit = by_id.get(key)
             if hit is not None:
                 item = dict(hit)        # 浅拷贝：不污染缓存
                 item["id"] = key        # DOI 命中的条目 id 可能≠citekey，以索引为准
@@ -2121,10 +2168,13 @@ def announce_rekey_side_effects(notes_dir: Path,
 
 
 def fix_citekey_collisions(notes_dir: Path,
-                           side_out: Optional[Dict[str, Any]] = None) -> int:
+                           side_out: Optional[Dict[str, Any]] = None,
+                           *,
+                           apply: bool = True) -> int:
     """自动修复撞键：同 citekey 指向不同论文时，保最早月不动，
     后出现者加 b/c… 后缀（仿 BBT 消歧），就地改 md + references.json。
 
+    apply=False 时仅返回计划重命名数并将计划写入 side_out["planned"]，不改磁盘。
     返回重命名条数；调用方随后应重建索引（md 已变更）。docx 为人读版不回写。
 
     _rename_citekey_in_note 的三态必须**分流**处理（别当 bool 用）：
@@ -2142,6 +2192,7 @@ def fix_citekey_collisions(notes_dir: Path,
     for e in live:
         by_key.setdefault(e.get("citekey") or "", []).append(e)
     renamed = 0
+    planned: List[Dict[str, Any]] = []
     failed: List[str] = []
     partial: List[str] = []
     touched: List[Dict[str, Any]] = []      # 键真落到磁盘上的条目（OK + PARTIAL），供收尾告知派生物
@@ -2157,6 +2208,13 @@ def fix_citekey_collisions(notes_dir: Path,
                 if cand not in all_keys:
                     new = cand
                     break
+            if not apply:
+                all_keys.add(new)
+                planned.append({
+                    "old": key, "new": new, "month": e["month"], "note_file": e["note_file"],
+                })
+                renamed += 1
+                continue
             res = _rename_citekey_in_note(notes_dir, e, key, new)
             desc = "{} → {}（{} / {}）".format(key, new, e["month"], e["note_file"])
             if res == RENAME_OK:
@@ -2172,6 +2230,10 @@ def fix_citekey_collisions(notes_dir: Path,
                 rekey_pairs.append((key, new))
             else:
                 failed.append(desc)
+    if not apply:
+        if side_out is not None:
+            side_out["planned"] = planned
+        return renamed
     if partial:
         logger.error("  ⛔ {} 条改键**已半改且回滚失败**（md/references/sidecar 可能不一致），"
                      "务必优先人工核对：".format(len(partial)))

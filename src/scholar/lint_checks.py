@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib import error, parse, request
 
 from ..utils.logger import get_logger
-from .notes_index import is_retracted
+from .notes_index import is_missing_citekey, is_retracted, keepers_by_citekey
 from .topics import (
     DEFAULT_EXCLUDE_SECTIONS, GEN_END, TopicError,
     _CITE_RE, _clean_text, is_topic_page_file, parse_synthesis, ValidationReport,
@@ -136,6 +136,11 @@ def _norm_text(s: Any) -> str:
     return (s or "").strip().replace("\n", " ")
 
 
+DEFAULT_CONTRADICTION_EXCLUDE_SECTIONS: Tuple[str, ...] = (
+    tuple(DEFAULT_EXCLUDE_SECTIONS) + ("交叉核验记录",)
+)
+
+
 def find_contradiction_candidates(
         store, *,
         min_sim: float = DEFAULT_PAIR_MIN_SIM,
@@ -144,7 +149,7 @@ def find_contradiction_candidates(
         max_pairs: int = DEFAULT_MAX_PAIRS,
         per_key_pair_cap: int = DEFAULT_PER_KEY_PAIR_CAP,
         per_highlight_cap: int = DEFAULT_PER_HIGHLIGHT_CAP,
-        exclude_sections: Sequence[str] = DEFAULT_EXCLUDE_SECTIONS,
+        exclude_sections: Sequence[str] = DEFAULT_CONTRADICTION_EXCLUDE_SECTIONS,
 ) -> List[CandidatePair]:
     """全库跨论文的"同题反向角色"句对，按相似度降序，已去重与配额截断。
 
@@ -249,8 +254,10 @@ def find_contradiction_candidates(
 
 def attach_pair_titles(pairs: Sequence[CandidatePair], index: dict) -> None:
     """就地补上论文标题（向量库 chunk 不存 title）。同 topics.attach_titles。"""
-    titles = {e.get("citekey"): (e.get("title") or "")
-              for e in (index.get("papers") or []) if isinstance(e, dict)}
+    titles = {
+        ck: (e.get("title") or "")
+        for ck, e in keepers_by_citekey(index, include_retracted=True).items()
+    }
     for p in pairs:
         for side in (p.a, p.b):
             if not side.title:
@@ -528,17 +535,15 @@ class RetractionScan:
         return [h for h in self.hits if not h.acknowledged]
 
 
-def _scan_targets(index: dict) -> List[dict]:
-    """参与撤稿扫描的条目：keeper（非跨月重复）且有 citekey。
-
-    与 `embed_store.chunks_from_index` / `notes_query.py` 的入选口径一致——落选与
-    重复条目不在库里承担证据责任，替它们查撤稿是白花网络请求。
-    """
+def _scan_targets(index: dict, *, include_retracted: bool = True) -> List[dict]:
+    """参与撤稿扫描/覆盖统计的条目：keeper（非跨月重复）、有效 citekey、按需排除撤稿。"""
     out = []
     for e in (index.get("papers") or []):
         if not isinstance(e, dict):
             continue
-        if e.get("duplicate_of") or not e.get("citekey"):
+        if e.get("duplicate_of") or not e.get("citekey") or is_missing_citekey(e):
+            continue
+        if not include_retracted and is_retracted(e):
             continue
         out.append(e)
     return out
@@ -749,10 +754,9 @@ def parse_page_claims(text: str, slug: str) -> List[PageClaim]:
 
 def _year_map(index: dict) -> Dict[str, Optional[int]]:
     out: Dict[str, Optional[int]] = {}
-    for e in (index.get("papers") or []):
-        if isinstance(e, dict) and e.get("citekey"):
-            y = e.get("year")
-            out[e["citekey"]] = int(y) if isinstance(y, int) else None
+    for ck, e in keepers_by_citekey(index, include_retracted=True).items():
+        y = e.get("year")
+        out[ck] = int(y) if isinstance(y, int) else None
     return out
 
 
@@ -1050,7 +1054,7 @@ def coverage_report(topics_dir, index: dict, *,
 
     orphans: List[dict] = []
     recent: List[dict] = []
-    for e in _scan_targets(index):
+    for e in _scan_targets(index, include_retracted=False):
         rep.n_keeper += 1
         ck = e["citekey"]
         deep = bool(e.get("has_full_text_reading"))

@@ -10,7 +10,7 @@ import re
 import threading
 from pathlib import Path
 from datetime import datetime, date, timedelta
-from typing import List, Dict, Any, Optional, Set, Tuple
+from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
 from .schema import (
     ScholarSettings,
@@ -24,7 +24,14 @@ from .schema import (
 from .gmail_client import GmailClient
 from .paths import repo_path
 from .paper_extractor import ScholarEmailParser
-from .research_profile import get_exclusion_dims, get_inclusion_dims
+from .research_profile import (
+    get_bucket_keys_spec,
+    get_danger_flags_text,
+    get_exclusion_dims,
+    get_few_shot_examples_text,
+    get_inclusion_dims,
+    get_must_keep_rule_text,
+)
 from ._citekey_utils import _norm_title
 from .thresholds import DIGEST_NEIGHBOR_MIN_SIM
 from ..utils.json_tools import loads_lenient
@@ -58,7 +65,7 @@ citekey/year/one_line）。高相似 ≠ 排除——可能是同方向的新进
 {{EXCLUSION_DIMS}}
 
 # RULES
-- 宁可 MAYBE 不可 EXCLUDE：与 C 或 E 沾边的一律不低于 MAYBE。
+{{MUST_KEEP_RULE}}
 - 结论与本文相左 ≠ 排除理由；THREAT 类 role 设为 MUST_ENGAGE。
 - 摘要不足以判定则 decision=MAYBE 且 confidence≤0.4。
 
@@ -88,21 +95,17 @@ id 必须覆盖每一条输入记录。
 """
 
 
-def filter_prompt_fingerprint(template: str, research_interests: str) -> str:
-    """从给定模板算裁决指纹：模板声明的版本标签 + (模板内容 + 纳入/排除维度 + 研究方向)
-    md5 前 8 位。纯函数，供实例方法与模块级入口共用。
-
-    A-G/X1-X7 与 research_interests 已从模板正文移出，改成 {{INCLUSION_DIMS}}/
-    {{EXCLUSION_DIMS}}/{{RESEARCH_INTERESTS}} 占位符，单独对模板取 md5 会导致换研究方向
-    （只改 config/research_profile.yaml）后指纹不变——审计记录里区分不出换方向前后的裁决。
-    故把三者一并拼进 md5 输入，指纹随 profile 变化。
-    """
+def filter_prompt_fingerprint(template: str, research_interests: str,
+                              profile: Optional[Dict[str, Any]] = None) -> str:
+    """从给定模板算裁决指纹：模板声明的版本标签 + (模板 + 画像全部裁决定义) md5 前 8 位。"""
     m = re.search(r'<!--\s*version:\s*(.+?)\s*-->', template)
     label = m.group(1) if m else "unversioned"
     fingerprint_input = "\x00".join([
         template,
-        get_inclusion_dims(),
-        get_exclusion_dims(),
+        get_inclusion_dims(profile=profile),
+        get_exclusion_dims(profile=profile),
+        get_danger_flags_text(profile=profile),
+        get_must_keep_rule_text(profile=profile),
         research_interests,
     ])
     digest = hashlib.md5(fingerprint_input.encode('utf-8')).hexdigest()[:8]
@@ -187,6 +190,7 @@ class ScholarWorkflow:
         self._library_neighbors_cache: Dict[int, List[dict]] = {}
         self._vector_store = None  # 懒加载的 embed_store.VectorStore，失败后不重试
         self._paper_mask = None  # 随 _vector_store 一次算好的 paper 级布尔掩码（万级 records 别每批重建）
+        self._paper_rec_by_ck: Optional[Dict[str, dict]] = None
         self._embedding_client = None  # 懒加载的 embeddings.EmbeddingClient
         self._library_neighbors_unavailable = False  # 一次失败后本次 run 内不再重试，避免刷屏
         # 仅评测使用的近邻自排除钩子（可信度加固 WO-7）：segment_id -> 要排除的 citekey / dedup_key 集合。
@@ -197,6 +201,11 @@ class ScholarWorkflow:
         # 跨来源去重（邮件路径与外部检索共用，保证 Gmail/PubMed/arXiv 不重复入库）
         self._seen_paper_ids: set = set()
         self._seen_dois: set = set()
+
+        # Step 2.3 前沿雷达产出（execute 中按周生成，供 Step 4 嵌入 digest md & stats）
+        self.frontier_radar_report: Optional[Dict[str, Any]] = None
+        self.frontier_radar_md_path: Optional[Path] = None
+        self.frontier_radar_json_path: Optional[Path] = None
 
         # 显式日期区间 [start,end]（按月回填时由 CLI 设置；None=用相对 days_to_fetch）
         self.date_range: Optional[Tuple[date, date]] = None
@@ -259,6 +268,9 @@ class ScholarWorkflow:
 
             # Step 2.2: 外部检索来源（PubMed/arXiv，并入 digest；跨源去重）
             self._step_fetch_external_sources()
+
+            # Step 2.3: 医学顶刊与医学信息学前沿概念雷达（仅常规滚动运行；失败只 warning + notify）
+            self._step_run_frontier_radar()
 
             # Step 2.5: 白名单过滤（LLM 相关性裁决或关键词匹配）
             self._step_filter_papers()
@@ -419,6 +431,9 @@ class ScholarWorkflow:
         try:
             # 延迟导入放进 try：httpx 缺失（ModuleNotFoundError）也只跳过、不中断 digest
             from .academic_search import fetch_external_papers
+            from .research_profile import get_search_queries
+            profile_queries = get_search_queries()
+            extra_queries = {k: list(v) for k, v in profile_queries.items()} if profile_queries else {}
             fetch_errors: list = []
             candidates = fetch_external_papers(
                 arxiv_query=getattr(proc, 'arxiv_query', ''),
@@ -429,6 +444,7 @@ class ScholarWorkflow:
                 email=getattr(proc, 'external_email', ''),
                 date_range=self.date_range,
                 errors=fetch_errors,
+                extra_queries=extra_queries or None,
             )
             if fetch_errors:
                 # 单源失败在 fetch_external_papers 内只 warning——无人值守（launchd）下
@@ -472,6 +488,145 @@ class ScholarWorkflow:
             added += 1
 
         logger.info("  外部来源新增 {} 篇（去重后），当前累计 {} 篇待裁决".format(added, len(self.segments)))
+
+    def _step_run_frontier_radar(self):
+        """Step 2.3: 运行医学顶刊与医学信息学前沿概念雷达并独立落盘。
+
+        历史区间回填（self.date_range 非空）或未启用时跳过；雷达自身异常只记 warning
+        并 notify，绝不阻断后续 digest 主流水线。
+        """
+        proc = self.settings.processing
+        if not getattr(proc, 'frontier_radar_enabled', False):
+            return
+        if self.date_range is not None:
+            logger.info("\n⏭️ Step 2.3: 历史区间回填模式，跳过本周前沿雷达")
+            return
+
+        logger.info("\n🔭 Step 2.3: 顶刊与医学信息学前沿概念雷达")
+        logger.info("-" * 40)
+
+        try:
+            from . import frontier_radar as FR
+            from .research_profile import get_default_research_interests
+
+            cfg = FR.load_watch_config()
+            groups = list(getattr(proc, 'frontier_radar_groups', None) or [])
+            if not groups:
+                logger.info("  ⏭️ frontier_radar_groups 为空，跳过前沿雷达")
+                return
+
+            days = int(getattr(proc, 'frontier_radar_days', 0) or getattr(proc, 'days_to_fetch', 0) or 8)
+            days = max(1, days)
+            today = date.today()
+            window = (today - timedelta(days=days), today)
+
+            journals = FR.select_journals(cfg, groups=groups)
+            source = str(getattr(proc, 'frontier_radar_source', 'pubmed') or 'pubmed')
+            max_per_journal = int(getattr(proc, 'frontier_radar_max_per_journal', 50) or 50)
+            exclude_comm = bool(getattr(proc, 'frontier_radar_exclude_commentary', False))
+            min_freq = int(getattr(proc, 'frontier_radar_min_freq', 2) or 2)
+            email = getattr(proc, 'external_email', '') or ''
+            notes_dir = getattr(proc, 'notes_dir', None)
+            index_path = (Path(notes_dir) / FR.INDEX_JSON) if notes_dir else None
+
+            recent_papers = FR.fetch_journal_papers(
+                journals,
+                window,
+                source=source,
+                max_per_journal=max_per_journal,
+                exclude_commentary=exclude_comm,
+                commentary_pub_types=cfg.get("commentary_pub_types") or None,
+                email=email,
+                index_path=index_path,
+            )
+
+            report = FR.compute_frontier_report(
+                recent_papers,
+                min_freq=min_freq,
+                date_range=window,
+                stopwords=cfg.get("generic_mesh_stopwords") or None,
+            )
+
+            summary_txt: Optional[str] = None
+            if (
+                getattr(proc, 'frontier_radar_summarize', True)
+                and getattr(proc, 'filter_mode', 'llm') == 'llm'
+                and report.get('total_papers', 0) > 0
+            ):
+                try:
+                    interests = get_default_research_interests() or getattr(proc, 'research_interests', '')
+                    summary_txt = FR.summarize_frontier(
+                        report,
+                        self.llm_client,
+                        model=(self.settings.llm.filter_model or self.settings.llm.model),
+                        research_interests=interests,
+                    )
+                    if summary_txt:
+                        report['summary'] = summary_txt
+                except Exception as e:
+                    logger.warning("  ⚠️ 前沿雷达 LLM 解读失败（保留统计结果）: {}".format(e))
+
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            md_text = FR.render_radar_markdown(report, summary=summary_txt)
+            json_text = json.dumps(report, ensure_ascii=False, indent=2, default=str)
+
+            md_path = self.output_dir / f"frontier_radar_{today:%Y-%m-%d}.md"
+            md_tmp = md_path.with_name(f"{md_path.name}.tmp-{os.getpid()}")
+            md_tmp.write_text(md_text, encoding='utf-8')
+            os.replace(md_tmp, md_path)
+
+            json_path = self.output_dir / f"frontier_radar_{today:%Y-%m-%d}.json"
+            json_tmp = json_path.with_name(f"{json_path.name}.tmp-{os.getpid()}")
+            json_tmp.write_text(json_text, encoding='utf-8')
+            os.replace(json_tmp, json_path)
+
+            self.frontier_radar_report = report
+            self.frontier_radar_md_path = md_path
+            self.frontier_radar_json_path = json_path
+            logger.info("  🔭 前沿雷达完成: {} 篇文献，{} 个热点概念 -> {}".format(
+                report.get('total_papers', 0),
+                len(report.get('hot_concepts') or []),
+                md_path.name,
+            ))
+        except Exception as e:
+            logger.warning("  ⚠️ Step 2.3 前沿雷达失败（不影响 digest 继续）: {}".format(e))
+            notify("Scholar digest", "前沿雷达失败（digest 继续）: {}".format(str(e)[:200]))
+
+    def _render_digest_radar_section(self) -> str:
+        """为本周 digest Markdown 生成紧凑的 Step 2.3 前沿雷达摘要小节。"""
+        report = getattr(self, 'frontier_radar_report', None)
+        if not report:
+            return ""
+        dr = report.get('date_range') or ['?', '?']
+        lines = [
+            "## 🔭 本周顶刊与医学信息学前沿雷达",
+            "",
+            "- **统计窗口**: {} → {}".format(dr[0], dr[1]),
+            "- **样本数**: **{}** 篇（研究论著/综述 {} 篇 · 社论/观点/来信 {} 篇）".format(
+                report.get('total_papers', 0),
+                report.get('research_papers', 0),
+                report.get('commentary_papers', 0),
+            ),
+        ]
+        md_path = getattr(self, 'frontier_radar_md_path', None)
+        if md_path is not None:
+            name = Path(md_path).name
+            lines.append("- **完整雷达报告**: [{}]({})".format(name, name))
+        hot = (report.get('hot_concepts') or [])[:8]
+        if hot:
+            lines.extend(["", "### 高频前沿概念 Top 8", ""])
+            for c in hot:
+                fams = "/".join(c.get('families') or [])
+                lines.append("- **{}**（{} 篇，跨 {} 刊群{}）".format(
+                    c.get('concept') or c.get('key') or '',
+                    c.get('count', 0),
+                    c.get('cross_family_score', 0),
+                    "：" + fams if fams else "",
+                ))
+        else:
+            lines.extend(["", "- 当前窗口内暂无达到频次阈值的高频概念。"])
+        lines.append("")
+        return "\n".join(lines)
 
     def _match_keyword(self, paper: PaperSegment, keywords: List[str]) -> Optional[str]:
         """在论文标题+摘要中匹配关键词列表，返回命中的第一个关键词，无命中返回 None。
@@ -998,6 +1153,10 @@ class ScholarWorkflow:
                 self._paper_mask = np.array(
                     [rec.get("level") in ("paper", "abstract")
                      for rec in self._vector_store.records], dtype=bool)
+                self._paper_rec_by_ck = {
+                    rec.get("citekey"): rec for rec in self._vector_store.records
+                    if rec.get("level") == "paper"
+                }
             store = self._vector_store
             mask = self._paper_mask
 
@@ -1019,8 +1178,13 @@ class ScholarWorkflow:
             # 裁决 prompt：一是每候选 ×k 近邻各膨胀 800 字，二是 prompt 把该字段定义
             # 为人工判词，整段摘要冒充判词会改变裁决语义）。映射每次调用重建（万条
             # dict 毫秒级，批量 embed 才是本函数的成本大头，不值得为它加缓存状态）。
-            paper_rec_by_ck = {rec.get("citekey"): rec for rec in store.records
-                               if rec.get("level") == "paper"}
+            paper_rec_by_ck = getattr(self, "_paper_rec_by_ck", None)
+            if paper_rec_by_ck is None:
+                paper_rec_by_ck = {
+                    rec.get("citekey"): rec for rec in store.records
+                    if rec.get("level") == "paper"
+                }
+                self._paper_rec_by_ck = paper_rec_by_ck
 
             n_self = 0
             for paper, vec in zip(to_query, vecs):
@@ -1091,6 +1255,7 @@ class ScholarWorkflow:
             self._embedding_client = None
         self._vector_store = None
         self._paper_mask = None
+        self._paper_rec_by_ck = None
 
     def _build_filter_prompt(self, batch: List[PaperSegment]) -> str:
         """构建批量裁决 prompt"""
@@ -1110,9 +1275,12 @@ class ScholarWorkflow:
 
         template = self._get_filter_prompt_template()
         prompt = template.replace("{{RESEARCH_INTERESTS}}", self.settings.processing.research_interests)
-        # 纳入/排除维度单点化：内容来自 config/research_profile.yaml，换研究方向改那一处即可
         prompt = prompt.replace("{{INCLUSION_DIMS}}", get_inclusion_dims())
         prompt = prompt.replace("{{EXCLUSION_DIMS}}", get_exclusion_dims())
+        prompt = prompt.replace("{{DANGER_FLAGS}}", get_danger_flags_text())
+        prompt = prompt.replace("{{BUCKET_KEYS}}", get_bucket_keys_spec())
+        prompt = prompt.replace("{{MUST_KEEP_RULE}}", get_must_keep_rule_text())
+        prompt = prompt.replace("{{FEW_SHOT_EXAMPLES}}", get_few_shot_examples_text())
         prompt = prompt.replace("{{PAPERS_JSON}}", json.dumps(papers_data, ensure_ascii=False, indent=2))
         return prompt
 
@@ -1231,6 +1399,8 @@ class ScholarWorkflow:
                 failed_batches += 1
                 # 继续处理下一批
                 continue
+            if batch_segments and all(s.status == DigestStatus.FAILED for s in batch_segments):
+                failed_batches += 1
 
         if total_batches > 0 and failed_batches == total_batches:
             raise RuntimeError(
@@ -1331,12 +1501,18 @@ class ScholarWorkflow:
         medical_ai_journals = ["jamia", "jbi", "npj digital medicine", "lancet digital health", 
                                "bmc medical informatics", "artificial intelligence in medicine"]
         
-        journal_lower = (journal or "").lower()
-        
-        if any(j in journal_lower for j in top_journals):
-            return 1.0
-        elif any(j in journal_lower for j in medical_ai_journals):
+        journal_lower = (journal or "").strip().lower()
+
+        def _hit_any(names: Sequence[str]) -> bool:
+            return bool(journal_lower) and any(
+                re.search(r"(?<![a-z0-9])" + re.escape(j) + r"(?![a-z0-9])", journal_lower)
+                for j in names
+            )
+
+        if _hit_any(medical_ai_journals):
             return 0.9
+        elif _hit_any(top_journals):
+            return 1.0
         elif source_type == "journal":
             return 0.7
         elif source_type == "conference":
@@ -1515,7 +1691,7 @@ __RESEARCH_INTERESTS__
       "source_type": "journal/conference/arxiv",
       "paper_type": "review/research/method",
       "priority_score": 0.82,
-      "priority_breakdown": {"source_score": 0.9, "field_score": 0.8, "recency_score": 0.7, "type_score": 0.6}
+      "priority_breakdown": {"source_score": 0.9, "field_score": 0.8, "recency_score": 0.7, "type_score": 0.6, "citation_score": 0.0}
     }
   ]
 }
@@ -1674,7 +1850,7 @@ __PAPERS_JSON__
                     if 'translated_title' in result:
                         seg.metadata.translated_title = result['translated_title'] or seg.metadata.translated_title
                     if 'keywords' in result:
-                        seg.metadata.keywords = result['keywords'] or []
+                        seg.metadata.keywords = self._coerce_str_list(result['keywords'])
                     if 'relevance_score' in result:
                         # 钳制到 [0,1]：越界值（模型按 0-10/0-100 标度打分）不能直接
                         # 决定排序与选篇，理由见 _clamp_unit_score 的说明
@@ -1756,8 +1932,12 @@ __PAPERS_JSON__
         
         # 生成 Markdown 文件
         md_path = self.output_dir / f"{self.run_id}.md"
+        md_content = output.to_markdown()
+        radar_section = self._render_digest_radar_section()
+        if radar_section:
+            md_content = md_content.rstrip() + "\n\n" + radar_section
         with open(md_path, 'w', encoding='utf-8') as f:
-            f.write(output.to_markdown())
+            f.write(md_content)
         logger.info(f"  📝 Markdown: {md_path}")
 
         # 按月切分 Markdown（跨月时额外输出每月一份，便于渲染）
@@ -1796,6 +1976,18 @@ __PAPERS_JSON__
             'salvage_dropped_items': self._salvage_dropped,
             'excluded_file': str(excluded_path) if excluded_path else None,
         }
+        radar_report = getattr(self, 'frontier_radar_report', None)
+        if radar_report:
+            radar_md = getattr(self, 'frontier_radar_md_path', None)
+            radar_json = getattr(self, 'frontier_radar_json_path', None)
+            stats['frontier_radar_file'] = str(radar_md) if radar_md else None
+            stats['frontier_radar_json_file'] = str(radar_json) if radar_json else None
+            stats['frontier_radar_papers'] = int(radar_report.get('total_papers', 0))
+            stats['frontier_radar_top_concepts'] = [
+                c.get('concept')
+                for c in (radar_report.get('hot_concepts') or [])[:8]
+                if c.get('concept')
+            ]
         # stats 是 sync_queue/周批哨兵的完成标记，必须最后原子出现；直接 open(...,'w')
         # 会在进程死亡时留下一个“存在但为空”的假健康文件。
         stats_tmp = stats_path.with_name(stats_path.name + '.tmp-{}'.format(os.getpid()))
@@ -2035,8 +2227,8 @@ __PAPERS_JSON__
         logger.info("\n✅ Step 5: 标记邮件为已读")
         logger.info("-" * 40)
         
-        # 如果设置了获取历史所有邮件，或者显式开启了全量清理
-        if self.settings.processing.days_to_fetch == 0:
+        # 如果设置了获取历史所有邮件（且未指定 --month 等显式日期区间）
+        if self.settings.processing.days_to_fetch == 0 and not self.date_range:
             count = self.gmail_client.mark_all_scholar_read()
             if count > 0:
                 logger.info(f"  ✅ 已将所有 {count} 封历史 Scholar 邮件标记为已读")

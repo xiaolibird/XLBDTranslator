@@ -32,12 +32,14 @@ import subprocess
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar import confirm as C                          # noqa: E402
 from src.scholar import thresholds as TH                      # noqa: E402
 from src.scholar.paths import repo_path                       # noqa: E402
+from src.scholar.settings import load_scholar_settings        # noqa: E402
 from src.utils.logger import get_logger                       # noqa: E402
 
 logger = get_logger("confirm_ingest")
@@ -54,16 +56,30 @@ def _seen_keys(notes_dir):
         return set()
 
 
-def run_ingest_for_week(monday: date, runner=None) -> int:
+def run_ingest_for_week(monday: date, runner=None, *,
+                        config: Optional[str] = None,
+                        notes_dir: Optional[Path] = None,
+                        digest_dir: Optional[str] = None,
+                        top_n: Optional[int] = None) -> int:
     """对某自然周调 ingest_notes.py（子进程：沿用其全部无人值守错误处理与通知）。返回退出码。"""
     runner = runner or (lambda argv: subprocess.run(argv, check=False).returncode)
     argv = [sys.executable, str(Path(__file__).resolve().parent / "ingest_notes.py"),
-            "--week", monday.isoformat(), "--auto", "--top-n", "5"]
+            "--week", monday.isoformat(), "--auto",
+            "--top-n", str(5 if top_n is None else top_n)]
+    if config:
+        argv.extend(["--config", str(config)])
+    if notes_dir:
+        argv.extend(["--notes-dir", str(notes_dir)])
+    if digest_dir:
+        argv.extend(["--digest-dir", str(digest_dir)])
     logger.info("  入库：{}".format(" ".join(argv[1:])))
     return runner(argv)
 
 
-def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None) -> dict:
+def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None,
+                     config: Optional[str] = None,
+                     digest_dir: Optional[str] = None,
+                     top_n: Optional[int] = None) -> dict:
     """对这些 run 日期所在的自然周逐周入库；成功（0/3）标记 ingested，失败计数。"""
     from src.scholar.ingest import week_monday
     weeks = {}
@@ -71,7 +87,10 @@ def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None) -> 
         weeks.setdefault(week_monday(date.fromisoformat(ds)), []).append(ds)
     out = {}
     for monday, dates in sorted(weeks.items()):
-        rc = run_ingest_for_week(monday, runner)
+        rc = run_ingest_for_week(
+            monday, runner, config=config, notes_dir=notes_dir,
+            digest_dir=digest_dir, top_n=top_n,
+        )
         out[monday.isoformat()] = rc
         if rc in (0, 3):
             for ds in dates:
@@ -87,6 +106,7 @@ def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None) -> 
 def main(argv=None, *, dialogs=None, runner=None, today=None, now=None) -> int:
     ap = argparse.ArgumentParser(description="入库确认弹窗（原生 osascript）",
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default="config/scholar.env")
     ap.add_argument("--notes-dir", default="output/scholar_notes")
     ap.add_argument("--digest-dir", default="output/scholar_digest")
     ap.add_argument("--date", default="", metavar="YYYY-MM-DD", help="只处理该 digest run 日期")
@@ -173,7 +193,12 @@ def main(argv=None, *, dialogs=None, runner=None, today=None, now=None) -> int:
     if retry_dates and not args.no_ingest:
         if only:
             retry_dates &= only
-        res = ingest_confirmed(notes_dir, retry_dates, notify=dialogs.notify, runner=runner, now=now)
+        settings = load_scholar_settings(args.config, require=False)
+        top_n = getattr(settings.processing, "closeread_top_n", 5)
+        res = ingest_confirmed(
+            notes_dir, retry_dates, notify=dialogs.notify, runner=runner, now=now,
+            config=args.config, digest_dir=args.digest_dir, top_n=top_n,
+        )
         print("入库子任务退出码：{}".format(res))
     elif retry_dates:
         print("已确认待入库的 run 日期：{}（--no-ingest：请手动跑 ingest_notes.py --week …）".format(

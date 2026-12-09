@@ -648,7 +648,7 @@ _SYNTH_PROMPT = """你在把一篇论文的逐块通读笔记汇总成一份结�
    框架或方法构想。原文没出现的词（如 {contamination_examples}等）就不许出现在
    研究问题/方法与数据/结果与效应量/图表要点/局限各节里。
 2. **不要把原文措辞升格**：原文写 "non-random"、"违反 MAR 假设"、"非完全随机缺失"，
-   就照原样写，不要替它归类成 MNAR 或别的理论框架。
+   就照原样写，不要替它归类成 {example_framework} 或别的理论框架。
 3. **不要把研究者的想法写成论文提出的东西**。「对我研究的联想」里的每一句都要能看出
    是"我由此想到"，而不是"该文提出"。
 4. 若这篇论文其实与研究主线关系不大，「对我研究的联想」写一两句实话即可，**不要硬凑关联**。
@@ -681,7 +681,7 @@ _SYNTH_REDUCE_PROMPT = """你在把一篇论文的**多组分段汇总**合成�
    框架或方法构想。输入没出现的词（如 {contamination_examples}等）就不许出现在
    研究问题/方法与数据/结果与效应量/图表要点/局限各节里。
 2. **不要把原文措辞升格**：输入写 "non-random"、"违反 MAR 假设"、"非完全随机缺失"，
-   就照原样写，不要替它归类成 MNAR 或别的理论框架。
+   就照原样写，不要替它归类成 {example_framework} 或别的理论框架。
 3. **不要把研究者的想法写成论文提出的东西**。「对我研究的联想」里的每一句都要能看出
    是"我由此想到"，而不是"该文提出"。
 4. **数字与限定语原样保留**：各组结论里的具体数值、单位、条件限定（可能、单中心、
@@ -793,9 +793,11 @@ def _synth_prompt(packed: str, research_interests: str,
     avail_txt = ("\n".join("- {}".format(a) for a in availability)
                  if availability else "（程序未抓到明确的可得性声明）")
     template = _SYNTH_REDUCE_PROMPT if reduce else _SYNTH_PROMPT
+    terms = [t for t in get_contamination_example_terms() if t]
     return template.format(
         research_interests=research_interests or "（未提供）",
-        contamination_examples="、".join(get_contamination_example_terms()),
+        contamination_examples="、".join(terms) or "原文未使用的研究术语",
+        example_framework=terms[0] if terms else "原文未使用的理论框架",
         availability=avail_txt,
         chunk_notes=packed)
 

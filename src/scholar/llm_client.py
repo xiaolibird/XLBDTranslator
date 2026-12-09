@@ -21,6 +21,7 @@ import httpx
 
 from ..utils.logger import get_logger
 from ..utils.json_tools import looks_like_complete_json, loads_lenient
+from .paths import repo_path
 
 logger = get_logger(__name__)
 
@@ -229,6 +230,9 @@ class LLMClient:
         # _call_agent 的返回值是裸 str（既有测试与调用点依赖），这些事实只能走旁路；
         # 精读是多线程的，实例级普通属性会串线，所以用线程本地存储。
         self._tls = threading.local()
+        # 链切换/恢复时把旧 httpx.Client 暂存到此列表，留到 close() 统一关闭，
+        # 避免其他并发工作线程仍在使用旧 conn 时被同步 close 切断。
+        self._retired_clients: list = []
 
     def _note_degraded(self) -> int:
         """记一次「降级返回半截正文」，返回当前连续次数。"""
@@ -241,20 +245,24 @@ class LLMClient:
         with self._degraded_lock:
             self._degraded_streak = 0
 
-    def close(self):
-        """关闭内部 HTTP 连接池，避免 fd 泄漏。
-
-        ingest/backfill 等长生命周期调用方在完成所有调用后须显式 close。
-        """
+    def _retire_conn_client(self) -> None:
         if self._conn is not None and isinstance(self._conn, dict):
             c = self._conn.get('client')
-            if isinstance(c, httpx.Client):
-                try:
-                    c.close()
-                except Exception:
-                    pass
-            # 非 httpx.Client（如 gemini genai.Client / claude-agent dict）不需要显式关闭
-        self._conn = None
+            if isinstance(c, httpx.Client) and c not in self._retired_clients:
+                self._retired_clients.append(c)
+
+    def close(self):
+        """关闭内部 HTTP 连接池（含链切换退役的连接），避免 fd 泄漏。"""
+        with self._conn_lock:
+            self._retire_conn_client()
+            self._conn = None
+            clients = list(self._retired_clients)
+            self._retired_clients.clear()
+        for c in clients:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     @property
     def current_provider(self) -> str:
@@ -318,15 +326,8 @@ class LLMClient:
             # （如 claude-agent:opus）一上任就带着前一棒的记录、降级额度为 0，
             # 哪怕它吐的残料完全可用也会立刻被判死，一次故障直接烧到链尾。
             self._reset_degraded()
-            # 旧 conn 若持有 httpx.Client 须显式关闭，否则 fd 泄漏（Ollama 与
-            # openai-compatible 路径各创建一个 Client，gemini/claude-agent 不涉及）。
-            if self._conn is not None and isinstance(self._conn, dict):
-                c = self._conn.get('client')
-                if isinstance(c, httpx.Client):
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
+            # 延后关闭旧 httpx.Client，避免正在使用它的并发线程被中途断连
+            self._retire_conn_client()
             self._conn = None
             logger.warning("🛟 LLM provider '{}' {}（{}），切换到 '{}'".format(
                 old, "判定不可用" if sticky else "拒答本次内容（不判定为故障）",
@@ -343,13 +344,7 @@ class LLMClient:
             if self._sticky_gen != base_gen or self._chain_idx <= base_idx:
                 return
             back_to = self._chain[base_idx]
-            if self._conn is not None and isinstance(self._conn, dict):
-                c = self._conn.get('client')
-                if isinstance(c, httpx.Client):
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
+            self._retire_conn_client()
             self._conn = None
             self._chain_idx = base_idx
             logger.info("↩️ 内容拒答只影响本次调用，链位拨回 '{}'".format(back_to))
@@ -375,13 +370,7 @@ class LLMClient:
             # 拿它当基础设施用、不设防，结果是「本来还能逐批兜底出 digest」变成整轮
             # 崩溃且一条兜底记录都没有——比不做这次 rewind 更差。先夹回合法范围。
             old = self._chain[min(self._chain_idx, len(self._chain) - 1)]
-            if self._conn is not None and isinstance(self._conn, dict):
-                c = self._conn.get('client')
-                if isinstance(c, httpx.Client):
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
+            self._retire_conn_client()
             self._conn = None
             self._chain_idx = 0
             self._reset_degraded()
@@ -396,7 +385,7 @@ class LLMClient:
         改用该 provider 的缺省模型。
         """
         name = conn.get('name') or ''
-        if self._chain_idx == 0:
+        if conn.get('chain_idx', self._chain_idx) == 0:
             return override or conn['model']
         if override and override != conn['model']:
             logger.debug("已切换 provider，忽略主链模型覆写 '{}'，使用 {}".format(override, conn['model']))
@@ -445,7 +434,7 @@ class LLMClient:
         if not api_key or not base_url:
             try:
                 from ..core.schema import Settings as CoreSettings
-                core = CoreSettings.from_env_file(Path('config/config.env'))
+                core = CoreSettings.from_env_file(repo_path('config/config.env'))
                 api_key = api_key or core.api.openai_api_key
                 base_url = base_url or core.api.openai_base_url
                 logger.info("复用主配置 config/config.env 的 OpenAI 兼容凭据")
@@ -540,9 +529,9 @@ class LLMClient:
                     )
                     return text, meta
                 except Exception as e:
-                    if not self._is_switchable(e):
-                        raise
                     refusal = self._is_content_refusal(e)
+                    if not refusal and not self._is_switchable(e):
+                        raise
                     soft = soft or refusal
                     if not self._advance_chain(conn, str(e), sticky=not refusal):
                         raise

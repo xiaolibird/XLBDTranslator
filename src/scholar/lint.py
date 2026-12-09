@@ -20,6 +20,7 @@ from .lint_checks import (                                        # noqa: F401
     CandidatePair,
     CoverageReport,
     DEFAULT_BATCH_SIZE,
+    DEFAULT_CONTRADICTION_EXCLUDE_SECTIONS,
     DEFAULT_MAX_PAIRS,
     DEFAULT_ORPHAN_LIMIT,
     DEFAULT_PAIR_MIN_SIM,

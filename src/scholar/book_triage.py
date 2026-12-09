@@ -167,6 +167,8 @@ def triage_chapter(ch: Chapter, manifest: BookManifest, pages: Sequence[str],
     try:
         raw = llm.call(prompt, model=model, json_mode=True, max_tokens=1500)
         data = loads_lenient(raw)
+        if not isinstance(data, dict):
+            raise ValueError("分诊返回无法解析为 JSON 对象")
     except Exception as exc:                      # noqa: BLE001
         logger.warning("  ⚠️ 第 {} 章分诊失败：{}".format(ch.number, exc))
         return ChapterTriage(number=ch.number, title=ch.title, error=str(exc)[:200])

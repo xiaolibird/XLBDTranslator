@@ -178,6 +178,8 @@ def main() -> int:
     act.add_argument("--auto", action="store_true", help="全部入库（无人值守；等价于不给 --pick）")
 
     ap.add_argument("--config", default="config/scholar.env")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
+    ap.add_argument("--notes-dir", default="", help="覆盖配置中的札记库输出目录")
     ap.add_argument("--digest-dir", default="output/scholar_digest")
     ap.add_argument("--top-n", type=int, default=5, help="全文精读篇数（默认 5）")
     ap.add_argument("--no-close-read", action="store_true", help="跳过全文精读（快，只出摘要级）")
@@ -200,6 +202,13 @@ def main() -> int:
         ap.error("--top-n 不能为负")
     if args.pick and args.auto:
         ap.error("--pick 与 --auto 互斥")
+    if args.profile:
+        from src.scholar.research_profile import apply_profile_arg
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("❌ {}".format(e), file=sys.stderr)
+            return 2
 
     # 加载/锚定/gemini 补丁统一走 load_scholar_settings（F1 收敛，契约见其 docstring）
     try:
@@ -207,6 +216,8 @@ def main() -> int:
     except FileNotFoundError as e:
         print("找不到配置：{}".format(e), file=sys.stderr)
         return 2
+    if args.notes_dir:
+        settings.processing.notes_dir = repo_path(args.notes_dir)
 
     # ---- 收集候选 ----
     gated_empty = False       # 闸门把 digest 入选的全部挂起/丢弃了（≠ digest 本来就没有入选）
@@ -246,9 +257,10 @@ def main() -> int:
         label = args.label or since.strftime("%Y-%m-%d")
         logger.info("digest 窗口 {} → {}：入选 {} 篇（复用已有裁决，未重跑筛选）".format(
             since, until, len(segs)))
-        if segs and not (args.no_confirm or os.environ.get("SCHOLAR_NO_CONFIRM")):
+        if not (args.no_confirm or os.environ.get("SCHOLAR_NO_CONFIRM")):
+            had_candidates = bool(segs)
             segs = _apply_confirm_gate(segs, settings, args, since, until)
-            gated_empty = not segs
+            gated_empty = had_candidates and not segs
 
     if not segs:
         print("该窗口没有入选论文。" if not gated_empty

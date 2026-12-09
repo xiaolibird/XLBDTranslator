@@ -632,12 +632,14 @@ def run_ingest(segs: Sequence[PaperSegment], settings: ScholarSettings, label: s
     # dedup_key 只能退到标题；Crossref 补上 DOI 后键会变，可能撞上库里已有的 DOI 键。
     if seen is not None:
         kept, late = [], 0
+        batch_post_keys: Set[str] = set()
         for seg in segs:
             k = dedup_key(seg.metadata)
-            if k in seen and k not in pre_keys:
+            if k in batch_post_keys or (k in seen and k not in pre_keys):
                 late += 1
                 continue
             seen.add(k)
+            batch_post_keys.add(k)
             kept.append(seg)
         if late:
             logger.info("  增强后补去重：{} 篇补到 DOI 后发现库里已有".format(late))

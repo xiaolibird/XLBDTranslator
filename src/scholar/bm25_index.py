@@ -26,15 +26,20 @@ from .vault import tokenize
 logger = get_logger(__name__)
 
 BM25_CACHE_NAME = "embeddings.bm25.pkl"
-BM25_CACHE_VERSION = 1
+BM25_CACHE_VERSION = 2
 
 _TWO_LETTER = re.compile(r"(?<![A-Za-z])([A-Za-z]{2})(?![A-Za-z])")
+_CJK_SEQ = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ALNUM_TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+\d+[A-Za-z0-9]*(?![A-Za-z0-9])")
 _EMPTY_POSTING = (np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32))
 
 
 def bm25_tokenize(text: str) -> List[str]:
-    """BM25 专用分词 = vault.tokenize + 补回所有独立的两字母词（小写归一）。"""
-    return tokenize(text) + [m.lower() for m in _TWO_LETTER.findall(text)]
+    """BM25 专用分词 = vault.tokenize + 独立两字母词 + 连续中文 2-gram + 字母数字标识（小写归一）。"""
+    two = [m.lower() for m in _TWO_LETTER.findall(text)]
+    cjk = [seq[i:i + 2] for seq in _CJK_SEQ.findall(text) for i in range(len(seq) - 1)]
+    alnum = [m.lower() for m in _ALNUM_TOKEN.findall(text)]
+    return tokenize(text) + two + cjk + alnum
 
 
 class BM25Index:

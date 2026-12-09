@@ -69,7 +69,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..utils.logger import get_logger
 from .embeddings import EmbeddingError
-from .notes_index import write_if_changed
+from .notes_index import iter_keepers, write_if_changed
 from . import page_shots
 from .synthesis_common import (
     DEFAULT_USER_ZONE,
@@ -77,21 +77,24 @@ from .synthesis_common import (
     GEN_BEGIN,
     ROLE_EMOJI,
     ValidationReport,
+    _BARE_CITE_ONLY_RE,
+    _BRACKET_CITE_RE,
     _CITE_RE,
     _EVIDENCE_ROW_RE,
     _INLINE_REF_RE,
     _check_grounding,
     _clean_text,
+    _flatten_optional_locator,
     _render_frontmatter,
     _resolve_refs,
     backtranslate_inline_refs,
     flatten_linebreaks,
-    render_evidence_block,
     to_wiki_links,
 )
 from .topics import (
     DEFAULT_EXCLUDE_SECTIONS, DEFAULT_MIN_SIM, TOPICS_DIRNAME, TopicError, TopicSpec,
-    _prior_page_sources, parse_synthesis, read_existing, retrieve_evidence, select_evidence,
+    _prior_page_sources, parse_synthesis, read_existing, render_evidence_block,
+    retrieve_evidence, select_evidence,
 )
 from .grounding import build_pool, check_numbers
 from .thresholds import QA_GAP_EVIDENCE_MIN_SIM, QA_MIN_INDEPENDENT_SOURCES
@@ -651,7 +654,9 @@ def backfill_theory_evidence(spec: TopicSpec, store, embed_client, candidates: S
             ref="", citekey=ck, text=text, role=r.get("role"), section=r.get("section"),
             note_file=r.get("note_file"), note_line=r.get("note_line"), score=float(sc),
             year=r.get("year"), tier=r.get("tier"),
-            pages=r.get("pages") or None, chapter=r.get("chapter") or None))
+            pages=_flatten_optional_locator(r.get("pages")),
+            chapter=_flatten_optional_locator(r.get("chapter")),
+            series=r.get("series")))
     return out, len(taken)
 
 
@@ -731,14 +736,27 @@ def load_prompt_template(path) -> str:
 
 
 def build_qa_prompt(question: str, evidences, template: str,
-                    research_interests: str = "", previous_answer: str = "") -> str:
+                    research_interests: str = "", previous_answer: str = "",
+                    titles: Optional[Dict[str, str]] = None) -> str:
     prev = (previous_answer or "").strip()
     if len(prev) > 6000:
         prev = prev[:6000] + "\n……（上一版过长，此处截断）"
+    if titles:
+        enriched = []
+        for e in evidences:
+            t = titles.get(getattr(e, "citekey", ""))
+            if t and not getattr(e, "title", ""):
+                try:
+                    e = replace(e, title=t)
+                except TypeError:
+                    pass
+            enriched.append(e)
+    else:
+        enriched = evidences
     return (template
             .replace("{{QUESTION}}", normalize_question(question))
             .replace("{{RESEARCH_INTERESTS}}", research_interests.strip() or "（未配置）")
-            .replace("{{EVIDENCE_BLOCK}}", render_evidence_block(evidences))
+            .replace("{{EVIDENCE_BLOCK}}", render_evidence_block(enriched))
             .replace("{{PREVIOUS_ANSWER}}", prev or "（无上一版，这是首次归档这个问题）"))
 
 
@@ -920,20 +938,22 @@ def validate_qa(data: dict, evidences) -> Tuple[dict, QAValidationReport]:
 
     points = _items(data.get("points"))
     caveats = _items(data.get("caveats"))
+    prose_inline: set = set()
     gaps: List[str] = []
     for g in (data.get("gaps") or []):
         mine = set()
         t = backtranslate_inline_refs(_clean_text(g, report), ev_map, report, used=mine)
         if t:
             gaps.append(t)
-            inline.update(mine)
+            prose_inline.update(mine)
     # `answer` 没有 `evidence` 字段（它是概括，不是单条论断），所以正文里的编号
     # 是它**唯一**的可追溯线索——更要回译，否则摘出去就是一段无出处的断言。
     mine = set()
     answer = backtranslate_inline_refs(
         _clean_text(data.get("answer"), report), ev_map, report, used=mine)
     if answer:
-        inline.update(mine)
+        prose_inline.update(mine)
+    inline |= prose_inline
     used |= inline
     report.used_refs = len(used)
     return {
@@ -944,6 +964,7 @@ def validate_qa(data: dict, evidences) -> Tuple[dict, QAValidationReport]:
         # 只在自由文本里出现过的编号：证据表要据此标 ●，否则页面上明明有 `[@key]`
         # 而表里写着"未被引用"。
         "inline_refs": sorted(inline, key=lambda r: int(r[1:])),
+        "prose_inline_refs": sorted(prose_inline, key=lambda r: int(r[1:])),
     }, report
 
 
@@ -1144,14 +1165,63 @@ def run_audit(llm, qa: dict, evidences, template: str, *, question: str = "",
         info["reason"] = "模型漏判 {} 条（这些论断未被审计）".format(len(todo) - len(judged))
     if strict and info["n_unfaithful"]:
         bad = {id(it): cid for cid, it in judged if it["audit"]["verdict"] == "不忠实"}
+        dropped_objs = []
         for cid, it in judged:
             if id(it) in bad:
+                dropped_objs.append(it)
                 info["dropped"].append({"id": cid, "text": it["text"],
                                         "reason": it["audit"]["reason"]})
         qa["points"] = [it for it in qa.get("points") or [] if id(it) not in bad]
         qa["caveats"] = [it for it in qa.get("caveats") or [] if id(it) not in bad]
+        kept = list(qa["points"]) + list(qa["caveats"])
+        kept_all_refs = {r for it in kept for r in (it.get("quote_refs") or it.get("refs") or ())}
+        if "prose_inline_refs" in qa:
+            new_inline = {
+                r for it in kept
+                for r in (it.get("quote_refs") or ())
+                if r not in set(it.get("refs") or ())
+            }
+            new_inline |= set(qa.get("prose_inline_refs") or ())
+        else:
+            dropped_only = {
+                r for it in dropped_objs for r in (it.get("quote_refs") or it.get("refs") or ())
+            } - kept_all_refs
+            prose_keys = set(_CITE_RE.findall(
+                "\n".join([qa.get("answer") or ""] + list(qa.get("gaps") or []))))
+            new_inline = {
+                r for r in (qa.get("inline_refs") or ())
+                if r not in dropped_only or (r in ev_map and ev_map[r].citekey in prose_keys)
+            }
+        qa["inline_refs"] = sorted(new_inline, key=lambda r: int(r[1:]) if r[1:].isdigit() else 0)
         if report is not None:
             report.audit_dropped += len(info["dropped"])
+            report.kept_claims = len(kept)
+            report.used_refs = len(kept_all_refs | set(qa["inline_refs"]))
+            n_chk = n_der = n_ung_num = n_ung_claims = 0
+            ung_details: List[Dict[str, Any]] = []
+            for it in kept:
+                refs = it.get("quote_refs") or it.get("refs") or ()
+                valid_refs = [r for r in refs if r in ev_map]
+                if not valid_refs or not it.get("text"):
+                    continue
+                pool = build_pool(*(
+                    part for r in valid_refs
+                    for part in (ev_map[r].text, ev_map[r].title)
+                ))
+                chk = check_numbers(it["text"], pool, exempt=[len(evidences)])
+                n_chk += chk.total
+                n_der += len(chk.derived)
+                if chk.ungrounded:
+                    n_ung_num += len(chk.ungrounded)
+                    n_ung_claims += 1
+                    ung_details.append({
+                        "where": "论断", "numbers": list(chk.ungrounded), "text": it["text"],
+                    })
+            report.numbers_checked = n_chk
+            report.numbers_derived = n_der
+            report.ungrounded_numbers = n_ung_num
+            report.ungrounded_claims = n_ung_claims
+            report.ungrounded_details = ung_details
     return info
 
 
@@ -1213,7 +1283,8 @@ def _claim_lines(it: dict, ev_map: Dict[str, Any],
     verdict = audit.get("verdict")
     mark = "❌ " if verdict == "不忠实" else ""
     # WO-5：只挂一个独立来源的论断行末加「单一来源」徽标（keeper_of 为 None = 不启用，行为同 v3）
-    badge = cov.single_source_badge(it["refs"], ev_map, keeper_of) if keeper_of is not None else ""
+    claim_refs = it.get("quote_refs") or it["refs"]
+    badge = cov.single_source_badge(claim_refs, ev_map, keeper_of) if keeper_of is not None else ""
     out = ["- {}{} {}{}".format(mark, it["text"], _cite_str(it["refs"], ev_map), badge)]
     if it.get("ungrounded"):
         out.append("  > ⚠️ 数字未在所引证据中找到：{}（可能是转述失真，也可能是自行换算——"
@@ -1258,7 +1329,10 @@ def render_qa_block(question: str, qa: dict, evidences, *,
     那一节的措辞是本轮改得最重的地方，见下面的注释。
     """
     ev_map = {e.ref: e for e in evidences}        # _cite_str 据此把编号回译成定位符引用
-    used_refs = {r for it in (qa["points"] + qa["caveats"]) for r in it["refs"]}
+    used_refs = {
+        r for it in (qa["points"] + qa["caveats"])
+        for r in (it.get("quote_refs") or it["refs"])
+    }
     used_refs |= set(qa.get("inline_refs") or ())
     L: List[str] = ["# {}".format(normalize_question(question)), ""]
     if related_topics:
@@ -1270,7 +1344,8 @@ def render_qa_block(question: str, qa: dict, evidences, *,
                   "、".join("[[{}]]".format(s) for s in related_topics)), ""]
     if coverage is not None:
         profile = cov.page_evidence_profile(
-            evidences, coverage, [it["refs"] for it in (qa["points"] + qa["caveats"])])
+            evidences, coverage,
+            [it.get("quote_refs") or it["refs"] for it in (qa["points"] + qa["caveats"])])
         L += cov.render_coverage_block(coverage, profile, kind="qa")
     if stub is not None:
         L += cov.render_insufficient_section(stub, kind="qa", force_command=force_command)
@@ -1290,8 +1365,9 @@ def render_qa_block(question: str, qa: dict, evidences, *,
                   "answer 可能受其影响。".format(n_bad), ""]
     if qa["answer"]:
         if coverage is not None:
-            note = cov.answer_support_notice([p["refs"] for p in qa["points"]], ev_map,
-                                             coverage.keeper_of)
+            note = cov.answer_support_notice(
+                [p.get("quote_refs") or p["refs"] for p in qa["points"]],
+                ev_map, coverage.keeper_of)
             if note:
                 L += [note, ""]
         L += ["> {}".format(qa["answer"]), ""]
@@ -1358,8 +1434,9 @@ def render_qa_block(question: str, qa: dict, evidences, *,
             loc += " · [原文截图]({}{}/{})".format(crop_prefix, page_shots._SHOT_SUBDIR, rel)
         L.append("- {} **{}** `[@{}]` {}{}".format(
             mark, e.ref, e.citekey, " · ".join(m for m in meta if m), loc))
-        if e.title:
-            L.append("  <small>{}</small>".format(e.title))
+        ev_title = getattr(e, "title", None) or (titles or {}).get(e.citekey)
+        if ev_title:
+            L.append("  <small>{}</small>".format(ev_title))
         L.append("  > {}".format(flatten_linebreaks(e.text.strip())))
     if nearby_papers:
         # B2：窄而深让 11 名之后的论文从页面上**彻底消失**，连被肉眼逮到的机会都没有。
@@ -2383,6 +2460,7 @@ class QAAudit:
     slug: str
     n_cites: int = 0
     dead_keys: List[str] = field(default_factory=list)
+    bare_cites: List[str] = field(default_factory=list)
     n_evidence: int = 0
     unanchored: List[str] = field(default_factory=list)
     # 生成块正文里残留的证据编号（`E31 描述的算法`）。见下面 `audit_qa_pages`。
@@ -2404,8 +2482,8 @@ class QAAudit:
 
     @property
     def ok(self) -> bool:
-        return (not self.dead_keys and not self.unanchored and not self.residual_refs
-                and not self.slug_mismatch)
+        return (not self.dead_keys and not self.bare_cites and not self.unanchored
+                and not self.residual_refs and not self.slug_mismatch)
 
     @property
     def outdated(self) -> bool:
@@ -2452,11 +2530,15 @@ def audit_qa_pages(qa_dir, index: dict) -> List[QAAudit]:
     **生成它那一刻的代码**的快照——线上首页正文里那四处 `E1/E9/E31/E36` 就是因为
     页面比防线早生成五分钟，而当时所有仪表都是绿的。
     """
-    alive = {p["citekey"] for p in (index.get("papers") or [])
-             if isinstance(p, dict) and p.get("citekey") and not p.get("duplicate_of")}
+    collisions = set(index.get("citekey_collisions") or ())
+    alive = {
+        p["citekey"]
+        for p in iter_keepers(index, include_retracted=False)
+        if p.get("citekey") and p["citekey"] not in collisions
+    }
     hl_by_key: Dict[str, set] = {}
-    for p in (index.get("papers") or []):
-        if isinstance(p, dict) and p.get("citekey"):
+    for p in iter_keepers(index, include_retracted=True):
+        if p.get("citekey"):
             hl_by_key.setdefault(p["citekey"], set()).update(
                 flatten_linebreaks((h.get("text") or "").strip())
                 for h in (p.get("highlights") or []) if isinstance(h, dict))
@@ -2512,6 +2594,7 @@ def audit_qa_pages(qa_dir, index: dict) -> List[QAAudit]:
             gen = gen[:end]
         cut = gen.find(_EVIDENCE_HEADING)
         prose = gen[:cut] if cut >= 0 else gen
+        a.bare_cites = sorted(set(_BARE_CITE_ONLY_RE.findall(_BRACKET_CITE_RE.sub("", gen))))
         # v3：理论类论断下贴的**原句**（`  > - [@key] 原句`）是证据原文，其中的 `E1`/`e2`
         # 之类字样（表名、变量名）不是证据编号，不参与残留编号扫描。
         prose = "\n".join(ln for ln in prose.splitlines()

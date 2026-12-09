@@ -52,11 +52,19 @@ def main(argv=None, *, embed_fn=None, notify=None, now=None) -> int:
     ap = argparse.ArgumentParser(description="月度研究画像漂移提醒", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--notes-dir", default="output/scholar_notes")
     ap.add_argument("--config", default="config/scholar.env")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
     ap.add_argument("--as-of", default="", metavar="YYYY-MM-DD", help="窗口截止（默认现在）")
     ap.add_argument("--weeks", type=int, default=None, help="回看周数（默认 thresholds.DRIFT_LOOKBACK_WEEKS）")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写文件、不通知")
     ap.add_argument("--no-semantic", action="store_true", help="不做语义聚类")
     args = ap.parse_args(argv)
+    if args.profile:
+        from src.scholar.research_profile import apply_profile_arg
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("❌ {}".format(e), file=sys.stderr)
+            return 2
 
     if args.as_of:
         try:
