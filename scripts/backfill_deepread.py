@@ -140,8 +140,9 @@ ROUTES_SUPPRESSED_REASON = "routes_suppressed"
 # 抽取零命中之类。**暂时性**：2026-09-05 实测同型 3 篇加 --redo 重跑，成功 3 / 失败 0。
 # 此前它们一律落进 no_output → deterministic_failures → 永久静默跳过（2026-09-05 对抗审计 Lens C）。
 EMPTY_WITH_FULLTEXT_REASON = "empty_with_fulltext"
+DEEP_FALLBACK_REASON = "deep_fallback"
 TRANSIENT_REASON_PREFIXES = (LLM_UNAVAILABLE_REASON, ROUTES_SUPPRESSED_REASON,
-                             EMPTY_WITH_FULLTEXT_REASON)
+                             EMPTY_WITH_FULLTEXT_REASON, DEEP_FALLBACK_REASON)
 
 
 def classify_failure(cr_diag: dict, err) -> tuple:
@@ -851,8 +852,19 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         want = set(args.citekey)
         targets = [e for e in targets if e.get("citekey") in want]
         missing = want - {e.get("citekey") for e in targets}
+        if missing and not expand:
+            extra = [
+                e for e in _keepers(index)
+                if e.get("citekey") in missing
+                and e.get("has_full_text_reading")
+                and e.get("reading_depth") == "single-call"
+                and (not args.decision or e.get("decision") == args.decision)
+                and (not args.tier or e.get("priority_tier") == args.tier)
+            ]
+            targets.extend(extra)
+            missing = want - {e.get("citekey") for e in targets}
         if missing:
-            print("这些 citekey 不在目标集里（可能已重跑过/不是 legacy/非 keeper）：{}".format(
+            print("这些 citekey 不在目标集里（可能已重跑过、非 legacy/single-call、被 --decision/--tier/--expand 过滤或非 keeper）：{}".format(
                 sorted(missing)), file=sys.stderr)
             if not targets:
                 return 2
@@ -1030,6 +1042,26 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
                           file=sys.stderr)
                     return 1
             continue
+        if proc.closeread_deep and not expand and (
+            cr_diag.get("deep_fallback_reason")
+            or getattr(cr, "reading_depth", None) == "single-call"
+        ):
+            fb_reason = cr_diag.get("deep_fallback_reason") or "single-call"
+            print("   ❌ 分块深读失败回退单跳（{}），拒绝覆盖写盘".format(fb_reason), flush=True)
+            led["failed"][ck] = {
+                "at": stamp,
+                "reason": "{}:{}".format(DEEP_FALLBACK_REASON, str(fb_reason)[:120]),
+                "had_fulltext": bool(cr_diag.get("from_full_text", True)),
+            }
+            fail += 1
+            streak += 1
+            if streak >= _FAIL_STREAK_STOP and not getattr(args, "only_failed", False):
+                save_ledger(notes_dir, led, expand)
+                print("\n⛔ 连续 {} 篇失败，判定通路级故障（限流/欠费/服务不可用），中止。\n"
+                      "   已完成的都在账本里，修好后重跑本命令会自动续上。".format(streak),
+                      file=sys.stderr)
+                return 1
+            continue
         # 净变差就不写：深读产出反而少于既有，多半是这次抓全文失败退化成摘要级，
         # 写进去等于用坏数据覆盖好数据。宁可留旧的，让它下次再来。
         if new_n < old_n:
@@ -1039,10 +1071,13 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
             streak += 1     # 退化多半也是抓全文失败退化成摘要级，同样按通路故障计
             continue
 
-        print("   ✅ 带tag {} → {} 条（总句 {}）| 全文={} 源={} 块={} {}".format(
+        fb_note = (" | 回退单跳({})".format(cr_diag["deep_fallback_reason"])
+                   if expand and cr_diag.get("deep_fallback_reason") else "")
+        print("   ✅ 带tag {} → {} 条（总句 {}）| 全文={} 源={} 块={} {}{}".format(
             old_n, new_n, all_n, cr.from_full_text, cr.source,
             getattr(cr, "n_chunks", "?"),
-            "截断" if getattr(cr, "truncated", False) else ""))
+            "截断" if getattr(cr, "truncated", False) else "",
+            fb_note))
         print("      sections: {}".format(
             ", ".join("{}({})".format(s.heading, len(s.sentences)) for s in cr.sections)))
 

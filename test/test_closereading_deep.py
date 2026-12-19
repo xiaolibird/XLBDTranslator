@@ -287,3 +287,243 @@ def test_auto_hierarchical_group_failure_falls_back_to_single(monkeypatch, tmp_p
     assert out is not None and out.reading_depth == "single-call"
     assert llm.n_synth_calls == 2                       # 第二组失败后不再发最终 reduce
     assert llm.calls[-1].startswith(_SINGLE_PROMPT_HEAD)
+
+
+def test_epmc_deep_fallback_marks_truncated_by_total_cap_and_logs_reason(monkeypatch, tmp_path):
+    """回归 xu2026Sepsis：EPMC 正文 63310 字（tail=''）分块深读失败回退单跳并截到 40000 字时，
+    truncated_by_total_cap 必须为 True（不能被旧 pdf_ex 覆回 False），且 diag 与 warning 留痕。"""
+    from loguru import logger as _lg
+    from src.scholar import pdf_ingest as pi
+
+    epmc_body = "x" * 63310
+    monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, email="", client=None, **kw: None)
+    monkeypatch.setattr(cr, "europepmc_fulltext",
+                        lambda doi=None, pmid=None, max_chars=40000, return_stats=False, return_tail=False, **kw:
+                            (epmc_body, 63310, ""))
+    monkeypatch.setattr(pi, "chunk_text", lambda *a, **k: ["chunk"] * 6)
+    monkeypatch.setattr(pi, "deep_read_chunks", lambda *a, **k: [{"_chunk": i, "_error": True} for i in range(1, 7)])
+    monkeypatch.setattr(pi, "synthesize_deep_read",
+                        lambda *a, budget_info=None, **k: (budget_info.update({"synth_error": "全部块失败"}) if budget_info is not None else None) or (None, "", False))
+
+    diag = {}
+    warnings = []
+    hid = _lg.add(lambda m: warnings.append(str(m)), level="WARNING")
+    try:
+        out = cr.close_read_segment(_seg(doi="10.2196/110368"), "ri", _DeepLLM(),
+                                    scratch_dir=tmp_path, deep=True, max_chars=137400, diag=diag)
+    finally:
+        _lg.remove(hid)
+
+    assert out is not None
+    assert out.reading_depth == "single-call"
+    assert out.body_chars == cr.AUTO_MAX_CHARS
+    assert out.body_chars_raw == 63310
+    assert out.truncated is True
+    assert out.truncated_by_total_cap is True
+    assert diag["deep_fallback_reason"] == "全部块失败"
+    assert diag["deep_chunks_ok"] == 0 and diag["deep_chunks_total"] == 6
+    assert any("分块深读失败，回退单跳" in w and "全部块失败" in w for w in warnings)
+
+
+def test_close_read_segments_rolls_over_failed_fulltext_and_skips_redownload(monkeypatch):
+    """回归：前排预解析命中全文但实下 403/EPMC 失败时，必须顺延到后续真全文论文；
+    全部真全文不足 top_n 时，阶段 2 对失败项走 fulltext_mode='skip' 补摘要且不重下 PDF。"""
+    from src.scholar.schema import CloseReading, CloseReadSection, CloseReadSentence
+
+    class _OA:
+        def __init__(self, url):
+            self.pdf_url = url
+            self.source = "unpaywall"
+
+    # p0(1.0) / p1(0.9)：预解析命中但实下失败；p2(0.8)：真全文；p3(0.7)：无预解析
+    segs = [
+        PaperSegment(segment_id=i, paper_id=f"p{i}", priority_score=1.0 - i * 0.1,
+                     original_abstract=f"Abstract {i}.",
+                     metadata=PaperMetadata(paper_id=f"p{i}", title=f"T{i}", doi=f"10.1/p{i}"))
+        for i in range(4)
+    ]
+    monkeypatch.setattr(cr, "resolve_oa_pdf",
+                        lambda meta, email="", client=None, **kw:
+                            _OA(f"http://x/{meta.paper_id}.pdf") if meta.paper_id in {"p0", "p1", "p2"} else None)
+    monkeypatch.setattr(cr, "europepmc_pmcid", lambda **kw: None)
+
+    calls = []
+
+    def _fake_segment(seg, ri, llm, *, fulltext_mode="auto", diag=None, **kw):
+        calls.append((seg.paper_id, fulltext_mode))
+        if seg.paper_id in {"p0", "p1"} and fulltext_mode == "only":
+            if diag is not None:
+                diag.update(from_full_text=False, source=None, fulltext_unavailable=True)
+            return None
+        from_ft = (seg.paper_id == "p2")
+        return CloseReading(
+            from_full_text=from_ft,
+            source="unpaywall" if from_ft else "abstract",
+            sections=[CloseReadSection(heading="结论", sentences=[CloseReadSentence(text="ok", tag=None)])],
+        )
+
+    monkeypatch.setattr(cr, "close_read_segment", _fake_segment)
+
+    # top_n=2：p0/p1 全文失败顺延给 p2（真全文），剩余 1 席由最高优先级 p0 以 fulltext_mode='skip' 补摘要
+    done = cr.close_read_segments(segs, "ri", llm=None, top_n=2, prefer_full_text=True)
+    assert done == 2
+    assert calls == [
+        ("p0", "only"),
+        ("p1", "only"),
+        ("p2", "only"),
+        ("p0", "skip"),
+    ]
+    assert segs[2].close_reading is not None and segs[2].close_reading.from_full_text is True
+    assert segs[0].close_reading is not None and segs[0].close_reading.from_full_text is False
+    assert segs[1].close_reading is None and segs[3].close_reading is None
+
+
+def test_fulltext_mode_only_epmc_and_skip_and_fallback_diag(monkeypatch, tmp_path):
+    """覆盖 fulltext_mode='only' 下 PDF 失败但 EPMC 成功、'skip' 不触网、
+    以及 deep_close_read 未写 synth_error 时的兜底文案。"""
+    from src.scholar import pdf_ingest as pi
+
+    # 1) only 模式：PDF 失败但 EPMC 成功 → 仍算全文
+    monkeypatch.setattr(cr, "resolve_oa_pdf", lambda *a, **k: type("_OA", (), {"pdf_url": "http://x/a.pdf", "source": "unpaywall"})())
+    monkeypatch.setattr(cr, "download_pdf", lambda *a, **k: None)
+    monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: ("EPMC body text.", 15, ""))
+    out = cr.close_read_segment(_seg(), "ri", _DeepLLM(), scratch_dir=tmp_path, fulltext_mode="only")
+    assert out is not None and out.from_full_text is True and out.source == "europepmc"
+
+    # 2) skip 模式：完全不调 resolve_oa_pdf / download_pdf / europepmc_fulltext
+    monkeypatch.setattr(cr, "resolve_oa_pdf", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip OA")))
+    monkeypatch.setattr(cr, "download_pdf", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip download")))
+    monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip EPMC")))
+    diag_skip = {}
+    out_skip = cr.close_read_segment(_seg(), "ri", _DeepLLM(), scratch_dir=tmp_path,
+                                     fulltext_mode="skip", diag=diag_skip)
+    assert out_skip is not None and out_skip.from_full_text is False and out_skip.source == "abstract"
+    assert diag_skip["from_full_text"] is False and diag_skip["source"] == "abstract"
+
+    # 3) synth_error 缺失时的兜底原因（有成功块 → "汇总返回空"）
+    monkeypatch.setattr(pi, "chunk_text", lambda *a, **k: ["c1", "c2"])
+    monkeypatch.setattr(pi, "deep_read_chunks", lambda *a, **k: [{"_chunk": 1}, {"_chunk": 2}])
+    monkeypatch.setattr(pi, "synthesize_deep_read", lambda *a, **k: (None, "", False))
+    diag_fb = {}
+    assert cr.deep_close_read(_seg(), "body", "ri", _DeepLLM(), diag=diag_fb) is None
+    assert diag_fb["deep_fallback_reason"] == "汇总返回空"
+    assert diag_fb["deep_chunks_ok"] == 2 and diag_fb["deep_chunks_total"] == 2
+
+
+def test_close_read_segments_llm_dead_and_non_ft_none_and_deferred(monkeypatch):
+    from src.scholar.schema import CloseReading, CloseReadSection, CloseReadSentence
+
+    class _OA:
+        def __init__(self, url):
+            self.pdf_url = url
+            self.source = "unpaywall"
+
+    def _mk_segs(m):
+        return [
+            PaperSegment(segment_id=i, paper_id=f"p{i}", priority_score=1.0 - i * 0.1,
+                         original_abstract=f"abs {i}",
+                         metadata=PaperMetadata(paper_id=f"p{i}", title=f"T{i}", doi=f"10.1/p{i}"))
+            for i in range(m)
+        ]
+
+    # 1) llm_unavailable=True：中止阶段 1 且跳过阶段 2
+    segs1 = _mk_segs(4)
+    monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, **kw: _OA(f"http://x/{meta.paper_id}.pdf") if meta.paper_id in {"p0", "p1"} else None)
+    monkeypatch.setattr(cr, "europepmc_pmcid", lambda **kw: None)
+    calls1 = []
+
+    def _dead_seg(seg, ri, llm, *, fulltext_mode="auto", diag=None, **kw):
+        calls1.append((seg.paper_id, fulltext_mode))
+        if diag is not None:
+            diag.update(from_full_text=True, llm_unavailable=True, llm_error="402 quota")
+        return None
+
+    monkeypatch.setattr(cr, "close_read_segment", _dead_seg)
+    assert cr.close_read_segments(segs1, "ri", llm=None, top_n=2, prefer_full_text=True) == 0
+    assert calls1 == [("p0", "only")]
+
+    # 2) 返回 None 且未标 fulltext_unavailable：不顺延；阶段 2 对 failed_ft 保留 fulltext_unavailable
+    segs2 = _mk_segs(3)
+    calls2 = []
+    diag2 = {}
+
+    def _mixed_seg(seg, ri, llm, *, fulltext_mode="auto", diag=None, **kw):
+        calls2.append((seg.paper_id, fulltext_mode))
+        if seg.paper_id == "p0" and fulltext_mode == "only":
+            if diag is not None:
+                diag.update(from_full_text=False, fulltext_unavailable=True)
+            return None
+        if seg.paper_id == "p1" and fulltext_mode == "only":
+            return None  # 未标 fulltext_unavailable → 占 llm_failed，不顺延
+        return CloseReading(from_full_text=False, source="abstract",
+                            sections=[CloseReadSection(heading="h", sentences=[CloseReadSentence(text="t", tag=None)])])
+
+    monkeypatch.setattr(cr, "close_read_segment", _mixed_seg)
+    done2 = cr.close_read_segments(segs2, "ri", llm=None, top_n=2, prefer_full_text=True, diag=diag2)
+    assert done2 == 1
+    assert calls2 == [("p0", "only"), ("p1", "only"), ("p0", "skip")]
+    assert diag2["p0"]["fulltext_unavailable"] is True
+
+    # 3) 兼容替身返回非全文 cr → 挂起至阶段 2 复用，不重复调 close_read_segment
+    segs3 = _mk_segs(3)
+    calls3 = []
+
+    def _deferred_seg(seg, ri, llm, *, fulltext_mode="auto", diag=None, **kw):
+        calls3.append((seg.paper_id, fulltext_mode))
+        return CloseReading(from_full_text=False, source="abstract",
+                            sections=[CloseReadSection(heading="h", sentences=[CloseReadSentence(text="t", tag=None)])])
+
+    monkeypatch.setattr(cr, "close_read_segment", _deferred_seg)
+    done3 = cr.close_read_segments(segs3, "ri", llm=None, top_n=1, prefer_full_text=True)
+    assert done3 == 1
+    assert calls3 == [("p0", "only"), ("p1", "only")]
+    assert segs3[0].close_reading is not None and segs3[0].close_reading.from_full_text is False
+
+
+def test_real_close_read_segment_only_mode_miss_and_end_to_end_rollover(monkeypatch, tmp_path):
+    """不 mock close_read_segment：锁住 fulltext_mode='only' 在 PDF/EPMC 均失败时不调 LLM、
+    写入 fulltext_unavailable 与 routes_suppressed，并端到端顺延至后续真全文篇。"""
+    from src.scholar.fulltext import OAResult
+
+    # 1) 单篇 real close_read_segment(fulltext_mode="only") 双失败 → 零 LLM 调用 + diag 留痕
+    llm_single = _DeepLLM()
+    monkeypatch.setattr(cr, "download_pdf", lambda *a, **k: None)
+    monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: (None, 0, ""))
+    oa_sup = OAResult(oa_status="green", pdf_url="https://blocked/p0.pdf",
+                      source="unpaywall", extra={"routes_suppressed": 2})
+    diag_only = {}
+    res = cr.close_read_segment(_seg(paper_id="p0", doi="10.1/p0"), "ri", llm_single,
+                                scratch_dir=tmp_path, oa=oa_sup, fulltext_mode="only", diag=diag_only)
+    assert res is None
+    assert llm_single.calls == []
+    assert diag_only["from_full_text"] is False
+    assert diag_only["source"] is None
+    assert diag_only["fulltext_unavailable"] is True
+    assert diag_only["routes_suppressed"] == 2
+
+    # 2) 端到端 close_read_segments（不 mock close_read_segment）：p0 下载失败，顺延读 p1 真全文
+    pdf_p1 = tmp_path / "p1.pdf"
+    pdf_p1.write_bytes(b"%PDF-1.4 dummy")
+    segs = [
+        PaperSegment(segment_id=0, paper_id="p0", priority_score=1.0, original_abstract="Abs 0.",
+                     metadata=PaperMetadata(paper_id="p0", title="T0", doi="10.1/p0")),
+        PaperSegment(segment_id=1, paper_id="p1", priority_score=0.9, original_abstract="Abs 1.",
+                     metadata=PaperMetadata(paper_id="p1", title="T1", doi="10.1/p1")),
+    ]
+    monkeypatch.setattr(
+        cr, "resolve_oa_pdf",
+        lambda meta, **kw: OAResult(oa_status="green", pdf_url=f"https://x/{meta.paper_id}.pdf", source="unpaywall"),
+    )
+    monkeypatch.setattr(cr, "download_pdf", lambda url, dest, **kw: pdf_p1 if "p1" in url else None)
+    monkeypatch.setattr(cr, "_pdf_text_ex",
+                        lambda path, max_chars=40000, page_max_chars=None: cr.PdfText(text="Full body of p1.", raw_chars=16, page_dropped=0, tail=""))
+    llm_e2e = _DeepLLM()
+    diag_e2e = {}
+    done = cr.close_read_segments(segs, "ri", llm_e2e, top_n=1, scratch_dir=tmp_path,
+                                  prefer_full_text=True, deep=False, diag=diag_e2e)
+    assert done == 1
+    assert len(llm_e2e.calls) == 1
+    assert "T1" in llm_e2e.calls[0]
+    assert segs[0].close_reading is None
+    assert diag_e2e["p0"]["fulltext_unavailable"] is True
+    assert segs[1].close_reading is not None and segs[1].close_reading.from_full_text is True

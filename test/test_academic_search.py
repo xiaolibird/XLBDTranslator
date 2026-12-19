@@ -275,3 +275,98 @@ def test_pubmed_reports_true_date_precision():
 
     full = parse(xml.format("<Year>2026</Year><Month>May</Month><Day>5</Day>"))
     assert full[0]["date_precision"] == "day"
+
+
+def test_is_truncated_abstract():
+    from src.scholar.academic_search import is_truncated_abstract
+
+    assert is_truncated_abstract("") is True
+    assert is_truncated_abstract("   ") is True
+    assert is_truncated_abstract("Background: sepsis prediction …") is True
+    assert is_truncated_abstract("Background: sepsis prediction...") is True
+    assert is_truncated_abstract("…results showed AUC 0.85.") is True
+    assert is_truncated_abstract("...results showed AUC 0.85.") is True
+    assert is_truncated_abstract("Complete abstract ending cleanly.") is False
+    assert is_truncated_abstract("已有摘要") is False
+
+
+def test_enrich_abstract_from_pubmed_replaces_truncated_and_rejects_shorter():
+    from src.scholar.academic_search import enrich_abstract_from_pubmed
+    from src.scholar.schema import PaperMetadata
+
+    # 1) 末尾带 `…` 的截断摘要触发 PubMed 补全
+    meta = PaperMetadata(paper_id="p1", title="Sepsis", doi="10.1186/s13054-026-06467-y")
+    client = httpx.Client(transport=_pubmed_transport())
+    got = enrich_abstract_from_pubmed(meta, "Truncated…", client=client)
+    assert got and "AUC was 0.82" in got
+    assert meta.pmid == "12345678"
+
+    # 2) 返回结果不比原片段更长时拒绝覆盖
+    short_xml = """<PubmedArticleSet><PubmedArticle><MedlineCitation>
+      <PMID>99</PMID><Article><ArticleTitle>T</ArticleTitle>
+      <Abstract><AbstractText>Short.</AbstractText></Abstract>
+      </Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+
+    def short_handler(req):
+        if "esearch" in str(req.url):
+            return httpx.Response(200, json={"esearchresult": {"idlist": ["99"]}})
+        return httpx.Response(200, text=short_xml)
+
+    client_short = httpx.Client(transport=httpx.MockTransport(short_handler))
+    long_trunc = "A" * 120 + "…"
+    assert enrich_abstract_from_pubmed(meta, long_trunc, client=client_short) is None
+
+    # 3) 返回结果虽更长但仍带 `…` 时拒绝覆盖
+    trunc_xml = """<PubmedArticleSet><PubmedArticle><MedlineCitation>
+      <PMID>100</PMID><Article><ArticleTitle>T</ArticleTitle>
+      <Abstract><AbstractText>Much longer abstract text still cut…</AbstractText></Abstract>
+      </Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+
+    def trunc_handler(req):
+        if "esearch" in str(req.url):
+            return httpx.Response(200, json={"esearchresult": {"idlist": ["100"]}})
+        return httpx.Response(200, text=trunc_xml)
+
+    client_trunc = httpx.Client(transport=httpx.MockTransport(trunc_handler))
+    assert enrich_abstract_from_pubmed(meta, "Short…", client=client_trunc) is None
+
+
+def test_enrich_abstract_from_openalex_reconstructs_inverted_index():
+    from src.scholar.academic_search import enrich_abstract_from_openalex
+    from src.scholar.schema import PaperMetadata
+
+    def handler(req):
+        assert "api.openalex.org/works/doi:10.1016/j.ceh.2026.12.002" in str(req.url)
+        assert req.url.params.get("select") == "abstract_inverted_index"
+        assert req.url.params.get("mailto") == "me@x.org"
+        return httpx.Response(200, json={
+            "abstract_inverted_index": {
+                "Objective": [0],
+                "to": [1],
+                "review": [2],
+                "ARDS": [3],
+                "AI": [4],
+                "barriers.": [5],
+            }
+        })
+
+    meta = PaperMetadata(paper_id="p1", title="ARDS AI", doi="10.1016/j.ceh.2026.12.002")
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    got = enrich_abstract_from_openalex(meta, "Obj…", client=client, email="me@x.org")
+    assert got == "Objective to review ARDS AI barriers."
+
+    # 非 dict JSON、HTTP 200 非 JSON、仍带 `…`、更短结果均不覆盖；完整摘要不触网
+    client_list = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[])))
+    assert enrich_abstract_from_openalex(meta, "Obj…", client=client_list) is None
+    client_html = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="<html>err</html>")))
+    from src.scholar.academic_search import fetch_openalex_abstract_by_doi
+    assert fetch_openalex_abstract_by_doi(meta.doi, client=client_html) is None
+    client_trunc = httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"abstract_inverted_index": {"Longer": [0], "text": [1], "here…": [2]}})
+    ))
+    assert enrich_abstract_from_openalex(meta, "Obj…", client=client_trunc) is None
+    assert enrich_abstract_from_openalex(meta, "Already much longer abstract…", client=client) is None
+    client_boom = httpx.Client(transport=httpx.MockTransport(
+        lambda req: (_ for _ in ()).throw(AssertionError("完整摘要不应请求 OpenAlex"))
+    ))
+    assert enrich_abstract_from_openalex(meta, "Already complete abstract.", client=client_boom) is None

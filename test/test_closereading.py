@@ -369,8 +369,8 @@ def test_verify_on_abstract_route_checks_original_not_translation(monkeypatch):
     s = out.sections[0].sentences
     assert s[0].tag is None            # 0.78 只存在于译文，原摘要无处溯源 → 降级
     assert s[1].tag == "可引用证据"    # 0.91 语言不变，原摘要可溯源 → 保留
-    # 喂读正文仍是中文译文（精读体验不变），换的只是回查对照源
-    assert "该模型 AUC 达 0.78" in llm.calls[0]["prompt"]
+    # 摘要降级优先喂英文原摘要（避免补全后仍喂旧截断译文，且与数字回查同源）
+    assert "The model achieved AUC 0.87" in llm.calls[0]["prompt"]
 
 
 def test_verify_on_abstract_route_falls_back_to_translation_when_no_original(monkeypatch):

@@ -193,3 +193,71 @@ def test_execute_switch_on_keeps_llm_path_unchanged(tmp_path, monkeypatch):
     wf.execute()
 
     assert calls == ["llm"]  # LLM 路径照旧，规则分支未被误触发
+
+
+def test_sort_by_priority_cite_support_lifts_arxiv_over_background_and_is_idempotent(tmp_path):
+    wf = ScholarWorkflow(_make_settings(tmp_path))
+    journal_bg = _make_paper(
+        1, "Journal background", priority_score=0.63,
+        source_type="journal",
+        filter_decision=FilterDecision(
+            paper_id="paper_1", title="Journal background", verdict="included",
+            decision="INCLUDE", stage="llm_judge", role="BACKGROUND", confidence=0.85,
+        ),
+    )
+    arxiv_cite = _make_paper(
+        2, "Arxiv cite support", priority_score=0.61,
+        source_type="arxiv",
+        filter_decision=FilterDecision(
+            paper_id="paper_2", title="Arxiv cite support", verdict="included",
+            decision="INCLUDE", stage="llm_judge", role="CITE_SUPPORT", confidence=0.80,
+        ),
+    )
+    arxiv_maybe = _make_paper(
+        3, "Arxiv maybe cite", priority_score=0.61,
+        source_type="arxiv",
+        filter_decision=FilterDecision(
+            paper_id="paper_3", title="Arxiv maybe cite", verdict="included",
+            decision="MAYBE", stage="llm_judge", role="CITE_SUPPORT", confidence=0.95,
+        ),
+    )
+    wf.segments = [journal_bg, arxiv_maybe, arxiv_cite]
+
+    wf._sort_by_priority()
+    assert [s.segment_id for s in wf.segments] == [2, 1, 3]
+    assert abs(arxiv_cite.priority_score - (0.61 + 0.16)) < 1e-9
+    assert abs(journal_bg.priority_score - 0.63) < 1e-9
+    assert abs(arxiv_maybe.priority_score - (0.61 - 0.1)) < 1e-9
+    assert "CITE_SUPPORT" in arxiv_cite.priority_reason
+    assert "CITE_SUPPORT" not in arxiv_maybe.priority_reason
+
+    scores_once = [s.priority_score for s in wf.segments]
+    wf._sort_by_priority()
+    wf._sort_by_priority()
+    assert [s.segment_id for s in wf.segments] == [2, 1, 3]
+    assert [s.priority_score for s in wf.segments] == scores_once
+
+    # CITE_CONTRAST + None / NaN confidence 均回退到 0.5 → +0.13（而非 NaN 钳位为 1.0 → +0.18）
+    nan_dir = tmp_path / "nan"
+    nan_dir.mkdir()
+    wf2 = ScholarWorkflow(_make_settings(nan_dir))
+    c_none = _make_paper(
+        10, "Contrast none", priority_score=0.5,
+        filter_decision=FilterDecision(
+            paper_id="p10", title="Contrast none", verdict="included",
+            decision="INCLUDE", stage="llm_judge", role="CITE_CONTRAST", confidence=None,
+        ),
+    )
+    c_nan = _make_paper(
+        11, "Contrast nan", priority_score=0.5,
+        filter_decision=FilterDecision(
+            paper_id="p11", title="Contrast nan", verdict="included",
+            decision="INCLUDE", stage="llm_judge", role="CITE_CONTRAST", confidence=float("nan"),
+        ),
+    )
+    wf2.segments = [c_none, c_nan]
+    wf2._sort_by_priority()
+    assert abs(c_none.priority_score - 0.63) < 1e-9
+    assert abs(c_nan.priority_score - 0.63) < 1e-9
+    assert ScholarWorkflow._coerce_confidence(float("inf")) is None
+    assert ScholarWorkflow._coerce_confidence(float("-inf")) is None

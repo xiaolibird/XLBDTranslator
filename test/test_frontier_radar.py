@@ -206,7 +206,7 @@ def test_processing_settings_frontier_radar_defaults(tmp_path):
     assert p.frontier_radar_groups == ["big4_flagship", "big4_ai_digital", "big4_sisters", "med_informatics_top20"]
     assert p.frontier_radar_days == 0
     assert p.frontier_radar_source == "pubmed"
-    assert p.frontier_radar_max_per_journal == 50
+    assert p.frontier_radar_max_per_journal == 150
     assert p.frontier_radar_exclude_commentary is False
     assert p.frontier_radar_summarize is True
     assert p.frontier_radar_min_freq == 2
@@ -257,7 +257,7 @@ def test_workflow_execute_runs_step2_3_and_writes_outputs(tmp_path, monkeypatch)
     assert isinstance(output, DigestOutput)
     assert step_order == ["1", "2", "2.2", "2.3", "2.5", "2.6", "3"]
     assert captured_fetch["date_range"] == (date.today() - timedelta(days=9), date.today())
-    assert captured_fetch["max_per_journal"] == 50
+    assert captured_fetch["max_per_journal"] == 150
     assert captured_fetch["n_journals"] == 32  # 4 big4_flagship + 6 big4_ai_digital + 6 big4_sisters + 20 med_informatics_top20 - 4 overlap
 
     today_str = date.today().strftime("%Y-%m-%d")
@@ -417,3 +417,45 @@ def test_cli_flags_for_frontier_radar_and_dry_run(tmp_path, monkeypatch):
             setattr(args3, k, v)
     CLI.run_digest(args3, s3)
     assert captured["settings"].processing.frontier_radar_enabled is True
+
+
+def test_fetch_journal_papers_passes_edat_datetype():
+    captured = []
+
+    class _FakeCli:
+        def search_pubmed(self, query, max_results=25, date_range=None, *, sort="date", datetype="pdat"):
+            captured.append({"query": query, "max_results": max_results, "date_range": date_range,
+                             "sort": sort, "datetype": datetype})
+            return []
+
+    journals = [{"name": "JAMA Network Open", "family": "JAMA", "pubmed_ta": "JAMA Netw Open", "issns": ["2574-3805"]}]
+    FR.fetch_journal_papers(journals, (date(2026, 12, 6), date(2026, 12, 14)), client=_FakeCli())
+    assert len(captured) == 1
+    assert captured[0]["datetype"] == "edat"
+    assert captured[0]["sort"] == "date"
+
+
+def test_search_pubmed_maps_sort_date_to_pub_date():
+    import httpx
+    from src.scholar.academic_search import AcademicSearchClient
+
+    sorts = []
+
+    def handler(req):
+        if "esearch" in req.url.path:
+            sorts.append(req.url.params.get("sort"))
+            return httpx.Response(200, json={"esearchresult": {"idlist": []}})
+        return httpx.Response(200, text="<PubmedArticleSet></PubmedArticleSet>")
+
+    client = AcademicSearchClient()
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        client.search_pubmed("MNAR", max_results=5, date_range=(date(2026, 12, 6), date(2026, 12, 14)),
+                             sort="date", datetype="pdat")
+        client.search_pubmed("MNAR", max_results=5, date_range=(date(2026, 12, 6), date(2026, 12, 14)),
+                             sort="date", datetype="edat")
+        client.search_pubmed("MNAR", max_results=5, date_range=(date(2026, 12, 6), date(2026, 12, 14)),
+                             sort="relevance", datetype="edat")
+    finally:
+        client._client.close()
+    assert sorts == ["pub_date", None, "relevance"]

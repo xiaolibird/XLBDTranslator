@@ -177,6 +177,7 @@ def fetch_journal_papers(
     commentary_pub_types: Optional[Iterable[str]] = None,
     email: str = "",
     index_path: Optional[Path] = None,
+    datetype: str = "edat",
 ) -> List[Dict[str, Any]]:
     """从指定顶刊集合抓取时间窗论文并标注刊群与体裁。"""
     c_types = {str(t).strip().lower() for t in (commentary_pub_types or _DEFAULT_COMMENTARY_TYPES) if t}
@@ -206,6 +207,7 @@ def fetch_journal_papers(
                         max_results=max_per_journal,
                         date_range=date_range,
                         sort="date",
+                        datetype=datetype,
                     )
             except Exception as e:
                 logger.warning("抓取期刊 {} 失败（跳过）: {}".format(jname, e))

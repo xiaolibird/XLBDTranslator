@@ -4,6 +4,7 @@ Scholar Digest 工作流
 完整的论文摘要处理流程
 """
 import json
+import math
 import os
 import hashlib
 import re
@@ -522,7 +523,7 @@ class ScholarWorkflow:
 
             journals = FR.select_journals(cfg, groups=groups)
             source = str(getattr(proc, 'frontier_radar_source', 'pubmed') or 'pubmed')
-            max_per_journal = int(getattr(proc, 'frontier_radar_max_per_journal', 50) or 50)
+            max_per_journal = int(getattr(proc, 'frontier_radar_max_per_journal', 150) or 150)
             exclude_comm = bool(getattr(proc, 'frontier_radar_exclude_commentary', False))
             min_freq = int(getattr(proc, 'frontier_radar_min_freq', 2) or 2)
             email = getattr(proc, 'external_email', '') or ''
@@ -1005,7 +1006,7 @@ class ScholarWorkflow:
             f = float(value)
         except (TypeError, ValueError):
             return None
-        if f != f:  # NaN
+        if not math.isfinite(f):  # NaN / ±inf
             return None
         return max(0.0, min(1.0, f))
 
@@ -1477,6 +1478,11 @@ class ScholarWorkflow:
         if "OVERCLAIM_PRECEDENT" in flags:
             bonus += 0.1
             tags.append("OVERCLAIM")
+        if fd.role in ("CITE_SUPPORT", "CITE_CONTRAST") and fd.decision != "MAYBE":
+            raw_conf = float(fd.confidence) if fd.confidence is not None else 0.5
+            conf = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else 0.5
+            bonus += round(0.08 + 0.10 * conf, 3)
+            tags.append(fd.role)
         if fd.decision == "MAYBE":
             bonus -= 0.1  # MAYBE 排在同类 INCLUDE 之后
             tags.append("MAYBE")

@@ -2,7 +2,8 @@
 """取全文的额外四路（默认关）：见 docs/bugs/2026-09-04-fulltext-routes-too-narrow.md。
 
 全部走假 httpx client，不发网络。核心不变式：
-  1. extra_routes=False（默认）时 resolve_oa_pdf 的调用形状与结果**逐字节不变**；
+  1. extra_routes=False（默认）时除独立于 extra_routes 的 `10.1186/` 官方直链补充外，
+     resolve_oa_pdf 的调用形状与结果**逐字节不变**；
   2. 开启后只有 arXiv/Unpaywall 都没给 pdf_url 才试四路，顺序 arXiv 标题 → EPMC render →
      OpenAlex → S2，候选去重、NCBI PMC 换宿主到 EPMC；
   3. 下载侧对候选逐个试、三闸校验，反爬页（200 + HTML）不得落盘。
@@ -396,3 +397,134 @@ def test_download_pdf_validate_accepts_magic_beyond_first_five_bytes(tmp_path):
     # 默认（不校验）分支仍是严格前 5 字节：历史行为逐字节不变
     c2 = _FakeClient({"x": _Resp(200, content=body)})
     assert CR.download_pdf("https://x/b.pdf", tmp_path / "b.pdf", client=c2) is None
+
+
+def test_bmc_direct_pdf_url_when_unpaywall_misses_or_no_email():
+    doi = "10.1186/s13054-026-06467-y"
+    expect = "https://link.springer.com/content/pdf/10.1186/s13054-026-06467-y.pdf"
+
+    # Unpaywall 标为 OA 但缺 url_for_pdf：直接返回 BMC 官方直链且放进 candidates
+    c = _FakeClient({
+        "unpaywall": _Resp(200, {"is_oa": True, "oa_status": "gold",
+                                 "best_oa_location": {"url": "https://link.springer.com/article/" + doi}}),
+        "api.openalex.org": OPENALEX,
+    })
+    oa = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c, extra_routes=True)
+    assert oa.source == "springer-bmc"
+    assert oa.pdf_url == expect
+    assert oa.candidates == [expect]
+    assert len(c.calls) == 1 and "unpaywall" in c.calls[0]  # 未浪费 extra_routes 额度
+
+    # 无 email 时也直接构造 10.1186/ 官方直链（无需请求 Unpaywall）
+    c2 = _FakeClient()
+    oa2 = F.resolve_oa_pdf(_meta(doi=doi), email="", client=c2, extra_routes=False)
+    assert oa2.source == "springer-bmc"
+    assert oa2.pdf_url == expect
+    assert oa2.candidates == [expect]
+    assert c2.calls == []
+
+
+def test_antibot_unpaywall_url_allows_extra_routes_and_keeps_fallback(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    sd_url = "https://www.sciencedirect.com/science/article/pii/S258891412600016X/pdf"
+    up_sd = _Resp(200, {"is_oa": True, "oa_status": "gold",
+                        "best_oa_location": {"url_for_pdf": sd_url,
+                                             "url": "https://www.sciencedirect.com/science/article/pii/S258891412600016X"}})
+
+    # extra_routes=False：保持原行为，直接返回 Unpaywall 的 ScienceDirect URL
+    c_off = _FakeClient({"unpaywall": up_sd, "api.openalex.org": OPENALEX})
+    oa_off = F.resolve_oa_pdf(_meta(doi="10.1016/j.ceh.2026.12.002"), email="me@x.org",
+                              client=c_off, extra_routes=False)
+    assert oa_off.source == "unpaywall" and oa_off.pdf_url == sd_url
+    assert len(c_off.calls) == 1
+
+    # extra_routes=True：放行额外四路，非反爬候选排前，原 ScienceDirect URL 排末尾兜底
+    c_on = _FakeClient({
+        "unpaywall": up_sd,
+        "api.openalex.org": _Resp(200, {
+            "best_oa_location": {"pdf_url": "https://www.sciencedirect.com/alt/paper.pdf"},
+            "locations": [{"pdf_url": "https://repo.edu/mirror.pdf"}],
+        }),
+        "api.semanticscholar.org": _Resp(200, {"openAccessPdf": {"url": "https://s2.org/copy.pdf"}}),
+    })
+    oa_on = F.resolve_oa_pdf(_meta(doi="10.1016/j.ceh.2026.12.002"), email="me@x.org",
+                             client=c_on, extra_routes=True)
+    assert oa_on.pdf_url == "https://repo.edu/mirror.pdf"
+    assert oa_on.source == "openalex"
+    assert oa_on.candidates == [
+        "https://repo.edu/mirror.pdf",
+        "https://s2.org/copy.pdf",
+        "https://www.sciencedirect.com/alt/paper.pdf",
+        sd_url,
+    ]
+    assert oa_on.extra["routes"] == ["openalex", "s2", "openalex", "unpaywall"]
+    assert oa_on.extra["host_type"] is None
+
+
+def test_bmc_edge_cases_closed_status_unpaywall_down_and_breaker(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert F.bmc_pdf_url("10.1186/") is None
+    assert F.bmc_pdf_url("10.1186/s13054-026-06467-y.pdf") is None
+    assert F.bmc_pdf_url("10.1186/foo/") is None
+    assert F.bmc_pdf_url("10.1186/bad doi") is None
+    assert F.bmc_pdf_url("10.1000/other") is None
+    assert F.bmc_pdf_url("10.1186/S13054-026-1") == "https://link.springer.com/content/pdf/10.1186/S13054-026-1.pdf"
+
+    doi = "10.1186/s13054-026-06467-y"
+    bmc = "https://link.springer.com/content/pdf/{}.pdf".format(doi)
+
+    # 1) Unpaywall 返回明确 closed：不得强行改成 gold
+    c_closed = _FakeClient({"unpaywall": UNPAYWALL_CLOSED})
+    oa_closed = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_closed, extra_routes=True)
+    assert oa_closed.source == "springer-bmc" and oa_closed.oa_status == "closed"
+
+    # 2) Unpaywall 故障（unpaywall_down=True）：保留 routes_suppressed=1
+    c_down = _FakeClient({"unpaywall": _Resp(500)})
+    oa_down = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_down, extra_routes=True)
+    assert oa_down.source == "springer-bmc"
+    assert oa_down.extra.get("routes_suppressed") == 1
+
+    # 3) link.springer.com 熔断且 extra_routes=True：不早返回，继续走额外四路并将 bmc 置后
+    F.HOST_BREAKER.reset()
+    try:
+        for _ in range(F.HOST_BREAKER.failures):
+            F.HOST_BREAKER.record("https://link.springer.com/content/pdf/x.pdf", ok=False)
+        c_brk = _FakeClient({
+            "unpaywall": UNPAYWALL_CLOSED,
+            "api.openalex.org": _Resp(200, {"locations": [{"pdf_url": "https://repo.edu/ok.pdf"}]}),
+        })
+        oa_brk = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_brk, extra_routes=True)
+        assert oa_brk.source == "openalex"
+        assert oa_brk.pdf_url == "https://repo.edu/ok.pdf"
+        assert oa_brk.candidates == ["https://repo.edu/ok.pdf", bmc]
+        assert oa_brk.extra["routes"] == ["openalex", "springer-bmc"]
+        assert oa_brk.oa_status == "green"  # Unpaywall 为 closed 时走 OpenAlex 仓储命中应标 green
+        assert oa_brk.extra.get("routes_suppressed") == 1
+
+        # 4) link.springer.com 熔断且 extra_routes=True 但额外四路全为空 → 仍记 routes_suppressed
+        c_brk_empty = _FakeClient({"unpaywall": UNPAYWALL_CLOSED})
+        oa_brk_empty = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_brk_empty, extra_routes=True)
+        assert oa_brk_empty.source == "springer-bmc"
+        assert oa_brk_empty.extra.get("routes_suppressed", 0) >= 1
+    finally:
+        F.HOST_BREAKER.reset()
+
+    # 5) 非 BMC 反爬 Unpaywall + extra_routes=True 但额外四路全空 → 回落 primary
+    sd_url = "https://www.sciencedirect.com/science/article/pii/S1/pdf"
+    c_sd_empty = _FakeClient({
+        "unpaywall": _Resp(200, {"is_oa": True, "oa_status": "gold",
+                                 "best_oa_location": {"url_for_pdf": sd_url}}),
+    })
+    oa_sd_fb = F.resolve_oa_pdf(_meta(doi="10.1016/j.x.2026.1"), email="me@x.org",
+                                client=c_sd_empty, extra_routes=True)
+    assert oa_sd_fb.source == "unpaywall" and oa_sd_fb.pdf_url == sd_url
+
+    # 6) extra_routes=False + 10.1186/ + 反爬 primary.pdf_url → candidates 保留 [bmc, primary.pdf_url]
+    ab_url = "https://www.sciencedirect.com/bmc_mirror.pdf"
+    c_bmc_off = _FakeClient({
+        "unpaywall": _Resp(200, {"is_oa": True, "oa_status": "gold",
+                                 "best_oa_location": {"url_for_pdf": ab_url}}),
+    })
+    oa_bmc_off = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_bmc_off, extra_routes=False)
+    assert oa_bmc_off.source == "springer-bmc"
+    assert oa_bmc_off.candidates == [bmc, ab_url]

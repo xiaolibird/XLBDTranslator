@@ -212,7 +212,6 @@ class AcademicSearchClient:
             logger.warning("PubMed 检索 max_results={} 非法（须 ≥1），返回空".format(max_results))
             return []
         dt_type = datetype if datetype in ("pdat", "edat", "crdt") else "pdat"
-        sort_param = "relevance" if sort == "relevance" else "date"
         delay = 0.11 if api_key else 0.34
         ids: List[str] = []
         total_count = 0
@@ -223,9 +222,13 @@ class AcademicSearchClient:
                 "term": query,
                 "retmax": min(10000, max_results - len(ids)),
                 "retmode": "json",
-                "sort": sort_param,
                 "tool": self.tool,
             }
+            if sort == "relevance":
+                esearch_params["sort"] = "relevance"
+            elif dt_type == "pdat":
+                esearch_params["sort"] = "pub_date"
+            # dt_type 为 edat/crdt 时省略 sort：NCBI 默认即按 Entrez 入库日降序且零告警
             if retstart:
                 esearch_params["retstart"] = retstart
             if self.email:
@@ -1114,16 +1117,53 @@ def fetch_pubmed_by_id(doi: str = "", pmid: str = "", *, client: httpx.Client,
     return items[0] if items else None
 
 
+_TRUNCATED_ABS_RE = re.compile(r"(?:^\s*(?:…|\.\.\.)|(?:…|\.\.\.)\s*$)")
+
+
+def is_truncated_abstract(abstract: Optional[str]) -> bool:
+    """判断摘要是否缺失或为前置/末尾带省略号（… / ...）的截断片段。"""
+    s = (abstract or "").strip()
+    if not s:
+        return True
+    return bool(_TRUNCATED_ABS_RE.search(s))
+
+
+def fetch_openalex_abstract_by_doi(doi: str, *, client: httpx.Client,
+                                   email: str = "") -> Optional[str]:
+    """按 DOI 查 OpenAlex 还原摘要（abstract_inverted_index）；无结果返回 None。"""
+    d = (doi or "").strip()
+    if not d:
+        return None
+    params: Dict[str, Any] = {"select": "abstract_inverted_index"}
+    if email:
+        params["mailto"] = email
+    resp = _get_retry(
+        client,
+        "https://api.openalex.org/works/doi:{}".format(quote(d, safe="/")),
+        params=params,
+    )
+    if resp.status_code != 200:
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    text = _reconstruct_openalex_abstract(payload.get("abstract_inverted_index")).strip()
+    return text or None
+
+
 def enrich_abstract_from_pubmed(meta, abstract: str, client: httpx.Client,
                                 email: str = "") -> Optional[str]:
-    """缺摘要时去 PubMed 补一份，返回补到的摘要（补不到返回 None）。
+    """缺摘要或摘要截断时去 PubMed 补一份，返回补到的更完整摘要（补不到返回 None）。
 
-    Crossref 极少给摘要、translation-server 又常回 501，临床医学论文因此会出现
-    「既无 OA 全文、又无摘要」的空正文——精读函数拿到空串直接返回 None，那篇论文
-    就完全没有精读内容。而这些论文几乎都被 PubMed 收录且带结构化摘要，补这一路
-    能把「无精读」救回「摘要级精读」。
+    Crossref 极少给摘要、translation-server 又常回 501，Scholar 邮件也常给末尾带 `…` 的
+    截断片段，临床医学论文因此会出现「既无 OA 全文、又无完整摘要」的空/薄正文。
+    而这些论文几乎都被 PubMed 收录且带结构化摘要，补这一路能救回摘要级精读。
     """
-    if (abstract or "").strip():
+    orig = (abstract or "").strip()
+    if not is_truncated_abstract(orig):
         return None
     if not getattr(meta, "doi", None) and not getattr(meta, "pmid", None):
         return None
@@ -1138,7 +1178,33 @@ def enrich_abstract_from_pubmed(meta, abstract: str, client: httpx.Client,
         return None
     if it.get("pmid") and not getattr(meta, "pmid", None):
         meta.pmid = it["pmid"]
-    return (it.get("abstract") or "").strip() or None
+    fetched = (it.get("abstract") or "").strip()
+    if not fetched:
+        return None
+    if orig and (len(fetched) <= len(orig) or is_truncated_abstract(fetched)):
+        return None
+    return fetched
+
+
+def enrich_abstract_from_openalex(meta, abstract: str, client: httpx.Client,
+                                  email: str = "") -> Optional[str]:
+    """PubMed 仍缺摘要或截断时，按 DOI 去 OpenAlex 补一份更完整的摘要。"""
+    orig = (abstract or "").strip()
+    if not is_truncated_abstract(orig):
+        return None
+    doi = (getattr(meta, "doi", None) or "").strip()
+    if not doi:
+        return None
+    try:
+        fetched = fetch_openalex_abstract_by_doi(doi, client=client, email=email)
+    except Exception as e:
+        logger.warning("  ⚠️ OpenAlex 补摘要失败（{}）: {}".format(doi, e))
+        return None
+    if not fetched:
+        return None
+    if orig and (len(fetched) <= len(orig) or is_truncated_abstract(fetched)):
+        return None
+    return fetched
 
 
 def fetch_external_papers(

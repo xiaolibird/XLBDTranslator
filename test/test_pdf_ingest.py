@@ -1158,3 +1158,20 @@ def test_availability_ranking_needs_the_strong_statement_signal():
     text = ("Intro. " * 200) + noise + " " + real + " References"
     got = pi.extract_availability_statements(text, max_items=6)
     assert any("thisPaper/corpus" in g for g in got), got
+
+
+def test_deep_read_chunks_logs_preview_on_bad_json():
+    from loguru import logger as _lg
+
+    class _BadJsonLLM:
+        def call(self, prompt, **kwargs):
+            return "not-json-response\nline2"
+
+    warns = []
+    hid = _lg.add(lambda m: warns.append(str(m)), level="WARNING")
+    try:
+        notes = pi.deep_read_chunks(["chunk body"], _BadJsonLLM(), model=None, max_workers=1)
+    finally:
+        _lg.remove(hid)
+    assert notes == [{"_chunk": 1, "_error": True}]
+    assert any("JSON 解析失败" in w and "not-json-response line2" in w for w in warns)

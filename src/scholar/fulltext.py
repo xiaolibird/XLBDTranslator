@@ -27,7 +27,7 @@ import httpx
 
 from .schema import PaperMetadata
 import dataclasses as _dc
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -120,13 +120,49 @@ class OAResult:
     oa_status: str = "unknown"          # arxiv / gold / green / hybrid / bronze / closed / unknown
     pdf_url: Optional[str] = None        # 直接可下载的 PDF 链接
     landing_url: Optional[str] = None    # OA 落地页（非 PDF 直链时）
-    source: Optional[str] = None         # arxiv / unpaywall / arxiv-title / epmc-render / openalex / s2
+    source: Optional[str] = None         # arxiv / unpaywall / springer-bmc / arxiv-title / epmc-render / openalex / s2
     extra: Dict[str, Any] = field(default_factory=dict)
     candidates: List[str] = field(default_factory=list)
 
     @property
     def is_oa(self) -> bool:
         return bool(self.pdf_url)
+
+
+_ANTIBOT_PDF_HOSTS = frozenset({
+    "sciencedirect.com",
+    "sciencedirectassets.com",
+    "els-cdn.com",
+    "onlinelibrary.wiley.com",
+    "academic.oup.com",
+    "mdpi.com",
+})
+
+
+def bmc_pdf_url(doi: Optional[str]) -> Optional[str]:
+    """构造 BMC / SpringerOpen（10.1186/）官方直链 PDF URL。"""
+    d = (doi or "").strip()
+    if not d or any(ch.isspace() for ch in d):
+        return None
+    low = d.lower()
+    if not low.startswith("10.1186/") or len(d) <= len("10.1186/"):
+        return None
+    if low.endswith(".pdf") or d.endswith("/"):
+        return None
+    return "https://link.springer.com/content/pdf/{}.pdf".format(quote(d, safe="/"))
+
+
+def _is_antibot_pdf_url(url: Optional[str]) -> bool:
+    """判断 URL 是否落在已知对脚本回 403 反爬页的出版商宿主。"""
+    if not url:
+        return False
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _ANTIBOT_PDF_HOSTS)
 
 
 def arxiv_pdf_url(arxiv_id: str) -> str:
@@ -168,8 +204,9 @@ def resolve_oa_pdf(
 
     email 是 Unpaywall 的强制礼貌参数（联系句柄，非密钥）；缺失则跳过 Unpaywall。
 
-    extra_routes=False（默认）时行为与历史版本**逐字节一致**。为 True 时，前两路都没给出
-    pdf_url 才继续试 `extra_route_candidates` 的四路（arXiv 标题检索 → EPMC 渲染版 PDF →
+    extra_routes=False（默认）时除独立于 extra_routes 的 `10.1186/` 官方直链补充外，
+    行为与历史版本**逐字节一致**。为 True 时，若前两路未给出非反爬 pdf_url（或 `10.1186/`
+    直链宿主已熔断）才继续试 `extra_route_candidates` 的四路（arXiv 标题检索 → EPMC 渲染版 PDF →
     OpenAlex → Semantic Scholar），命中则 pdf_url 取第一个、全部候选进 `candidates`，由下载方
     逐个试并做 PDF 三闸校验（反爬页也回 200，见 download_pdf 的 validate）。route_delay 是
     每次额外 API 调用之间的礼貌间隔。设计与边界见 docs/bugs/2026-09-04-fulltext-routes-too-narrow.md。
@@ -213,16 +250,84 @@ def resolve_oa_pdf(
                 logger.warning("  ⚠️ Unpaywall 解析失败（{}）: {}".format(meta.doi, e))
                 primary = OAResult(oa_status="unknown", source="unpaywall")
                 unpaywall_down = True          # 主路没答上 → 下面按抑制记账，绝不判「真没有」
-            if primary.pdf_url or not extra_routes:
-                if unpaywall_down and not primary.pdf_url:
-                    primary.extra = dict(primary.extra or {}, routes_suppressed=1)
+            if primary.pdf_url and not _is_antibot_pdf_url(primary.pdf_url):
                 return primary
+
+        # 2.5) BMC / SpringerOpen 官方直链 PDF（10.1186/）：Unpaywall 常漏给 pdf_url 或给到反爬镜像；
+        # 放进 candidates 让下载端自动走 PDF 三闸校验。宿主未熔断且无反爬 primary 时直接返回，
+        # 不浪费 extra_routes 额度；若宿主已熔断或 primary 带反爬 URL 且 extra_routes=True，
+        # 则保留 bmc_url 进入第 3 步与额外四路合并兜底。
+        bmc_url = bmc_pdf_url(meta.doi)
+        bmc_blocked = bool(bmc_url and HOST_BREAKER.is_blocked("link.springer.com"))
+        bmc_oa_status = (
+            primary.oa_status if (primary is not None and primary.oa_status != "unknown") else "gold"
+        )
+        if bmc_url and (not extra_routes or (not bmc_blocked and not (primary and primary.pdf_url))):
+            extra_bmc = dict(primary.extra or {}) if primary is not None else {}
+            sup_bmc = (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
+            if sup_bmc > 0:
+                extra_bmc["routes_suppressed"] = sup_bmc
+            bmc_cands = [bmc_url]
+            if primary and primary.pdf_url and primary.pdf_url != bmc_url:
+                bmc_cands.append(primary.pdf_url)
+            return OAResult(
+                oa_status=bmc_oa_status,
+                pdf_url=bmc_url,
+                landing_url=(primary.landing_url if primary else None),
+                source="springer-bmc",
+                extra=extra_bmc,
+                candidates=bmc_cands,
+            )
+
+        if primary is not None and not extra_routes:
+            if unpaywall_down and not primary.pdf_url:
+                primary.extra = dict(primary.extra or {}, routes_suppressed=1)
+            return primary
 
         # 3) 额外四路
         if extra_routes and c is not None:
             skipped_before = budget.skipped_routes if budget is not None else 0
             cands = extra_route_candidates(meta, c, email=email, delay=route_delay, budget=budget)
             if cands:
+                if (primary and primary.pdf_url) or bmc_url:
+                    non_ab = [(s, u) for s, u in cands if not _is_antibot_pdf_url(u)]
+                    ab = [(s, u) for s, u in cands if _is_antibot_pdf_url(u)]
+                    ordered: List[Tuple[str, str]] = []
+                    seen_u = set()
+
+                    def _add(pair: Tuple[str, str]) -> None:
+                        if pair[1] and pair[1] not in seen_u:
+                            seen_u.add(pair[1])
+                            ordered.append(pair)
+
+                    if bmc_url and not bmc_blocked:
+                        _add(("springer-bmc", bmc_url))
+                    for item in non_ab:
+                        _add(item)
+                    if bmc_url and bmc_blocked:
+                        _add(("springer-bmc", bmc_url))
+                    for item in ab:
+                        _add(item)
+                    if primary and primary.pdf_url:
+                        _add((primary.source or "unpaywall", primary.pdf_url))
+                    base_extra = dict(primary.extra or {}) if primary is not None else {}
+                    base_extra["routes"] = [s for s, _ in ordered]
+                    sup_merged = (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
+                    if sup_merged > 0:
+                        base_extra["routes_suppressed"] = sup_merged
+                    res_status = (
+                        primary.oa_status
+                        if (primary and primary.oa_status not in ("closed", "unknown"))
+                        else ("green" if ordered[0][0] != "springer-bmc" else bmc_oa_status)
+                    )
+                    return OAResult(
+                        oa_status=res_status,
+                        pdf_url=ordered[0][1],
+                        landing_url=(primary.landing_url if primary else None),
+                        source=ordered[0][0],
+                        extra=base_extra,
+                        candidates=[u for _, u in ordered],
+                    )
                 src, url = cands[0]
                 return OAResult(oa_status=(primary.oa_status if primary and primary.oa_status
                                            not in ("closed", "unknown") else "green"),
@@ -239,7 +344,22 @@ def resolve_oa_pdf(
                 sup = (budget.skipped_routes - skipped_before) + (1 if budget.exhausted else 0)
             # 主路 Unpaywall 没答上，本身就算一次抑制——四路健康但确实没有 OA 时，
             # sup 会是 0，若不加这一笔，「Unpaywall 挂了」就被记成确定性的「真没有」。
-            sup += 1 if unpaywall_down else 0
+            sup += (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
+            if bmc_url:
+                extra_bmc = dict(primary.extra or {}) if primary is not None else {}
+                if sup > 0:
+                    extra_bmc["routes_suppressed"] = sup
+                urls = [bmc_url]
+                if primary and primary.pdf_url and primary.pdf_url not in urls:
+                    urls.append(primary.pdf_url)
+                return OAResult(
+                    oa_status=bmc_oa_status,
+                    pdf_url=bmc_url,
+                    landing_url=(primary.landing_url if primary else None),
+                    source="springer-bmc",
+                    extra=extra_bmc,
+                    candidates=urls,
+                )
             if sup > 0:
                 if primary is None:
                     primary = OAResult(oa_status="unknown", source=None)

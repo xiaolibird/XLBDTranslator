@@ -590,6 +590,8 @@ def deep_read_chunks(chunks: List[str], llm, model: Optional[str],
             data["_chunk"] = i
             logger.info("  📖 通读块 {}/{} ✓".format(i, total))
             return data
+        preview = (resp or "").strip().replace("\n", " ")[:160]
+        logger.warning("  ⚠️ 通读块 {}/{} JSON 解析失败（前 160 字: {!r}）".format(i, total, preview))
         return {"_chunk": i, "_error": True}
 
     results: Dict[int, Dict[str, Any]] = {}

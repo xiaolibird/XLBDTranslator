@@ -166,7 +166,7 @@ class ProcessingSettings(BaseModel):
         description="前沿雷达检索数据源（pubmed 或 openalex）"
     )
     frontier_radar_max_per_journal: int = Field(
-        50,
+        150,
         description="前沿雷达单刊最多抓取篇数"
     )
     frontier_radar_exclude_commentary: bool = Field(

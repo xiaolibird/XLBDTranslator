@@ -80,7 +80,12 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
     """
     from .crossref import enrich_metadata, enrich_metadata_by_doi
     from .doi_from_url import doi_from_url
-    from .academic_search import enrich_from_arxiv, enrich_abstract_from_pubmed
+    from .academic_search import (
+        enrich_from_arxiv,
+        enrich_abstract_from_pubmed,
+        enrich_abstract_from_openalex,
+        is_truncated_abstract,
+    )
     from .fulltext import ipv4_client
     from .translation_server import resolve_batch
 
@@ -91,7 +96,7 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
     if not seg_list:
         return 0, 0, 0
     oa_exhausted = threading.Event()
-    oa_counts = {"hit": 0, "unanswered": 0, "url_doi": 0, "cr_doi": 0, "cr_title": 0}
+    oa_counts = {"hit": 0, "unanswered": 0, "url_doi": 0, "cr_doi": 0, "cr_title": 0, "oa_abs": 0}
     oa_lock = threading.Lock()
 
     def _enrich_batch(batch) -> Tuple[int, int, int]:
@@ -155,16 +160,31 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
                             oa_counts["hit"] += 1
                         elif got is None and oa_exhausted.is_set():
                             oa_counts["unanswered"] += 1
-                # 无摘要的论文若拿不到 OA 全文，精读会因空正文整篇落空——先去 PubMed 补一份
-                if not (seg.original_abstract or "").strip():
+                # 无摘要或摘要截断（如前置/末尾带 `…`）的论文若拿不到 OA 全文，精读会空转/过薄——先去 PubMed 再试 OpenAlex 补全
+                if is_truncated_abstract(seg.original_abstract):
+                    was_nonempty_trunc = bool((seg.original_abstract or "").strip())
                     try:
                         abs_ = enrich_abstract_from_pubmed(
                             seg.metadata, seg.original_abstract, client=xc, email=email)
                         if abs_:
                             seg.original_abstract = abs_
+                            if was_nonempty_trunc and seg.translated_abstract:
+                                seg.translated_abstract = None
                             pm += 1
                     except Exception as e:
                         logger.debug("PubMed 补摘要失败 [{}]: {}", seg.paper_id, e)
+                    if is_truncated_abstract(seg.original_abstract) and seg.metadata.doi and not oa_exhausted.is_set():
+                        try:
+                            abs_ = enrich_abstract_from_openalex(
+                                seg.metadata, seg.original_abstract, client=xc, email=email)
+                            if abs_:
+                                seg.original_abstract = abs_
+                                if was_nonempty_trunc and seg.translated_abstract:
+                                    seg.translated_abstract = None
+                                with oa_lock:
+                                    oa_counts["oa_abs"] += 1
+                        except Exception as e:
+                            logger.debug("OpenAlex 补摘要失败 [{}]: {}", seg.paper_id, e)
         return cr, ax, pm
 
     workers = min(max_workers, len(seg_list))
@@ -180,7 +200,9 @@ def enrich_segments(segs: Sequence[PaperSegment], email: str,
             cr, oa_counts["cr_doi"], oa_counts["cr_title"],
             "；URL 直取 DOI {} 篇".format(oa_counts["url_doi"]) if oa_counts["url_doi"] else ""))
     if pm:
-        logger.info("  PubMed 补摘要：{} 篇（原本无摘要，避免精读空转）".format(pm))
+        logger.info("  PubMed 补/扩摘要：{} 篇（避免空/截断摘要）".format(pm))
+    if oa_counts["oa_abs"]:
+        logger.info("  OpenAlex 补/扩摘要：{} 篇（PubMed 未覆盖或仍截断）".format(oa_counts["oa_abs"]))
     if openalex_title and (oa_counts["hit"] or oa_counts["unanswered"]):
         logger.info("  OpenAlex 按标题补全：命中 {} 篇{}".format(
             oa_counts["hit"],
@@ -700,6 +722,7 @@ def run_ingest(segs: Sequence[PaperSegment], settings: ScholarSettings, label: s
         # 更关键的是不让上一批高分论文再次占满名额——合并重跑的诉求本来就是给新论文补精读
         pending = [s for s in segs if s.close_reading is None]
         llm_client = LLMClient(settings.llm)
+        cr_diag = {}
         try:
             done = close_read_segments(
                 pending, proc.research_interests, llm_client,
@@ -713,9 +736,18 @@ def run_ingest(segs: Sequence[PaperSegment], settings: ScholarSettings, label: s
                 extra_routes=getattr(proc, "fulltext_extra_routes", False),
                 route_delay=getattr(proc, "fulltext_route_delay", 0.0),
                 extra_max_per_batch=getattr(proc, "fulltext_extra_max_per_batch", 80),
-                host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3))
+                host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3),
+                diag=cr_diag)
         finally:
             llm_client.close()
+        fallbacks = [
+            (pid[:8], d.get("deep_fallback_reason"))
+            for pid, d in cr_diag.items()
+            if isinstance(d, dict) and d.get("deep_fallback_reason")
+        ]
+        if fallbacks:
+            summary = "；".join("{}({})".format(pid, reason) for pid, reason in fallbacks)
+            logger.warning("  ⚠️ 分块深读回退单跳 {} 篇：{}".format(len(fallbacks), summary))
         if top_n > 0 and pending and done == 0:
             # 0/N 成功几乎只出现在 claude-agent 限流/欠费这类通路级故障；照常写盘会让
             # 降级札记被索引 seen 去重永久固化（周度没有 --force 入口）。宁可本批不写：

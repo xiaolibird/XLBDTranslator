@@ -735,10 +735,10 @@ def deep_close_read(seg: PaperSegment, body_text: str, research_interests: str,
         return None
     chunk_metas: List[Any] = []
     notes = deep_read_chunks(chunks, llm, model, max_workers=4, meta_out=chunk_metas)
+    n_ok = sum(1 for n in notes if not n.get("_error"))
     if diag is not None:
         # 块级的额度/鉴权终局由 deep_read_chunks 标 `_api_error`（限流走同一条 except）；
         # 全部块都挂且带该标记 = 模型侧不可用，不是「这篇没正文」。
-        n_ok = sum(1 for n in notes if not n.get("_error"))
         if n_ok == 0 and any(n.get("_api_error") for n in notes):
             diag["llm_unavailable"] = True
             diag.setdefault("llm_error", "分块通读全部失败且为额度/鉴权/限流类错误")
@@ -749,10 +749,17 @@ def deep_close_read(seg: PaperSegment, body_text: str, research_interests: str,
     cr, _one_line, _api_err = synthesize_deep_read(notes, llm, model, research_interests,
                                                    budget_info=_binfo)
     if cr is None:
-        # 全块失败或汇总失败：交回调用方走单跳，保证最差不比现状差
-        if diag is not None and _api_err:
-            diag["llm_unavailable"] = True
-            diag.setdefault("llm_error", "汇总步遇额度/鉴权类终局")
+        # 全块失败或汇总失败：留痕后交回调用方走单跳，保证最差不比现状差
+        err_detail = _binfo.get("synth_error") or ("全部块失败" if n_ok == 0 else "汇总返回空")
+        logger.warning("  ⚠️ 分块深读失败，回退单跳({} | 块成功 {}/{}): {}".format(
+            seg.paper_id[:8], n_ok, len(chunks), err_detail))
+        if diag is not None:
+            diag["deep_fallback_reason"] = err_detail
+            diag["deep_chunks_ok"] = n_ok
+            diag["deep_chunks_total"] = len(chunks)
+            if _api_err:
+                diag["llm_unavailable"] = True
+                diag.setdefault("llm_error", "汇总步遇额度/鉴权类终局")
         return None
     # synthesize_deep_read 是给 manual 链路写的，它把 source 写死 'manual-pdf'、
     # 并**无条件**置 from_full_text=True。两项都必须由 auto 侧覆写回真实值：
@@ -862,69 +869,83 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
                        max_chunks: int = 12, *, extra_routes: bool = False,
                        route_delay: float = 0.0, route_budget=None,
                        tail_max_chars: int = 0, tail_max_chunks: int = 4,
+                       fulltext_mode: str = "auto",
                        diag: Optional[dict] = None) -> Optional[CloseReading]:
     """端到端精读一篇：解析 OA → 下 PDF → 抽全文 → 精读；无全文则用摘要降级。
 
     oa 非空时复用预解析结果（close_read_segments 择优时已解析，避免重复网络请求）。
     deep=True 时走分块深读（预算放宽到 max_chars），失败回落单跳；默认值即现行行为。
+    fulltext_mode："auto"（默认，PDF/EPMC 失败降级摘要）、"only"（取不到全文即记
+    diag["fulltext_unavailable"]=True 并返回 None，供 top-N 向后顺延）、"skip"（跳过
+    全文下载直接走摘要降级）。
     extra_routes/route_delay 透传给 resolve_oa_pdf（额外四路，默认关，见 settings.fulltext_extra_routes）。
     diag：可选出参，透传给 close_read / deep_close_read 记「这次为什么没产出」，
     并额外记 `from_full_text`（拿没拿到全文）——账本据此区分「全文到手但模型挂了」与「真抓不到全文」。
     """
     from .paths import repo_path
     scratch_dir = repo_path(scratch_dir or "output/scholar_pdfs")  # 锚定仓库根，防 cwd 漂移双树缓存
-    if oa is None:
-        # 额外通道参数只在开关打开时才传：默认路径的调用形状与历史逐字节一致
-        #（既有测试与调用方的 resolve_oa_pdf 桩不认这两个关键字）。
-        oa = resolve_oa_pdf(seg.metadata, email=email,
-                            **_route_kwargs(extra_routes, route_delay, route_budget))
     full_text, from_full, source = "", False, None
     raw_chars: Optional[int] = None
     pdf_ex: Optional[PdfText] = None            # PDF 路径才有页级量尺（削页 / 尾段）
     # 预算必须对 PDF 与 EPMC 两条全文来源同时生效：只放宽 PDF 那条的话，
     # EPMC 正文仍被钉死在 40k，对现存的 europepmc 条目是净回退。
     eff_max_chars = max_chars if (deep and max_chars) else AUTO_MAX_CHARS
-    if oa and oa.pdf_url:
-        dest = scratch_dir / "{}.pdf".format(seg.paper_id[:16])
-        # 额外通道给的是**候选列表**（含 pdf_url 自己），逐个试到一个过校验为止；
-        # 主链路（arXiv/Unpaywall）candidates 为空 → 只试 pdf_url、不加校验，行为不变。
-        cands = getattr(oa, "candidates", None) or []     # 旧式 OA 桩对象没有这个字段
-        urls = list(cands) if cands else [oa.pdf_url]
-        validate = bool(cands)
-        pdf = None
-        for u in urls:
-            pdf = download_pdf(u, dest, validate=True) if validate else download_pdf(u, dest)
+    if fulltext_mode != "skip":
+        if oa is None:
+            # 额外通道参数只在开关打开时才传：默认路径的调用形状与历史逐字节一致
+            #（既有测试与调用方的 resolve_oa_pdf 桩不认这两个关键字）。
+            oa = resolve_oa_pdf(seg.metadata, email=email,
+                                **_route_kwargs(extra_routes, route_delay, route_budget))
+        if oa and oa.pdf_url:
+            dest = scratch_dir / "{}.pdf".format(seg.paper_id[:16])
+            # 额外通道给的是**候选列表**（含 pdf_url 自己），逐个试到一个过校验为止；
+            # 主链路（arXiv/Unpaywall）candidates 为空 → 只试 pdf_url、不加校验，行为不变。
+            cands = getattr(oa, "candidates", None) or []     # 旧式 OA 桩对象没有这个字段
+            urls = list(cands) if cands else [oa.pdf_url]
+            validate = bool(cands)
+            pdf = None
+            for u in urls:
+                pdf = download_pdf(u, dest, validate=True) if validate else download_pdf(u, dest)
+                if pdf:
+                    if u != oa.pdf_url:
+                        logger.info("  额外通道候选命中：{}".format(u[:80]))
+                    break
             if pdf:
-                if u != oa.pdf_url:
-                    logger.info("  额外通道候选命中：{}".format(u[:80]))
-                break
-        if pdf:
-            pdf_ex = _pdf_text_ex(pdf, max_chars=eff_max_chars, page_max_chars=AUTO_PAGE_MAX_CHARS)
-            full_text = pdf_ex.text
-            if full_text.strip():
-                from_full, source, raw_chars = True, oa.source, pdf_ex.raw_chars
+                pdf_ex = _pdf_text_ex(pdf, max_chars=eff_max_chars, page_max_chars=AUTO_PAGE_MAX_CHARS)
+                full_text = pdf_ex.text
+                if full_text.strip():
+                    from_full, source, raw_chars = True, oa.source, pdf_ex.raw_chars
+                else:
+                    pdf_ex = None
+        if not from_full:
+            # PDF 拿不到不等于没有全文：Elsevier/Cell、MDPI、OUP 对机器人下 PDF 回 403，
+            # 但同一篇的 OA 全文在 Europe PMC 有干净 XML。降级成摘要前先走这条。
+            # return_stats=True 时被调方在所有出口（含 return None 那几条）一律返回 2-元组，
+            # 解包才安全——这行对每一篇拿不到 PDF 的论文都会执行，绝大多数走的正是失败出口。
+            _res = europepmc_fulltext(doi=seg.metadata.doi, pmid=seg.metadata.pmid,
+                                      max_chars=eff_max_chars, return_stats=True, return_tail=True)
+            # 向后兼容：既有测试替身返回 2-元组 (text, raw) 甚至裸 None；真实实现返回 3-元组 (text, raw, tail)
+            if isinstance(_res, tuple):
+                epmc, epmc_raw, epmc_tail = (tuple(_res) + (0, ""))[:3]
             else:
-                pdf_ex = None
+                epmc, epmc_raw, epmc_tail = _res, 0, ""
+            if epmc and epmc.strip():
+                full_text, from_full, source, raw_chars = epmc, True, "europepmc", epmc_raw
+                # EPMC 正文没有「页」，但总上限之外的余量同样能走两轮读的第二轮——否则
+                # 「by_total_cap ⇒ 两轮读能救」这句话对 EPMC 来源不成立（第 1 轮审计 R1-1.1）。
+                pdf_ex = PdfText(text=epmc, raw_chars=int(epmc_raw or 0), page_dropped=0, tail=epmc_tail or "")
+    if not from_full and fulltext_mode == "only":
+        if diag is not None:
+            diag["from_full_text"] = False
+            diag["source"] = None
+            diag["fulltext_unavailable"] = True
+            sup = ((getattr(oa, "extra", None) or {}).get("routes_suppressed") if oa is not None else None)
+            if sup:
+                diag["routes_suppressed"] = sup
+        return None
     if not from_full:
-        # PDF 拿不到不等于没有全文：Elsevier/Cell、MDPI、OUP 对机器人下 PDF 回 403，
-        # 但同一篇的 OA 全文在 Europe PMC 有干净 XML。降级成摘要前先走这条。
-        # return_stats=True 时被调方在所有出口（含 return None 那几条）一律返回 2-元组，
-        # 解包才安全——这行对每一篇拿不到 PDF 的论文都会执行，绝大多数走的正是失败出口。
-        _res = europepmc_fulltext(doi=seg.metadata.doi, pmid=seg.metadata.pmid,
-                                  max_chars=eff_max_chars, return_stats=True, return_tail=True)
-        # 向后兼容：既有测试替身返回 2-元组 (text, raw) 甚至裸 None；真实实现返回 3-元组 (text, raw, tail)
-        if isinstance(_res, tuple):
-            epmc, epmc_raw, epmc_tail = (tuple(_res) + (0, ""))[:3]
-        else:
-            epmc, epmc_raw, epmc_tail = _res, 0, ""
-        if epmc and epmc.strip():
-            full_text, from_full, source, raw_chars = epmc, True, "europepmc", epmc_raw
-            # EPMC 正文没有「页」，但总上限之外的余量同样能走两轮读的第二轮——否则
-            # 「by_total_cap ⇒ 两轮读能救」这句话对 EPMC 来源不成立（第 1 轮审计 R1-1.1）。
-            pdf_ex = PdfText(text=epmc, raw_chars=int(epmc_raw or 0), page_dropped=0, tail=epmc_tail or "")
-    if not from_full:
-        # 降级：用摘要。摘要本身就是全部可得文本，不存在截断
-        full_text = seg.translated_abstract or seg.original_abstract or ""
+        # 降级：优先英文原摘要（避免读入短中文译文），缺失时回退译文。
+        full_text = seg.original_abstract or seg.translated_abstract or ""
         source = "abstract"
         raw_chars = len(full_text)
     # 数字回查的对照源与喂读正文分开算：全文路径两者是同一份英文正文；摘要降级路径
@@ -972,17 +993,17 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
                     verify_text = full_text + "\n" + fed
             verify_citable_numbers(cr, verify_text, seg.paper_id[:8])
             return cr
-    single_text = (
-        full_text[:AUTO_MAX_CHARS]
-        if from_full and len(full_text) > AUTO_MAX_CHARS
-        else full_text
-    )
+    single_truncated_by_auto = bool(from_full and len(full_text) > AUTO_MAX_CHARS)
+    single_text = full_text[:AUTO_MAX_CHARS] if single_truncated_by_auto else full_text
     single_verify = single_text if from_full else verify_text
     cr = close_read(seg, single_text, research_interests, llm, model=model,
                     from_full_text=from_full, source=source, raw_chars=raw_chars, diag=diag)
     if cr is not None:
         if from_full:
             _set_truncation_causes(cr, pdf_ex)
+            if single_truncated_by_auto:
+                cr.truncated = True
+                cr.truncated_by_total_cap = True
         # 数字回查压在唯一出口上：deep 与单跳两条路径的精读都过同一道闸
         verify_citable_numbers(cr, single_verify, seg.paper_id[:8])
     return cr
@@ -1053,64 +1074,130 @@ def close_read_segments(segments, research_interests: str, llm, top_n: int = 5,
                     pass
         has_ft = sorted(has_ft, key=lambda s: s.priority_score, reverse=True)
         no_ft = [s for s in cand if id(s) not in has_ft_ids]
-        chosen = (has_ft[:n] + no_ft)[:n]  # 先全文可得（已按优先级），不足补高优先级降级
-        chosen = sorted(chosen, key=lambda s: s.priority_score, reverse=True)
-        logger.info("  精读择优：候选 {} 篇，其中全文可得 {} 篇 → 选 {} 篇".format(
-            len(cand), len(has_ft), len(chosen)))
+        logger.info("  精读择优：候选 {} 篇，其中预解析全文可得 {} 篇 → 目标 {} 篇（失败自动顺延）".format(
+            len(cand), len(has_ft), n))
     else:
-        chosen = ranked[:n]
+        has_ft = []
+        no_ft = []
 
-    done = ft = 0
-    for seg in chosen:
+    def _record_result(seg, cr):
+        nonlocal done, ft
+        seg.close_reading = cr
+        done += 1
+        if cr.from_full_text:
+            ft += 1
+        # 分篇级薄输出告警：整批 done/N 只能发现「全挂」，发现不了「都成功但每篇都很薄」。
+        # 8 条取自 manual 精读样本的下界（可取证句子数远高于此），低于它基本等于没读进去。
+        # 只告警不抛：整批 0/N 的 RuntimeError 语义（ingest.py）不能因为薄输出而更容易触发。
+        n_tagged = sum(1 for sec in cr.sections for st in sec.sentences if st.tag)
+        if n_tagged < 8 or cr.truncated:
+            # 截断分两种成因，后果完全不同（见 docs/bugs/2026-09-04-truncated-flag-conflates-two-causes.md）：
+            #   总上限截尾（body_chars 恰好等于 eff_max_chars）—— 丢的是正文**尾部**，抬上限有用；
+            #   单页上限削页（body_chars 小于上限）—— 丢的是某张病态长页的后半，抬总上限**完全无用**。
+            # 成因由抽取环节直接记在 CloseReading 上（truncated_by_total_cap / truncated_by_page_cap），
+            # 日志里说清这一条，就够挡住「按覆盖率排序挑最该重跑的几篇」那类误判。
+            cause = ""
+            if cr.truncated:
+                # 2026-09-05 起成因由抽取环节直接记在 CloseReading 上（可同时为真），不再从
+                # body_chars 与上限的相等关系倒推——那种倒推在「页削 + 总截同时发生」时只说得出一半。
+                parts_c = []
+                if cr.truncated_by_total_cap:
+                    parts_c.append("总上限截尾" + ("，尾段已另起一轮读 {} 字符".format(cr.tail_chars)
+                                                 if cr.tail_chars else "，抬 closeread_tail_max_chars 有用"))
+                if cr.truncated_by_page_cap:
+                    parts_c.append("单页上限削页（抬总上限无用）")
+                if not parts_c:
+                    parts_c.append("成因未知：老量尺")
+                cause = "（已截断·" + "；".join(parts_c) + "）"
+            logger.warning(
+                "  ⚠️ 精读偏薄({}): 可取证句 {} 条，正文 {}/{} 字符{}".format(
+                    seg.paper_id[:8], n_tagged, cr.body_chars, cr.body_chars_raw, cause))
+
+    def _run_one(seg, *, fulltext_mode: str = "auto"):
+        sub = {}
+        if diag is not None:
+            diag[seg.paper_id] = sub
         try:
-            sub = {} if diag is not None else None
-            if sub is not None:
-                diag[seg.paper_id] = sub
             cr = close_read_segment(seg, research_interests, llm, email=email,
                                     model=model, scratch_dir=scratch_dir,
                                     oa=oa_map.get(id(seg)), deep=deep,
                                     max_chars=max_chars, max_chunks=max_chunks,
                                     tail_max_chars=tail_max_chars, tail_max_chunks=tail_max_chunks,
+                                    fulltext_mode=fulltext_mode,
                                     diag=sub,
                                     **({"route_budget": budget} if budget is not None else {}),
                                     **_route_kwargs(extra_routes, route_delay))
         except Exception as e:
             logger.warning("  ⚠️ 精读失败({}): {}".format(seg.paper_id[:8], e))
-            if diag is not None:
-                diag.setdefault(seg.paper_id, {}).update(
-                    llm_error="{}: {}".format(type(e).__name__, str(e)[:200]),
-                    llm_unavailable=is_llm_unavailable(e))
-            cr = None
-        if cr:
-            seg.close_reading = cr
-            done += 1
-            if cr.from_full_text:
-                ft += 1
-            # 分篇级薄输出告警：整批 done/N 只能发现「全挂」，发现不了「都成功但每篇都很薄」。
-            # 8 条取自 manual 精读样本的下界（可取证句子数远高于此），低于它基本等于没读进去。
-            # 只告警不抛：整批 0/N 的 RuntimeError 语义（ingest.py）不能因为薄输出而更容易触发。
-            n_tagged = sum(1 for sec in cr.sections for st in sec.sentences if st.tag)
-            if n_tagged < 8 or cr.truncated:
-                # 截断分两种成因，后果完全不同（见 docs/bugs/2026-09-04-truncated-flag-conflates-two-causes.md）：
-                #   总上限截尾（body_chars 恰好等于 eff_max_chars）—— 丢的是正文**尾部**，抬上限有用；
-                #   单页上限削页（body_chars 小于上限）—— 丢的是某张病态长页的后半，抬总上限**完全无用**。
-                # 成因由抽取环节直接记在 CloseReading 上（truncated_by_total_cap / truncated_by_page_cap），
-                # 日志里说清这一条，就够挡住「按覆盖率排序挑最该重跑的几篇」那类误判。
-                cause = ""
-                if cr.truncated:
-                    # 2026-09-05 起成因由抽取环节直接记在 CloseReading 上（可同时为真），不再从
-                    # body_chars 与上限的相等关系倒推——那种倒推在「页削 + 总截同时发生」时只说得出一半。
-                    parts_c = []
-                    if cr.truncated_by_total_cap:
-                        parts_c.append("总上限截尾" + ("，尾段已另起一轮读 {} 字符".format(cr.tail_chars)
-                                                     if cr.tail_chars else "，抬 closeread_tail_max_chars 有用"))
-                    if cr.truncated_by_page_cap:
-                        parts_c.append("单页上限削页（抬总上限无用）")
-                    if not parts_c:
-                        parts_c.append("成因未知：老量尺")
-                    cause = "（已截断·" + "；".join(parts_c) + "）"
-                logger.warning(
-                    "  ⚠️ 精读偏薄({}): 可取证句 {} 条，正文 {}/{} 字符{}".format(
-                        seg.paper_id[:8], n_tagged, cr.body_chars, cr.body_chars_raw, cause))
+            sub.update(
+                llm_error="{}: {}".format(type(e).__name__, str(e)[:200]),
+                llm_unavailable=is_llm_unavailable(e))
+            return None, sub
+        return cr, sub
+
+    done = ft = 0
+    if prefer_full_text and 0 < n < len(ranked):
+        llm_failed = 0
+        llm_dead = False
+        failed_ft = []
+        failed_ft_ids = set()
+        deferred_abstract = {}
+        # 阶段 1：按优先级尝试预解析命中全文的候选，实下失败（403/500/XML 超时）向后顺延
+        for seg in has_ft:
+            if done + llm_failed >= n:
+                break
+            cr, sub = _run_one(seg, fulltext_mode="only")
+            if cr is not None:
+                if cr.from_full_text:
+                    _record_result(seg, cr)
+                else:
+                    # 兼容忽略 fulltext_mode 的测试替身：先挂起，等全文候选试完仍不足 n 再采用
+                    deferred_abstract[id(seg)] = cr
+                    failed_ft.append(seg)
+                    failed_ft_ids.add(id(seg))
+            elif (
+                sub.get("fulltext_unavailable")
+                and not sub.get("llm_unavailable")
+                and not sub.get("llm_error")
+                and not sub.get("from_full_text")
+            ):
+                logger.info("  精读顺延({})：预解析命中但实取全文失败，让位给后续候选".format(seg.paper_id[:8]))
+                failed_ft.append(seg)
+                failed_ft_ids.add(id(seg))
+            else:
+                llm_failed += 1
+                if sub.get("llm_unavailable"):
+                    llm_dead = True
+                    break
+        # 阶段 2：真全文不足 n 篇且模型未报额度/鉴权/限流终局时，按优先级用摘要降级补齐
+        remaining = n - (done + llm_failed)
+        if remaining > 0 and not llm_dead:
+            fallback_pool = sorted(
+                failed_ft + no_ft,
+                key=lambda s: s.priority_score,
+                reverse=True,
+            )[:remaining]
+            for seg in fallback_pool:
+                if id(seg) in deferred_abstract:
+                    _record_result(seg, deferred_abstract[id(seg)])
+                    continue
+                is_failed_ft = id(seg) in failed_ft_ids
+                mode = "skip" if is_failed_ft else "auto"
+                cr, sub = _run_one(seg, fulltext_mode=mode)
+                if is_failed_ft:
+                    sub["fulltext_unavailable"] = True
+                if cr is not None:
+                    _record_result(seg, cr)
+                elif sub.get("llm_unavailable"):
+                    break
+        logger.info("  全文精读 {}/{} 篇（其中真全文 {}，top-{}，全文失败顺延 {}）".format(
+            done, n, ft, top_n, len(failed_ft)))
+        return done
+
+    chosen = ranked[:n]
+    for seg in chosen:
+        cr, _sub = _run_one(seg, fulltext_mode="auto")
+        if cr is not None:
+            _record_result(seg, cr)
     logger.info("  全文精读 {}/{} 篇（其中真全文 {}，top-{}）".format(done, len(chosen), ft, top_n))
     return done

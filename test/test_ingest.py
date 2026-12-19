@@ -698,6 +698,7 @@ def _mute_enrichers(monkeypatch):
                         lambda meta, email="", client=None: "unavailable")
     monkeypatch.setattr(AS, "enrich_from_arxiv", lambda meta, client=None: False)
     monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: None)
+    monkeypatch.setattr(AS, "enrich_abstract_from_openalex", lambda *a, **k: None)
 
 
 def _ts_env(monkeypatch, *, available, resolver):
@@ -889,6 +890,7 @@ def _enrich_mocks(monkeypatch):
     monkeypatch.setattr(FT, "ipv4_client", lambda **k: contextlib.nullcontext())
     monkeypatch.setattr(TS, "resolve_batch", lambda *a, **k: {})
     monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: None)
+    monkeypatch.setattr(AS, "enrich_abstract_from_openalex", lambda *a, **k: None)
     monkeypatch.setattr(AS, "enrich_from_arxiv", lambda *a, **k: False)
 
     def _by_doi(meta, email="", client=None):
@@ -986,3 +988,66 @@ def test_enrich_existing_doi_mismatch_not_cleared(_enrich_mocks):
     seg = _enrich_seg(7, doi="10.9999/preexisting")
     ING.enrich_segments([seg], "x@y.z", ts_url="")
     assert seg.metadata.doi == "10.9999/preexisting"
+
+
+def test_enrich_segments_falls_back_to_openalex_and_avoids_double_count(_enrich_mocks, monkeypatch):
+    from loguru import logger as _lg
+    from src.scholar import academic_search as AS
+
+    monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: "Still truncated…")
+    monkeypatch.setattr(AS, "enrich_abstract_from_openalex",
+                        lambda *a, **k: "Complete abstract from OpenAlex covering all methods and results.")
+    seg = _enrich_seg(8, doi="10.1016/j.ceh.2026.12.002")
+    seg.original_abstract = "Short…"
+    seg.translated_abstract = "旧截断中文摘要"
+    infos = []
+    hid = _lg.add(lambda m: infos.append(str(m)), level="INFO")
+    try:
+        ING.enrich_segments([seg], "x@y.z", ts_url="")
+    finally:
+        _lg.remove(hid)
+    assert any("PubMed 补/扩摘要：1 篇" in ln for ln in infos)
+    assert any("OpenAlex 补/扩摘要：1 篇" in ln for ln in infos)
+    assert seg.original_abstract == "Complete abstract from OpenAlex covering all methods and results."
+    assert seg.translated_abstract is None  # 旧截断译文已清空，避免 notes.py 渲染过时摘要
+
+    # PubMed 已返回完整摘要时不得再调 OpenAlex，并同样清空旧截断译文
+    monkeypatch.setattr(AS, "enrich_abstract_from_pubmed", lambda *a, **k: "Complete PubMed abstract.")
+    monkeypatch.setattr(AS, "enrich_abstract_from_openalex",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call OpenAlex")))
+    seg2 = _enrich_seg(9, doi="10.1186/s13054-026-06467-y")
+    seg2.original_abstract = "Short…"
+    seg2.translated_abstract = "旧译文"
+    ING.enrich_segments([seg2], "x@y.z", ts_url="")
+    assert seg2.original_abstract == "Complete PubMed abstract."
+    assert seg2.translated_abstract is None
+
+
+def test_run_ingest_logs_deep_fallback_reason_summary(tmp_path, monkeypatch):
+    from loguru import logger as _lg
+    import src.scholar.closereading as closereading
+    import src.scholar.llm_client as llm_client
+    import src.scholar.notes as notes
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(ING, "enrich_segments", lambda segs, email, ts, **k: (0, 0, 0))
+    monkeypatch.setattr(ING, "resolve_citekeys", lambda segs, base: {s.paper_id: None for s in segs})
+
+    def _fake_crs(segments, *a, diag=None, **k):
+        assert isinstance(diag, dict)
+        diag[segments[0].paper_id] = {"deep_fallback_reason": "汇总超时"}
+        return 1
+
+    monkeypatch.setattr(closereading, "close_read_segments", _fake_crs)
+    monkeypatch.setattr(llm_client, "LLMClient", lambda cfg: type("M", (), {"close": lambda self: None})())
+    monkeypatch.setattr(notes, "write_notes", lambda *a, **k: {"note_path": str(tmp_path / "n.md"), "docx_path": None})
+
+    warns = []
+    hid = _lg.add(lambda m: warns.append(str(m)), level="WARNING")
+    try:
+        rep = ING.run_ingest([_seg(1, "A", doi="10.1/a")], settings, "2026-12-14",
+                             top_n=1, close_read=True, seen=set())
+    finally:
+        _lg.remove(hid)
+    assert rep["status"] == "ok"
+    assert any("分块深读回退单跳 1 篇" in w and "汇总超时" in w for w in warns)

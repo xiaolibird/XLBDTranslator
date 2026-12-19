@@ -775,3 +775,129 @@ def test_segment_paper_id_is_the_real_id_not_the_run_sequence():
     want = _generate_paper_id(e["title"], e["authors"])
     assert s1.paper_id == s2.paper_id == s1.metadata.paper_id == want
     assert s1.segment_id == 1 and s2.segment_id == 7          # 序号仍在 segment_id 上
+
+
+def test_explicit_citekey_allows_single_call_fulltext_rerun(tmp_path, monkeypatch):
+    """显式 --citekey（非 --expand）允许重跑 reading_depth=single-call 的全文精读篇目，
+    同时保持 select_targets 批量口径不变，并遵守 decision / tier 过滤。"""
+    from types import SimpleNamespace
+    import src.scholar.closereading as C
+    import src.scholar.llm_client as LC
+
+    idx = {"papers": [
+        {"citekey": "scHigh", "title": "Single Call High", "reading_depth": "single-call",
+         "has_full_text_reading": True, "decision": "INCLUDE", "priority_tier": "high"},
+        {"citekey": "scLow", "title": "Single Call Low", "reading_depth": "single-call",
+         "has_full_text_reading": True, "decision": "MAYBE", "priority_tier": "low"},
+        {"citekey": "scNoFt", "title": "Single Call No Fulltext", "reading_depth": "single-call",
+         "has_full_text_reading": False, "decision": "INCLUDE", "priority_tier": "high"},
+        {"citekey": "chunkedOk", "title": "Chunked Done", "reading_depth": "chunked",
+         "has_full_text_reading": True, "decision": "INCLUDE", "priority_tier": "high"},
+    ]}
+    # 批量口径保持不变：single-call 不进默认 select_targets
+    assert bd.select_targets(idx) == []
+
+    seen = []
+
+    class _DummyLLM:
+        def __init__(self, _cfg):
+            pass
+
+        def close(self):
+            pass
+
+    def _fake_close_read(segs, *a, **k):
+        seen.extend(s.metadata.title for s in segs)
+        return 0
+
+    monkeypatch.setattr(LC, "LLMClient", _DummyLLM)
+    monkeypatch.setattr(C, "close_read_segments", _fake_close_read)
+
+    settings = SimpleNamespace(
+        llm=SimpleNamespace(closeread_model="", model="m"),
+        processing=SimpleNamespace(
+            research_interests="ri", zotero_email="", external_email="",
+            closeread_deep=True, closeread_max_chars=120000, closeread_max_chunks=8,
+        ),
+    )
+
+    def _args(citekeys, *, decision="", tier="", expand=False):
+        return SimpleNamespace(
+            citekey=citekeys, decision=decision, tier=tier, expand=expand,
+            accept_abstract=False, only_failed=False, redo=True, limit=0,
+            apply=False, pdf_dir="",
+        )
+
+    # 1) 显式 --citekey 放行 single-call + has_full_text_reading=True，并遵守 decision/tier 过滤
+    bd.cmd_run(_args(["scHigh", "scLow"], decision="INCLUDE", tier="high"), settings, tmp_path, idx)
+    assert seen == ["Single Call High"]
+
+    # 2) chunked / 无全文 / --expand 模式均不走该豁免，直接返回 2
+    seen.clear()
+    assert bd.cmd_run(_args(["chunkedOk"]), settings, tmp_path, idx) == 2
+    assert bd.cmd_run(_args(["scNoFt"]), settings, tmp_path, idx) == 2
+    assert bd.cmd_run(_args(["scHigh"], expand=True), settings, tmp_path, idx) == 2
+    assert seen == []
+
+
+def test_cmd_run_rejects_deep_fallback_single_call_overwrite(tmp_path, monkeypatch):
+    """非 --expand 且 closeread_deep=True 时，若重读仍回退 single-call，必须拒写并记为暂时性失败。"""
+    from types import SimpleNamespace
+    import src.scholar.closereading as C
+    import src.scholar.llm_client as LC
+    from src.scholar.schema import CloseReading, CloseReadSection, CloseReadSentence
+
+    md_path = tmp_path / "note.md"
+    md_path.write_text("# 科研札记\n", encoding="utf-8")
+    idx = {"papers": [
+        {"citekey": "scHigh", "title": "Single Call High", "reading_depth": "single-call",
+         "has_full_text_reading": True, "decision": "INCLUDE", "priority_tier": "high",
+         "note_file": "note.md", "highlights": [{"text": "old", "tag": "可引用证据"}]},
+    ]}
+
+    class _DummyLLM:
+        def __init__(self, _cfg):
+            pass
+
+        def close(self):
+            pass
+
+    def _fake_crs(segs, *a, diag=None, **k):
+        s = segs[0]
+        s.close_reading = CloseReading(
+            from_full_text=True,
+            source="arxiv",
+            reading_depth="single-call",
+            sections=[CloseReadSection(heading="结论", sentences=[
+                CloseReadSentence(text="s1", tag="可引用证据"),
+                CloseReadSentence(text="s2", tag="方法论借鉴"),
+            ])],
+        )
+        if diag is not None:
+            diag[s.paper_id] = {"from_full_text": True, "deep_fallback_reason": "汇总超时"}
+        return 1
+
+    monkeypatch.setattr(LC, "LLMClient", _DummyLLM)
+    monkeypatch.setattr(C, "close_read_segments", _fake_crs)
+    monkeypatch.setattr(bd, "replace_closeread",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not overwrite")))
+
+    settings = SimpleNamespace(
+        llm=SimpleNamespace(closeread_model="", model="m"),
+        processing=SimpleNamespace(
+            research_interests="ri", zotero_email="", external_email="",
+            closeread_deep=True, closeread_max_chars=120000, closeread_max_chunks=8,
+        ),
+    )
+    args = SimpleNamespace(
+        citekey=["scHigh"], decision="", tier="", expand=False,
+        accept_abstract=False, only_failed=False, redo=True, limit=0,
+        apply=True, pdf_dir="",
+    )
+    rc = bd.cmd_run(args, settings, tmp_path, idx)
+    assert rc == 1
+    led = bd.load_ledger(tmp_path, expand=False)
+    assert "scHigh" not in led["done"]
+    assert led["failed"]["scHigh"]["reason"] == "deep_fallback:汇总超时"
+    assert led["failed"]["scHigh"]["had_fulltext"] is True
+    assert "scHigh" not in bd.deterministic_failures(led)
