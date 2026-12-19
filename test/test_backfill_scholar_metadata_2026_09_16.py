@@ -488,4 +488,3 @@ def test_rekey_table_marks_email_year(tmp_path, monkeypatch):
     rows = json.loads(next((nd / "_rekey").glob("scholar_metadata_*.json")).read_text(encoding="utf-8"))
     src = {r["new"]: r["year_source"] for r in rows}
     assert src["amrollahi2023Generalizable"] == "片段元数据行"
-    assert not (nd / "topics" / ".rekey.lock").exists()

@@ -17,6 +17,7 @@ arXiv 预印本本就没有卷期页，走兜底是正确结果而非退化。
 """
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -65,28 +66,13 @@ def _csl_from_crossref(item, entry):
 
 
 
-def _crossref_or_unreachable(doi, email, client):
-    """(命中|None, 源是否答上)。**不能直接用 crossref_by_doi**：它把 404 / 非 200 / 超时 /
-    传输异常一律吞成 None（crossref.py:171），与「源里确实没这篇」同形，于是一次网络抖动
-    写下的索引兜底，事后再也分辨不出该不该补。这里自己看状态码。"""
-    from src.scholar.crossref import CROSSREF_API, parse_crossref_work
-    from src.scholar.fulltext import polite_get
-    try:
-        r = polite_get(client, "{}/{}".format(CROSSREF_API, doi),
-                       params={"mailto": email} if email else {})
-    except Exception:                                      # noqa: BLE001
-        return None, False
-    if r.status_code == 404:
-        return None, True                                  # 源答了：确实没有
-    if r.status_code != 200:
-        return None, False
-    try:
-        item = (r.json() or {}).get("message")
-    except Exception:                                      # noqa: BLE001
-        return None, False
-    if not item:
-        return None, False      # 200 却没有 message：没答上，别和 404 混为一谈
-    return parse_crossref_work(item), True
+def _crossref_lookup(doi, email, client):
+    """(命中|None, 源是否答上)。404 是源答了「确实没有」；网络错误、429/5xx 重试用尽、
+    200 却没有 message 都是没答上——一次抖动写下的索引兜底，事后要能分辨出该补。"""
+    from src.scholar.crossref import crossref_by_doi
+    status = {}
+    got = crossref_by_doi(doi, email=email, client=client, status_out=status)
+    return got, got is not None or status.get("status") == "not_found"
 
 
 # 预印本仓库的 DOI 前缀：这些在 Crossref 里**命中良好，但本来就没有卷、没有页**，
@@ -156,7 +142,7 @@ def _repair_fallbacks(out_path, args):
     fixed = still_none = unreachable = 0
     with ipv4_client(timeout=30) as cli:
         for i in targets:
-            got, ok = _crossref_or_unreachable(str(items[i]["DOI"]), args.email, cli)
+            got, ok = _crossref_lookup(str(items[i]["DOI"]), args.email, cli)
             if not ok:
                 unreachable += 1
                 continue
@@ -264,7 +250,6 @@ def main() -> int:
         print("对应札记不存在：{}.md".format(stem), file=sys.stderr)
         return 2
 
-    from src.scholar.crossref import crossref_by_doi
     from src.scholar.academic_search import fetch_arxiv_by_id
     from src.scholar.fulltext import ipv4_client
 
@@ -273,11 +258,10 @@ def main() -> int:
         for e in rows:
             got = None
             if e.get("doi") and not e["doi"].lower().startswith("10.48550/arxiv"):
-                # crossref_by_doi 把 404/非200/超时一律吞成 None，与「源里确实没这篇」同形。
-                # 这里必须分开：**没答上**而落成索引兜底的条目，是可以也应该改天补回的
+                # 「源里确实没这篇」与「源没答上」必须分开：**没答上**而落成索引兜底的条目，是可以也应该改天补回的
                 #（2026-09-05 对抗审计 Lens C：一次抖动写下的兜底，之后被拒绝覆盖闸挡住，
                 # 而唯一的逃生门 --force 又被台账明文禁止——修复通道被双向堵死）。
-                got, ok = _crossref_or_unreachable(e["doi"], args.email, cli)
+                got, ok = _crossref_lookup(e["doi"], args.email, cli)
                 if not ok:
                     n_unreachable += 1
             if got:
@@ -316,7 +300,9 @@ def main() -> int:
         print("\n【dry-run】将写 {}（{} 条，其中 {} 条带卷/页）".format(
             out_path, len(items), rich))
         return 0
-    out_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = out_path.with_name("{}.tmp-{}".format(out_path.name, os.getpid()))
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
     print("\n{}\n✅ {}（{} 条，其中 {} 条带卷/页）\n   下一步：PYTHONPATH=. python scripts/notes_index.py".format(
         "=" * 66, out_path, len(items), rich))
     return 0

@@ -25,7 +25,8 @@
     回填（backfill_notes.py / monthly）与 manual 系列（read_pdf.py）本来就不经过本流程。
 
 退出码：0 正常（含「无待确认」「已挂起」）/ 2 参数或路径错误。入库子进程失败不改本脚本退出码，
-只通知（失败条目留着，次日自动重试，最多 3 次）。
+只通知（未进库的条目留着，次日自动重试，最多 3 次）。入库子进程退出码 4 = 已确认的论文都已在库，
+直接标记已入库，不计失败。
 """
 import argparse
 import subprocess
@@ -80,7 +81,10 @@ def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None,
                      config: Optional[str] = None,
                      digest_dir: Optional[str] = None,
                      top_n: Optional[int] = None) -> dict:
-    """对这些 run 日期所在的自然周逐周入库；成功（0/3）标记 ingested，失败计数。"""
+    """对这些 run 日期所在的自然周逐周入库；成功（0/3）或都已在库（4）标记 ingested。
+
+    其余退出码：已进库的条目照常标记，未进库的计一次失败（部分入库、补勾重建失败都走这里）。
+    """
     from src.scholar.ingest import week_monday
     weeks = {}
     for ds in sorted(run_dates):
@@ -92,13 +96,20 @@ def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None,
             digest_dir=digest_dir, top_n=top_n,
         )
         out[monday.isoformat()] = rc
-        if rc in (0, 3):
+        if rc in (0, 3, 4):
             for ds in dates:
                 C.mark_ingested(notes_dir, ds, now)
         else:
+            in_library = _seen_keys(notes_dir)
+            for ds in dates:
+                qp = C.queue_path(notes_dir, ds)
+                if qp.exists():
+                    absent = {it["dedup_key"] for it in C.load_queue(qp).get("items", [])
+                              if it["dedup_key"] not in in_library}
+                    C.mark_ingested(notes_dir, ds, now, exclude_keys=absent)
             capped = sum(C.bump_ingest_attempts(notes_dir, ds) for ds in dates)
             if capped:
-                notify(NOTIFY_TITLE, "{} 周的已确认论文入库 {} 次仍未成功（也可能是都已在库）；"
+                notify(NOTIFY_TITLE, "{} 周的已确认论文入库 {} 次仍未成功；"
                                      "不再自动重试，请查日志".format(monday, C.MAX_INGEST_ATTEMPTS))
     return out
 

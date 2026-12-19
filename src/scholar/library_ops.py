@@ -573,12 +573,21 @@ def _scan_bib_blocks(text: str) -> Dict[str, str]:
     return blocks
 
 
+_BIB_BARE_SPECIAL_RE = re.compile(r"(?<!\\)([{}%])")
+_BIB_KEY_UNSAFE_RE = re.compile(r"[,{}\s]+")
+
+
 def _clean_bib_val(val: Any) -> str:
     return " ".join(str(val or "").split())
 
 
+def _escape_bib_val(val: str) -> str:
+    """转义裸 `{` / `}` / `%`，字段值无法提前闭合 `{...}` 或注入新的 `@entry`。"""
+    return _BIB_BARE_SPECIAL_RE.sub(r"\\\1", val)
+
+
 def _synthesize_bibtex_entry(entry: Dict[str, Any]) -> str:
-    ck = str(entry["citekey"]).strip()
+    ck = _BIB_KEY_UNSAFE_RE.sub("", str(entry["citekey"]))
     etype_raw = str(entry.get("entry_type") or "").strip().lower()
     if etype_raw == "book":
         bib_type = "book"
@@ -638,7 +647,7 @@ def _synthesize_bibtex_entry(entry: Dict[str, Any]) -> str:
     lines = ["@{}{{{},".format(bib_type, ck)]
     for i, (fname, fval) in enumerate(fields):
         comma = "," if i < len(fields) - 1 else ""
-        lines.append("  {} = {{{}}}{}".format(fname, fval, comma))
+        lines.append("  {} = {{{}}}{}".format(fname, _escape_bib_val(fval), comma))
     lines.append("}")
     return "\n".join(lines)
 
@@ -682,3 +691,92 @@ def export_filtered_bib(
         else:
             exported.append(_synthesize_bibtex_entry(entry))
     return "\n\n".join(exported) + "\n"
+
+
+# Pandoc 引用键：字母/数字/下划线开头，内部可含 :.#$%&-+?<>~/，末尾标点不属于键。
+# 前面紧邻单词字符、`.`、`@` 或 `\` 的 `@` 不算引用（邮箱 word@domain.tld、LaTeX `\@`）。
+_MD_CITE_RE = re.compile(r"(?<![\w.@\\])@([A-Za-z0-9_][\w:.#$%&\-+?<>~/]*)")
+_MD_KEY_TRAILING = ":.#$%&-+?<>~/"
+# natbib / biblatex 引用命令：\cite \citep \citet \parencite \textcite \autocite \nocite …
+_TEX_CITE_RE = re.compile(r"\\[a-zA-Z]*cite[a-zA-Z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}")
+CITE_STATUSES = ("ok", "retracted", "duplicate", "muted", "archived", "missing")
+
+
+def extract_manuscript_citekeys(text: str, *, latex_only: bool = False) -> List[str]:
+    """按出现顺序提取稿件中的引用键（Markdown `@key` 与 LaTeX `\\cite*{a,b}`）。"""
+    keys: List[str] = []
+    for m in _TEX_CITE_RE.finditer(text):
+        keys.extend(k.strip() for k in m.group(1).split(",") if k.strip() not in ("", "*"))
+    if not latex_only:
+        for m in _MD_CITE_RE.finditer(text):
+            key = m.group(1).rstrip(_MD_KEY_TRAILING)
+            if key:
+                keys.append(key)
+    return keys
+
+
+def check_manuscript_cites(
+    notes_dir: Union[str, Path], paths: Sequence[Union[str, Path]]
+) -> Dict[str, Any]:
+    """对照 `literature_index.json` 与 `paper_meta.json` 检查稿件引用键的状态。
+
+    每个键归入 ok / retracted / duplicate（附 keeper）/ muted / archived / missing。
+    `.tex` 文件只取 `\\cite`，其余文件同时取 Markdown `@key` 与 `\\cite`。
+    文件不存在时抛 FileNotFoundError。
+    """
+    files = [Path(p).expanduser() for p in paths]
+    for f in files:
+        if not f.is_file():
+            raise FileNotFoundError(str(f))
+
+    papers, _ = _read_index_papers(notes_dir)
+    meta = load_paper_meta(notes_dir)
+    by_ref = {
+        "{}@{}".format(e["dedup_key"], e["month"]): e
+        for e in papers
+        if not e.get("duplicate_of") and e.get("dedup_key") and e.get("month")
+    }
+    by_key: Dict[str, Dict[str, Any]] = {}
+    for e in papers:
+        ck = e.get("citekey")
+        if not ck or is_missing_citekey(e):
+            continue
+        # 同一键既有 keeper 又有重复条目时以 keeper 为准
+        if ck not in by_key or (by_key[ck].get("duplicate_of") and not e.get("duplicate_of")):
+            by_key[ck] = e
+
+    found: Dict[str, Dict[str, Any]] = {}
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        for ck in extract_manuscript_citekeys(text, latex_only=f.suffix.lower() == ".tex"):
+            rec = found.setdefault(ck, {"citekey": ck, "count": 0, "files": []})
+            rec["count"] += 1
+            if str(f) not in rec["files"]:
+                rec["files"].append(str(f))
+
+    summary = {s: 0 for s in CITE_STATUSES}
+    for ck, rec in found.items():
+        entry = by_key.get(ck)
+        if entry is None:
+            rec["status"] = "missing"
+        elif is_entry_retracted(entry):
+            rec["status"] = "retracted"
+        elif entry.get("duplicate_of"):
+            keeper = by_ref.get(entry["duplicate_of"])
+            rec["keeper"] = keeper.get("citekey") if keeper else None
+            if keeper and is_entry_retracted(keeper):
+                rec["status"] = "retracted"
+                rec["via_duplicate"] = True
+            else:
+                rec["status"] = "duplicate"
+        else:
+            status = get_paper_meta(meta, ck)["status"]
+            rec["status"] = status if status in ("muted", "archived") else "ok"
+        summary[rec["status"]] += 1
+
+    return {
+        "files": [str(f) for f in files],
+        "citations": sorted(found.values(), key=lambda r: r["citekey"]),
+        "summary": summary,
+        "failed": bool(summary["retracted"] or summary["missing"]),
+    }

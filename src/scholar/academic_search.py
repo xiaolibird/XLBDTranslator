@@ -42,13 +42,16 @@ _ARXIV_PAGE_DELAY = 3.0
 
 
 def _get_retry(client: httpx.Client, url: str, params: Optional[Dict[str, Any]] = None,
-               *, attempts: int = _RETRY_ATTEMPTS, sleep=time.sleep) -> httpx.Response:
+               *, headers: Optional[Dict[str, str]] = None,
+               attempts: int = _RETRY_ATTEMPTS, sleep=time.sleep) -> httpx.Response:
     """GET + 瞬态退避重试。429/5xx/超时/连接错误重试到用尽，其余响应原样返回
-    （raise_for_status 仍由调用方负责，保持既有异常形状）。sleep 可注入（测试免等）。"""
+    （raise_for_status 仍由调用方负责，保持既有异常形状）。sleep 可注入（测试免等）。
+    headers 非空时随请求发送（如 S2 的 x-api-key）。"""
     attempts = max(1, attempts)
+    extra = {"headers": headers} if headers else {}
     for i in range(attempts):
         try:
-            r = client.get(url, params=params)
+            r = client.get(url, params=params, **extra)
         except (httpx.TimeoutException, httpx.TransportError) as e:
             if i >= attempts - 1:
                 raise
@@ -577,11 +580,8 @@ class AcademicSearchClient:
             if win is not None:
                 params["year"] = "{}-{}".format(win[0].year, win[1].year)
 
-            # _get_retry works without extra headers if headers is None; pass directly when key set
-            if headers:
-                resp = self._client.get(f"{self.S2_API}/paper/search", params=params, headers=headers)
-            else:
-                resp = _get_retry(self._client, f"{self.S2_API}/paper/search", params=params)
+            resp = _get_retry(self._client, f"{self.S2_API}/paper/search", params=params,
+                              headers=headers)
             resp.raise_for_status()
             payload = resp.json()
             rows = (payload.get("data") or []) if isinstance(payload, dict) else []
@@ -682,7 +682,7 @@ class AcademicSearchClient:
             try:
                 url = f"{self.S2_API}/paper/{quote(s2_id, safe='/:')}/{edge}"
                 params = {"fields": fields, "limit": min(50, max_results)}
-                resp = self._client.get(url, params=params, headers=headers) if headers else _get_retry(self._client, url, params=params)
+                resp = _get_retry(self._client, url, params=params, headers=headers)
                 if resp.status_code == 200:
                     for row in (resp.json().get("data") or []):
                         inner = row.get("citedPaper") if edge == "references" else row.get("citingPaper")

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 from typing import Any, Optional
 
 from ..core.schema import Settings
@@ -27,6 +28,12 @@ logger = get_logger(__name__)
 
 # 每次 CLI 调用的超时（秒）。一个 batch 的书籍段落 + sonnet 推理，给足余量
 _CLI_TIMEOUT = 600
+# 纯文本翻译调用的锁定参数：无内置工具、无 MCP，需要授权的动作直接拒绝而不是挂起
+_NO_TOOL_ARGS = ['--tools', '', '--strict-mcp-config',
+                 '--permission-mode', 'dontAsk', '--permission-prompts', 'none']
+# 视觉翻译只放行 Read（读图），同样不加载 MCP、不等待授权
+_VISION_ARGS = ['--tools', 'Read', '--allowedTools', 'Read', '--strict-mcp-config',
+                '--permission-mode', 'dontAsk', '--permission-prompts', 'none']
 # 同时运行的 claude 进程上限：每个进程是独立 node 实例，内存开销大（M2 Pro 16GB）
 _MAX_CONCURRENT_PROCESSES = 2
 
@@ -78,15 +85,19 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
     # 核心：用 claude CLI 替换 HTTP chat completions
     # ------------------------------------------------------------------
 
-    def _run_cli(self, prompt: str, extra_args: Optional[list] = None) -> str:
-        """运行一次 claude -p，返回 result 文本。"""
+    def _run_cli(self, prompt: str, extra_args: Optional[list] = None,
+                 cwd: Optional[str] = None) -> str:
+        """运行一次 claude -p，返回 result 文本。
+
+        extra_args 缺省时以无工具模式运行；传入时替换该默认（视觉路径放行 Read）。
+        cwd 缺省用 self._cwd。
+        """
         cmd = [
             self.cli_path, '-p',
             '--output-format', 'json',
             '--model', self.model,
         ]
-        if extra_args:
-            cmd.extend(extra_args)
+        cmd.extend(extra_args if extra_args else _NO_TOOL_ARGS)
 
         logger.info(f"📤 调用 claude agent (model={self.model}, prompt {len(prompt)} 字符)")
         with self._process_semaphore:
@@ -97,7 +108,7 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
                     capture_output=True,
                     text=True,
                     timeout=_CLI_TIMEOUT,
-                    cwd=self._cwd,
+                    cwd=cwd or self._cwd,
                 )
             except subprocess.TimeoutExpired:
                 raise APITimeoutError(f"claude CLI 超时（{_CLI_TIMEOUT}s）")
@@ -179,11 +190,14 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
         # 与父类 _call_vision_api 同款瞬态重试（此前覆写后丢了这层保护——claude-agent
         # 常是回退链末位兜底，视觉段在"最后一道防线"上反而最脆弱）：hard/soft 的
         # provider 级错误仍立即上抛给回退链，瞬态异常有限重试后才落 [Failed:]。
+        # Read 工具的文件访问以工作目录为界，故在图片所在目录起子进程
+        img = Path(img_path)
+        vision_cwd = str(img.resolve().parent) if img.exists() else None
         import time as _time
         last_error: Optional[Exception] = None
         for attempt in range(_VISION_TRANSIENT_RETRIES + 1):
             try:
-                raw_text = self._run_cli(prompt, extra_args=['--allowedTools', 'Read'])
+                raw_text = self._run_cli(prompt, extra_args=_VISION_ARGS, cwd=vision_cwd)
                 parsed = self._parse_json_response(
                     raw_text=raw_text,
                     is_dict_like=True,

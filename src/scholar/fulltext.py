@@ -20,6 +20,7 @@ import re
 import ssl
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -492,7 +493,16 @@ EPMC_BREAKER = HostBreaker()
 
 _PMCID_LOCK = threading.Lock()
 _PMCID_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
-_PMCID_MISS_CACHE: Dict[Tuple[int, str, str], None] = {}
+# 未命中只在同一个 client 的生命周期内缓存；client 回收后条目随之消失（不按 id() 记，
+# 否则回收后新 client 复用同一 id 会继承别人的未命中，且字典只增不减）
+_PMCID_MISS_CACHE: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
+
+
+def _remember_pmcid_miss(client: Optional[httpx.Client], key: Tuple[str, str]) -> None:
+    if client is None:
+        return
+    with _PMCID_LOCK:
+        _PMCID_MISS_CACHE.setdefault(client, set()).add(key)
 
 
 def reset_pmcid_cache() -> None:
@@ -900,11 +910,10 @@ def europepmc_pmcid(doi: Optional[str] = None, pmid: Optional[str] = None,
     if not doi and not pmid:
         return None
     key = (doi or "", pmid or "")
-    miss_key = (id(client), key[0], key[1]) if client is not None else None
     with _PMCID_LOCK:
         if key in _PMCID_CACHE:
             return _PMCID_CACHE[key]
-        if miss_key is not None and miss_key in _PMCID_MISS_CACHE:
+        if client is not None and key in _PMCID_MISS_CACHE.get(client, ()):
             return None
     query = 'DOI:"{}"'.format(doi) if doi else "EXT_ID:{}".format(pmid)
     own = client is None
@@ -918,24 +927,19 @@ def europepmc_pmcid(doi: Optional[str] = None, pmid: Optional[str] = None,
         resp.raise_for_status()
         hits = ((resp.json() or {}).get("resultList") or {}).get("result") or []
         if not hits:
-            if miss_key is not None:
-                with _PMCID_LOCK:
-                    _PMCID_MISS_CACHE[miss_key] = None
+            _remember_pmcid_miss(client, key)
             return None
         hit = hits[0]
         # inEPMC=Y 才代表全文在 EPMC 站内可取；只有 pmcid 而 inEPMC=N 的取回来是 404
         if (hit.get("inEPMC") or "").upper() != "Y":
-            if miss_key is not None:
-                with _PMCID_LOCK:
-                    _PMCID_MISS_CACHE[miss_key] = None
+            _remember_pmcid_miss(client, key)
             return None
         result = hit.get("pmcid") or None
         if result:
             with _PMCID_LOCK:
                 _PMCID_CACHE[key] = result
-        elif miss_key is not None:
-            with _PMCID_LOCK:
-                _PMCID_MISS_CACHE[miss_key] = None
+        else:
+            _remember_pmcid_miss(client, key)
         return result
     except Exception as e:
         logger.warning("  ⚠️ Europe PMC 检索失败（{}）: {}".format(doi or pmid, e))

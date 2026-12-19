@@ -137,7 +137,8 @@ def _load_library_lookup(index_path: Optional[Path] = None) -> Dict[str, Tuple[s
             nt = _norm_title_dedup(e.get("title"))
             if len(nt) >= 12:
                 lookup["title:" + nt] = (ck, ret)
-    except Exception:
+    except Exception as e:
+        logger.warning("读取文献索引失败，前沿论文不标注是否已在库（{}）: {}".format(p, e))
         return {}
     return lookup
 
@@ -166,6 +167,14 @@ def _pubmed_journal_query(j: Dict[str, Any]) -> str:
     return "(" + " OR ".join(parts) + ")"
 
 
+class JournalPaperList(list):
+    """`fetch_journal_papers` 的返回值：论文列表，另带 `failed_journals`（本次抓取失败的期刊名）。"""
+
+    def __init__(self, items: Iterable[Dict[str, Any]] = (), failed_journals: Iterable[str] = ()):
+        super().__init__(items)
+        self.failed_journals: List[str] = list(failed_journals)
+
+
 def fetch_journal_papers(
     journals: Sequence[Dict[str, Any]],
     date_range: Tuple[date, date],
@@ -179,13 +188,17 @@ def fetch_journal_papers(
     index_path: Optional[Path] = None,
     datetype: str = "edat",
 ) -> List[Dict[str, Any]]:
-    """从指定顶刊集合抓取时间窗论文并标注刊群与体裁。"""
+    """从指定顶刊集合抓取时间窗论文并标注刊群与体裁。
+
+    抓取失败的期刊跳过，名单记在返回值的 `failed_journals` 上（`compute_frontier_report` 会带进报告）。
+    """
     c_types = {str(t).strip().lower() for t in (commentary_pub_types or _DEFAULT_COMMENTARY_TYPES) if t}
     lib_lookup = _load_library_lookup(index_path)
 
     own_client = client is None
     cli = client or AcademicSearchClient(email=email)
     raw_items: List[Dict[str, Any]] = []
+    failed: List[str] = []
     try:
         for j in journals:
             jname = str(j.get("name") or "")
@@ -211,6 +224,7 @@ def fetch_journal_papers(
                     )
             except Exception as e:
                 logger.warning("抓取期刊 {} 失败（跳过）: {}".format(jname, e))
+                failed.append(jname)
                 continue
 
             for h in hits:
@@ -235,7 +249,7 @@ def fetch_journal_papers(
             except Exception:
                 pass
 
-    return deduplicate_items(raw_items)
+    return JournalPaperList(deduplicate_items(raw_items), failed)
 
 
 def _extract_title_ngrams(title: str) -> List[str]:
@@ -302,8 +316,14 @@ def compute_frontier_report(
     date_range: Optional[Tuple[date, date]] = None,
     baseline_days: int = 0,
     stopwords: Optional[Iterable[str]] = None,
+    failed_journals: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """统计前沿热点概念、跨顶刊共识主题与代表性论文。"""
+    """统计前沿热点概念、跨顶刊共识主题与代表性论文。
+
+    failed_journals 缺省取 `recent_papers.failed_journals`（`fetch_journal_papers` 的返回值自带）。
+    """
+    if failed_journals is None:
+        failed_journals = getattr(recent_papers, "failed_journals", None) or []
     recent_map = extract_concepts(recent_papers, stopwords=stopwords, include_title_phrases=True)
     base_map = (
         extract_concepts(baseline_papers or [], stopwords=stopwords, include_title_phrases=True)
@@ -391,6 +411,7 @@ def compute_frontier_report(
         "commentary_papers": sum(1 for p in recent_papers if p.get("is_commentary")),
         "by_family": by_family,
         "by_journal": by_journal,
+        "failed_journals": list(failed_journals),
         "hot_concepts": hot,
         "cross_journal_themes": cross_themes,
         "notable_papers": [
@@ -465,8 +486,11 @@ def render_radar_markdown(report: Dict[str, Any], summary: Optional[str] = None)
             " · ".join("{}: {}".format(k, v) for k, v in sorted((report.get("by_family") or {}).items()))
             or "无"
         ),
-        "",
     ]
+    failed = report.get("failed_journals") or []
+    if failed:
+        lines.append("- ⚠️ 抓取失败、未计入统计的期刊（{}）：{}".format(len(failed), " · ".join(failed)))
+    lines.append("")
     if summary:
         lines += ["## LLM 前沿综合解读", "", summary.strip(), ""]
 

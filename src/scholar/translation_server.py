@@ -106,7 +106,8 @@ _MONTH_BY_NAME = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
 def _parse_date(date_str: str) -> Optional[date]:
     """从 Zotero 的 date 字段解析日期，容忍多种格式：
     "2026-02-01" / "2026-02" / "2026" / "7/2026"（月/年）/ "Feb 2026" / "March 15, 2026"。
-    策略：取 4 位年份；月份先从其余数字里挑 1-12，挑不到再认英文月名；日恒用 1。"""
+    策略：取 4 位年份；有英文月名就用月名（"March 5, 2026" 里的 5 是日），否则从其余数字里
+    挑 1-12；日恒用 1。"""
     s = (date_str or "").strip()
     if not s:
         return None
@@ -115,19 +116,17 @@ def _parse_date(date_str: str) -> Optional[date]:
         return None
     year = int(ym.group(0))
     month = 1
-    found = False
-    for tok in re.findall(r"\d+", s):
-        if tok == ym.group(0):
-            continue
-        v = int(tok)
-        if 1 <= v <= 12:
-            month = v
-            found = True
-            break
-    if not found:
-        nm = _MONTH_NAME_RE.search(s)
-        if nm:
-            month = _MONTH_BY_NAME[nm.group(1).lower()]
+    nm = _MONTH_NAME_RE.search(s)
+    if nm:
+        month = _MONTH_BY_NAME[nm.group(1).lower()]
+    else:
+        for tok in re.findall(r"\d+", s):
+            if tok == ym.group(0):
+                continue
+            v = int(tok)
+            if 1 <= v <= 12:
+                month = v
+                break
     try:
         return date(year, month, 1)
     except Exception:

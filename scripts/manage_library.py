@@ -11,6 +11,9 @@
   python scripts/manage_library.py project <citekey...> <name>
   python scripts/manage_library.py note <citekey> <text>
   python scripts/manage_library.py export-bib [--tag T] [--project P] [--status active|all] [--include-retracted] [--out path]
+  python scripts/manage_library.py check-cites <file...> [--json]
+
+check-cites 退出码：0 全部可用；1 存在撤稿或库中缺失的引用键；2 文件不存在。
 """
 from __future__ import annotations
 
@@ -190,6 +193,30 @@ def cmd_export_bib(args, notes_dir: Path) -> int:
     return 0
 
 
+def cmd_check_cites(args, notes_dir: Path) -> int:
+    try:
+        report = LO.check_manuscript_cites(notes_dir, args.files)
+    except FileNotFoundError as exc:
+        print("Error: file not found: {}".format(exc), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        summary = report["summary"]
+        print("Citation Check ({} files, {} citekeys)".format(
+            len(report["files"]), len(report["citations"])))
+        print("  " + " | ".join("{} {}".format(k, v) for k, v in summary.items()))
+        for rec in report["citations"]:
+            if rec["status"] == "ok":
+                continue
+            extra = ""
+            if rec["status"] == "duplicate":
+                extra = " -> keeper {}".format(rec.get("keeper") or "?")
+            print("  [{}] {}{} ({})".format(
+                rec["status"], rec["citekey"], extra, ", ".join(rec["files"])))
+    return 1 if report["failed"] else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -258,6 +285,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bib.add_argument("--include-retracted", action="store_true")
     p_bib.add_argument("--out", default=None)
 
+    p_cites = sub.add_parser(
+        "check-cites", parents=[common],
+        help="Check manuscript citekeys (Markdown @key / LaTeX \\cite) against the library",
+    )
+    p_cites.add_argument("files", nargs="+")
+    p_cites.add_argument("--json", action="store_true")
+
     return ap
 
 
@@ -283,6 +317,8 @@ def main(argv=None) -> int:
             return cmd_note(args, notes_dir)
         if args.cmd == "export-bib":
             return cmd_export_bib(args, notes_dir)
+        if args.cmd == "check-cites":
+            return cmd_check_cites(args, notes_dir)
     except ValueError as exc:
         print("Error: {}".format(exc), file=sys.stderr)
         return 2

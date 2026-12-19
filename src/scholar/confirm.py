@@ -28,11 +28,13 @@
 
 本模块**不调 LLM、不联网**；弹窗经注入的 dialogs 对象（`utils.osa_dialog.OsaDialogs` 或测试桩）。
 """
+import fcntl
 import hashlib
 import json
 import os
 import re
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -49,6 +51,7 @@ PENDING_DIRNAME = "_pending"
 STATE_FILE = "_state.json"
 LABELS_FILE = "stream_labels.jsonl"
 SUMMARY_FILE = "summary_{}.md"
+LOCK_FILE = ".confirm.lock"
 
 CATEGORIES = ("include", "maybe", "lowconf_exclude", "audit")
 CATEGORY_LABEL = {"include": "纳入", "maybe": "待定", "lowconf_exclude": "低置信排除", "audit": "抽查排除"}
@@ -78,6 +81,19 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name("{}.tmp-{}-{}".format(path.name, os.getpid(), threading.get_ident()))
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
+
+
+@contextmanager
+def _queue_lock(notes_dir):
+    """队列读改写的进程间互斥（每日确认、自动筛选、周入库可能同时跑）。锁文件常驻，不删除。"""
+    d = pending_dir(notes_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / LOCK_FILE, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _dump(obj) -> str:
@@ -252,43 +268,44 @@ def sync_queue(notes_dir, digest_dir, since: Optional[date] = None, until: Optio
     from .ingest import digest_runs
     now = now or datetime.now()
     rep = SyncReport()
-    queues = {p: q for p, q in list_queues(notes_dir)}
-    registered_runs = {rid for q in queues.values() for rid in (q.get("runs") or {})}
-    skip = set(seen or ()) | all_queued_keys(list(queues.items()))
-    digest_dir = Path(digest_dir)
-    for ts, path in digest_runs(digest_dir):
-        d = ts.date()
-        if (since and d < since) or (until and d > until):
-            continue
-        if TH.CONFIRM_START_DATE and d < date.fromisoformat(TH.CONFIRM_START_DATE):
-            continue    # 启用确认之前的 run：已按旧流程入库，不补问
-        rep.runs_seen += 1
-        run_id = path.stem
-        if run_id in registered_runs:
-            continue
-        if not (digest_dir / "{}_stats.json".format(run_id)).exists():
-            logger.info("  跳过 {}：stats.json 尚未生成（run 未完成？）".format(run_id))
-            continue
-        sidecar = digest_dir / "_archive" / "excluded" / "{}_excluded.json".format(run_id)
-        try:
-            items, sampling = items_for_run(run_id, path, sidecar, skip)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-            logger.warning("  ⚠️ 读取 {} 失败，跳过本 run：{}".format(run_id, e))
-            rep.runs_failed.append(run_id)
-            continue
-        skip |= {i["dedup_key"] for i in items}
-        qp = queue_path(notes_dir, d.isoformat())
-        q = queues.get(qp) or {"schema": SCHEMA, "run_date": d.isoformat(),
-                               "created_at": now.isoformat(timespec="seconds"), "runs": {}, "items": []}
-        q["runs"][run_id] = sampling
-        q["items"].extend(items)
-        _atomic_write(qp, _dump(q))
-        queues[qp] = q
-        rep.runs_new += 1
-        rep.items_added += len(items)
-        if str(qp) not in rep.queue_files:
-            rep.queue_files.append(str(qp))
-    return rep
+    with _queue_lock(notes_dir):
+        queues = {p: q for p, q in list_queues(notes_dir)}
+        registered_runs = {rid for q in queues.values() for rid in (q.get("runs") or {})}
+        skip = set(seen or ()) | all_queued_keys(list(queues.items()))
+        digest_dir = Path(digest_dir)
+        for ts, path in digest_runs(digest_dir):
+            d = ts.date()
+            if (since and d < since) or (until and d > until):
+                continue
+            if TH.CONFIRM_START_DATE and d < date.fromisoformat(TH.CONFIRM_START_DATE):
+                continue    # 启用确认之前的 run：已按旧流程入库，不补问
+            rep.runs_seen += 1
+            run_id = path.stem
+            if run_id in registered_runs:
+                continue
+            if not (digest_dir / "{}_stats.json".format(run_id)).exists():
+                logger.info("  跳过 {}：stats.json 尚未生成（run 未完成？）".format(run_id))
+                continue
+            sidecar = digest_dir / "_archive" / "excluded" / "{}_excluded.json".format(run_id)
+            try:
+                items, sampling = items_for_run(run_id, path, sidecar, skip)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+                logger.warning("  ⚠️ 读取 {} 失败，跳过本 run：{}".format(run_id, e))
+                rep.runs_failed.append(run_id)
+                continue
+            skip |= {i["dedup_key"] for i in items}
+            qp = queue_path(notes_dir, d.isoformat())
+            q = queues.get(qp) or {"schema": SCHEMA, "run_date": d.isoformat(),
+                                   "created_at": now.isoformat(timespec="seconds"), "runs": {}, "items": []}
+            q["runs"][run_id] = sampling
+            q["items"].extend(items)
+            _atomic_write(qp, _dump(q))
+            queues[qp] = q
+            rep.runs_new += 1
+            rep.items_added += len(items)
+            if str(qp) not in rep.queue_files:
+                rep.queue_files.append(str(qp))
+        return rep
 
 
 # ---------------------------------------------------------------- 确认结果落盘
@@ -345,31 +362,32 @@ def record_decisions(notes_dir, decisions: Sequence[Tuple[Path, str, str]], *,
         if dec not in ("keep", "drop"):
             raise ValueError("user_decision 只能是 keep/drop：{!r}".format(dec))
         by_q.setdefault(Path(qp), {})[k] = dec
-    lines, updates = [], []
-    for qp, kd in by_q.items():
-        q = load_queue(qp)
-        for it in q["items"]:
-            if it["dedup_key"] in kd and it.get("state") == "pending":
-                k = it["dedup_key"]
-                lines.append(label_row(it, kd[k], q.get("run_date", ""), times.get(k, now),
-                                       source=sources.get(k, SOURCE_USER), committed_at=now))
-                updates.append((q, it, kd[k], qp))
-    if not lines:
-        return 0
-    lp = labels_path(notes_dir)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    with open(lp, "a", encoding="utf-8") as f:
-        for r in lines:
-            f.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
-    touched: Dict[Path, Dict[str, Any]] = {}
-    for q, it, dec, qp in updates:
-        it["state"] = dec
-        it["confirmed_at"] = times.get(it["dedup_key"], now).isoformat(timespec="seconds")
-        it["decision_source"] = sources.get(it["dedup_key"], SOURCE_USER)
-        touched[qp] = q
-    for qp, q in touched.items():
-        _atomic_write(qp, _dump(q))
-    return len(lines)
+    with _queue_lock(notes_dir):
+        lines, updates = [], []
+        for qp, kd in by_q.items():
+            q = load_queue(qp)
+            for it in q["items"]:
+                if it["dedup_key"] in kd and it.get("state") == "pending":
+                    k = it["dedup_key"]
+                    lines.append(label_row(it, kd[k], q.get("run_date", ""), times.get(k, now),
+                                           source=sources.get(k, SOURCE_USER), committed_at=now))
+                    updates.append((q, it, kd[k], qp))
+        if not lines:
+            return 0
+        lp = labels_path(notes_dir)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(lp, "a", encoding="utf-8") as f:
+            for r in lines:
+                f.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+        touched: Dict[Path, Dict[str, Any]] = {}
+        for q, it, dec, qp in updates:
+            it["state"] = dec
+            it["confirmed_at"] = times.get(it["dedup_key"], now).isoformat(timespec="seconds")
+            it["decision_source"] = sources.get(it["dedup_key"], SOURCE_USER)
+            touched[qp] = q
+        for qp, q in touched.items():
+            _atomic_write(qp, _dump(q))
+        return len(lines)
 
 
 def load_stream_labels(notes_dir, *, since: Optional[datetime] = None,
@@ -417,26 +435,27 @@ def reopen_run(notes_dir, run_date: str, *, now: Optional[datetime] = None) -> T
     qp = queue_path(notes_dir, run_date)
     if not qp.exists():
         return "not_found", 0
-    q = load_queue(qp)
-    n_ing = sum(1 for it in q["items"] if it.get("ingested_at"))
-    if n_ing:
-        return "ingested", n_ing
-    todo = [it for it in q["items"] if it.get("state") in ("keep", "drop")]
-    if not todo:
-        return "ok", 0
-    lp = labels_path(notes_dir)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    with open(lp, "a", encoding="utf-8") as f:
+    with _queue_lock(notes_dir):
+        q = load_queue(qp)
+        n_ing = sum(1 for it in q["items"] if it.get("ingested_at"))
+        if n_ing:
+            return "ingested", n_ing
+        todo = [it for it in q["items"] if it.get("state") in ("keep", "drop")]
+        if not todo:
+            return "ok", 0
+        lp = labels_path(notes_dir)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(lp, "a", encoding="utf-8") as f:
+            for it in todo:
+                row = label_row(it, DECISION_RETRACTED, run_date, now, source=SOURCE_USER)
+                row["override"] = False
+                row["retracted_decision"] = it["state"]
+                f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
         for it in todo:
-            row = label_row(it, DECISION_RETRACTED, run_date, now, source=SOURCE_USER)
-            row["override"] = False
-            row["retracted_decision"] = it["state"]
-            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-    for it in todo:
-        it["state"], it["confirmed_at"] = "pending", None
-        it.pop("decision_source", None)
-        it.pop("ingest_attempts", None)
-    _atomic_write(qp, _dump(q))
+            it["state"], it["confirmed_at"] = "pending", None
+            it.pop("decision_source", None)
+            it.pop("ingest_attempts", None)
+        _atomic_write(qp, _dump(q))
     return "ok", len(todo)
 
 
@@ -675,24 +694,31 @@ def prompted_today(notes_dir, today: date) -> bool:
 
 # ---------------------------------------------------------------- 入库后标记 / ingest 闸门
 
-def mark_ingested(notes_dir, run_date: str, now: Optional[datetime] = None) -> int:
-    """某 run 日期所在队列里 state=keep 且未入库的条目打 ingested_at。返回条数。"""
+def mark_ingested(notes_dir, run_date: str, now: Optional[datetime] = None, *,
+                  exclude_keys: Optional[Set[str]] = None) -> int:
+    """某 run 日期所在队列里 state=keep 且未入库的条目打 ingested_at。返回条数。
+
+    exclude_keys：这些 dedup_key 不标记（部分入库时，未进库的条目留给下次重试）。
+    """
     now = now or datetime.now()
     qp = queue_path(notes_dir, run_date)
     if not qp.exists():
         return 0
-    q = load_queue(qp)
-    n = 0
-    for it in q["items"]:
-        if it.get("state") == "keep" and not it.get("ingested_at"):
-            it["ingested_at"] = now.isoformat(timespec="seconds")
-            n += 1
-    if n:
-        _atomic_write(qp, _dump(q))
+    exclude = exclude_keys or set()
+    with _queue_lock(notes_dir):
+        q = load_queue(qp)
+        n = 0
+        for it in q["items"]:
+            if (it.get("state") == "keep" and not it.get("ingested_at")
+                    and it["dedup_key"] not in exclude):
+                it["ingested_at"] = now.isoformat(timespec="seconds")
+                n += 1
+        if n:
+            _atomic_write(qp, _dump(q))
     return n
 
 
-MAX_INGEST_ATTEMPTS = 3      # ingest 退出码无法区分「全已在库（无新论文）」与失败：试满此次数就不再自动重试
+MAX_INGEST_ATTEMPTS = 3      # 入库连续失败满此次数就不再自动重试
 
 
 def _awaiting_ingest(it: Dict[str, Any]) -> bool:
@@ -711,13 +737,14 @@ def bump_ingest_attempts(notes_dir, run_date: str) -> int:
     qp = queue_path(notes_dir, run_date)
     if not qp.exists():
         return 0
-    q = load_queue(qp)
-    capped = 0
-    for it in q["items"]:
-        if _awaiting_ingest(it):
-            it["ingest_attempts"] = int(it.get("ingest_attempts") or 0) + 1
-            capped += it["ingest_attempts"] >= MAX_INGEST_ATTEMPTS
-    _atomic_write(qp, _dump(q))
+    with _queue_lock(notes_dir):
+        q = load_queue(qp)
+        capped = 0
+        for it in q["items"]:
+            if _awaiting_ingest(it):
+                it["ingest_attempts"] = int(it.get("ingest_attempts") or 0) + 1
+                capped += it["ingest_attempts"] >= MAX_INGEST_ATTEMPTS
+        _atomic_write(qp, _dump(q))
     return capped
 
 

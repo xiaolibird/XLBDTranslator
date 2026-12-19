@@ -4,11 +4,82 @@ PDF 渲染器
 直接从 SegmentList 获取信息，利用 toc_level 控制层级间距
 """
 import re
+from html import escape as _html_escape
 from pathlib import Path
-from typing import List, Optional, Dict, Tuple
+from typing import Iterable, List, Optional, Dict, Tuple
+from urllib.parse import unquote, urlparse
 
 from ..core.schema import ContentSegment, Settings, SegmentList
 from ..utils.logger import get_logger
+
+# 渲染时允许加载的本地资源类型（图片 / 字体 / 样式）
+_SAFE_RESOURCE_SUFFIXES = frozenset({
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.tif', '.tiff',
+    '.css', '.ttf', '.otf', '.woff', '.woff2',
+})
+
+# 译文来自 LLM 输出，其中的原始 HTML 会被 markdown2 原样透传进 WeasyPrint
+_DANGEROUS_TAG_RE = re.compile(
+    r'<(?=\s*/?\s*(?:script|iframe|object|embed|link|meta|base)\b)', re.IGNORECASE)
+_FENCE_RE = re.compile(r'^\s{0,3}(```|~~~)')
+_CODE_SPAN_RE = re.compile(r'(`+)(?:.+?)\1')
+
+
+def _escape_dangerous_html(markdown_text: str) -> str:
+    """转义代码块以外的危险原始 HTML 标签的 `<`，其余 Markdown 与注释原样保留。"""
+    out = []
+    fence = None
+    for line in markdown_text.split('\n'):
+        m = _FENCE_RE.match(line)
+        if fence:
+            if m and m.group(1) == fence:
+                fence = None
+            out.append(line)
+            continue
+        if m:
+            fence = m.group(1)
+            out.append(line)
+            continue
+        pieces, pos = [], 0
+        for cm in _CODE_SPAN_RE.finditer(line):
+            pieces.append(_DANGEROUS_TAG_RE.sub('&lt;', line[pos:cm.start()]))
+            pieces.append(cm.group(0))
+            pos = cm.end()
+        pieces.append(_DANGEROUS_TAG_RE.sub('&lt;', line[pos:]))
+        out.append(''.join(pieces))
+    return '\n'.join(out)
+
+
+def _make_safe_url_fetcher(base_dir: Path, css_path: Optional[Path] = None,
+                           extra_dirs: Iterable[Path] = ()):
+    """WeasyPrint url_fetcher：只放行允许目录内的图片/字体/样式文件与 data:image/。
+
+    允许目录 = base_dir（PDF 输出目录）、css_path 所在目录、extra_dirs（页面图片目录）。
+    网络地址与目录外的本地文件一律拒绝。
+    """
+    from weasyprint import default_url_fetcher
+
+    roots = [Path(base_dir).resolve()]
+    if css_path is not None:
+        roots.append(Path(css_path).resolve().parent)
+    roots.extend(Path(d).resolve() for d in extra_dirs)
+
+    def fetcher(url, *args, **kwargs):
+        if url.startswith('data:'):
+            if url[5:].lower().startswith('image/'):
+                return default_url_fetcher(url, *args, **kwargs)
+            raise ValueError("拒绝加载非图片 data URL")
+        parsed = urlparse(url)
+        if parsed.scheme != 'file':
+            raise ValueError(f"拒绝加载外部资源: {url[:200]}")
+        target = Path(unquote(parsed.path)).resolve()
+        if target.suffix.lower() not in _SAFE_RESOURCE_SUFFIXES:
+            raise ValueError(f"拒绝加载非资源类文件: {target}")
+        if not any(target.is_relative_to(root) for root in roots):
+            raise ValueError(f"拒绝加载允许目录以外的文件: {target}")
+        return default_url_fetcher(url, *args, **kwargs)
+
+    return fetcher
 
 
 class PDFRenderer:
@@ -114,7 +185,7 @@ class PDFRenderer:
         markdown_content = md_renderer.render_to_string(segments, title, translated_title)
         clean_markdown, _page_map = self._extract_page_numbers_and_clean(markdown_content)
         html_body = markdown2.markdown(
-            clean_markdown,
+            _escape_dangerous_html(clean_markdown),
             extras=[
                 "fenced-code-blocks",
                 "tables",
@@ -185,7 +256,11 @@ class PDFRenderer:
             # base_url 设为输出目录或项目根目录，确保图片相对路径解析正确
             # presentational_hints=False 避免 HTML 属性与 CSS 冲突
             # 重要：禁用 optimize_size 的 'fonts' 选项，避免中文字体子集化导致乱码
-            HTML(string=html_content, base_url=str(output_path.parent)).write_pdf(
+            image_dirs = {Path(seg.image_path).parent for seg in segments
+                          if getattr(seg, 'image_path', None)}
+            url_fetcher = _make_safe_url_fetcher(output_path.parent, css_path, image_dirs)
+            HTML(string=html_content, base_url=str(output_path.parent),
+                 url_fetcher=url_fetcher).write_pdf(
                 output_path,
                 stylesheets=stylesheets,
                 font_config=font_config,
@@ -434,7 +509,7 @@ class PDFRenderer:
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>{display_title}</title>
+    <title>{_html_escape(display_title)}</title>
     <style>
         {css_content}
     </style>

@@ -26,10 +26,13 @@
 未确认的挂起，不入库、不精读。旧行为（digest 入选的全部入库）用 --no-confirm 或环境变量
 SCHOLAR_NO_CONFIRM=1。--papers（手动给标识符）不经确认；回填 / manual 系列本来就不走这里。
 
-退出码：0 成功 / 1 无论文可入 / 2 配置或输入错误 / 3 札记已正常入库但概念页未全部
-更新成功（不是入库失败，是它的派生产物这一轮没跟上，见 topics.trigger_topic_refresh）。
+退出码：0 成功 / 1 无论文可入或入库出错（含补勾论文无法重建、另一个入库进程正在运行）/
+2 配置或输入错误 / 3 札记已正常入库但概念页未全部更新成功（不是入库失败，是它的派生产物
+这一轮没跟上，见 topics.trigger_topic_refresh）/ 4 经确认闸门放行的论文全部已在库、无新论文
+可入（confirm_ingest 据此标记已入库，不计失败）。
 """
 import argparse
+import fcntl
 import json
 import os
 import sys
@@ -46,6 +49,25 @@ from src.utils.logger import get_logger                      # noqa: E402
 from src.utils.notify import notify                          # noqa: E402
 
 logger = get_logger("ingest_cli")
+
+INGEST_LOCK_FILE = ".weekly_ingest.lock"
+EXIT_ALL_IN_LIBRARY = 4
+
+
+def _acquire_ingest_lock(notes_dir: Path):
+    """写盘入口的单实例锁（周一 launchd 周入库与 confirm_ingest 触发的入库可能撞车）。
+
+    非阻塞：拿不到返回 None。返回的文件对象须在整个写盘期间保持打开；锁文件常驻不删。
+    """
+    d = Path(notes_dir) / "_pending"
+    d.mkdir(parents=True, exist_ok=True)
+    fh = open(d / INGEST_LOCK_FILE, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
 
 
 def _label_arg(v):
@@ -88,8 +110,10 @@ def _refresh_index_and_vectors(settings) -> None:
                            notify_title="Scholar 周入库", context="入库")
 
 
-def _apply_confirm_gate(segs, settings, args, since, until):
+def _apply_confirm_gate(segs, settings, args, since, until, status_out=None):
     """入库确认闸门（WO-8a）：只留用户已确认保留的；原判 EXCLUDE 被勾上的由 sidecar 重建补入。
+
+    status_out（可选 dict）回写 rebuild_failed：补勾论文无法重建的篇数。
 
     未确认的是**挂起**不是丢弃：这里只统计、告警，队列状态不动。全部挂起时无人值守的 job
     不能静默——通知里写明怎么确认，否则漏装确认 job 的人会看到「每周都没入库」却没有任何信号。
@@ -102,8 +126,13 @@ def _apply_confirm_gate(segs, settings, args, since, until):
                            sync=not (args.list_only or args.dry_run))
     logger.info("入库确认闸门：放行 {} 篇（其中 {} 篇为推翻筛选器原判 EXCLUDE 的补勾）｜"
                 "待确认 {}｜已丢弃 {}".format(len(gate.segs), gate.n_override, gate.n_pending, gate.n_dropped))
+    if status_out is not None:
+        status_out["rebuild_failed"] = gate.n_rebuild_failed
     if gate.n_rebuild_failed:
         logger.warning("  ⚠️ {} 篇补勾论文无法从 excluded sidecar 重建，本轮未入库".format(gate.n_rebuild_failed))
+        if not (args.list_only or args.dry_run):
+            notify("Scholar 周入库", "{} 篇已确认保留的补勾论文无法从 excluded sidecar 重建，"
+                                    "本轮未入库，请查日志".format(gate.n_rebuild_failed))
     if gate.n_pending:
         msg = "{} 篇论文待确认入库（未确认的不会入库/精读）：python scripts/confirm_ingest.py".format(gate.n_pending)
         print(msg, file=sys.stderr)
@@ -219,8 +248,18 @@ def main() -> int:
     if args.notes_dir:
         settings.processing.notes_dir = repo_path(args.notes_dir)
 
+    ingest_lock = None
+    if not (args.list_only or args.dry_run):
+        ingest_lock = _acquire_ingest_lock(Path(settings.processing.notes_dir))
+        if ingest_lock is None:
+            logger.error("⛔ 另一个入库进程正在运行（{}/_pending/{} 被占用），本次不执行".format(
+                settings.processing.notes_dir, INGEST_LOCK_FILE))
+            return 1
+
     # ---- 收集候选 ----
     gated_empty = False       # 闸门把 digest 入选的全部挂起/丢弃了（≠ digest 本来就没有入选）
+    gated = False             # 候选来自确认闸门（confirm_ingest 依退出码 4 识别「都已在库」）
+    rebuild_failed = False    # 有已确认的补勾论文没能重建（不能让调用方当成全部入库）
     if args.papers:
         pf = Path(args.papers)
         if not pf.exists():
@@ -259,7 +298,9 @@ def main() -> int:
             since, until, len(segs)))
         if not (args.no_confirm or os.environ.get("SCHOLAR_NO_CONFIRM")):
             had_candidates = bool(segs)
-            segs = _apply_confirm_gate(segs, settings, args, since, until)
+            gate_status = {}
+            segs = _apply_confirm_gate(segs, settings, args, since, until, status_out=gate_status)
+            gated, rebuild_failed = True, gate_status.get("rebuild_failed", 0) > 0
             gated_empty = had_candidates and not segs
 
     if not segs:
@@ -298,7 +339,7 @@ def main() -> int:
             # --list / --dry-run 是只看不写的入口，保持零写盘。
             if not (args.no_index or args.list_only or args.dry_run):
                 _refresh_index_and_vectors(settings)
-            return 1
+            return EXIT_ALL_IN_LIBRARY if gated and not rebuild_failed else 1
 
     # ---- 挑选 ----
     if args.pick:
@@ -327,7 +368,7 @@ def main() -> int:
         # 同上：本批为空 ≠ 向量库不用动（改键/改元数据同样会让它变旧）
         if not args.no_index:
             _refresh_index_and_vectors(settings)
-        return 1
+        return EXIT_ALL_IN_LIBRARY if gated and not rebuild_failed else 1
 
     topics_ok = True    # W3：默认"没什么好担心的"——no_index/no_topics 都是主动跳过，不是失败
     if not args.no_index:
@@ -342,7 +383,11 @@ def main() -> int:
                 notify_title="Scholar 周入库", subject="札记已正常入库",
                 weekly_digest=True).ok
 
-    return finish_report(rep, topics_ok)
+    rc = finish_report(rep, topics_ok)
+    if rebuild_failed:
+        print("   ⛔ 部分已确认的补勾论文未能重建、本轮未入库（见上方告警）")
+        return 1
+    return rc
 
 
 if __name__ == "__main__":

@@ -34,9 +34,9 @@ def test_is_index_fallback_only_flags_entries_missing_both_volume_and_page():
     assert RR._is_index_fallback({"DOI": "10.1/a", "page": "e0266516"}) is False
 
 
-def test_crossref_or_unreachable_separates_404_from_429(monkeypatch):
-    """404 = 源答了确实没有；429/5xx/异常 = 没答上。crossref_by_doi 把两者都吞成 None，
-    于是一次抖动写下的兜底事后再也分辨不出该不该补。"""
+def test_crossref_lookup_separates_404_from_429(monkeypatch):
+    """404 = 源答了确实没有；429/5xx/异常 = 没答上。两者若同形，
+    一次抖动写下的兜底事后再也分辨不出该不该补。"""
     class _R:
         def __init__(self, code, payload=None):
             self.status_code, self._p = code, payload or {}
@@ -50,17 +50,14 @@ def test_crossref_or_unreachable_separates_404_from_429(monkeypatch):
 
         def get(self, url, **kw):
             return self.r
-    got, ok = RR._crossref_or_unreachable("10.1/a", "", _C(_R(404)))
+    import src.scholar.crossref as _CR
+    monkeypatch.setattr(_CR, "_SLEEP_FN", lambda s: None)     # 429 退避与节流免等
+    got, ok = RR._crossref_lookup("10.1/a", "", _C(_R(404)))
     assert got is None and ok is True, "404 是源答了：确实没有"
-    # polite_get 对 429 会退避重试（默认真睡 17.5s），注入 sleep 免等
-    import src.scholar.fulltext as _FT
-    real = _FT.polite_get
-    monkeypatch.setattr(_FT, "polite_get",
-                        lambda c, u, **k: real(c, u, **dict(k, sleep=lambda s: None)))
-    got, ok = RR._crossref_or_unreachable("10.1/a", "", _C(_R(429)))
+    got, ok = RR._crossref_lookup("10.1/a", "", _C(_R(429)))
     assert got is None and ok is False, "429 是没答上"
     # 200 但 message 缺失：同样是没答上，不许和 404 混为一谈
-    got, ok = RR._crossref_or_unreachable("10.1/a", "", _C(_R(200, {})))
+    got, ok = RR._crossref_lookup("10.1/a", "", _C(_R(200, {})))
     assert got is None and ok is False
 
 
@@ -81,7 +78,7 @@ def test_repair_fallbacks_upgrades_only_and_never_downgrades(tmp_path, monkeypat
             return {"doi": doi, "title": "A", "pages": "e0266516", "volume": "12",
                     "container_title": "某刊"}, True
         raise AssertionError("不该问已权威条目或 arXiv 条目：{}".format(doi))
-    monkeypatch.setattr(RR, "_crossref_or_unreachable", fake)
+    monkeypatch.setattr(RR, "_crossref_lookup", fake)
     # **不许桩掉 _csl_from_crossref**：第一版就是把它桩掉了，于是「CSL 条目没有 citekey 键」
     # 这个必崩的 bug 一路绿灯上线（2026-09-05 对抗审核 BLOCKER 2）。这里用真的。
     import src.scholar.fulltext as FT
@@ -104,7 +101,7 @@ def test_repair_fallbacks_does_not_write_when_source_is_unreachable(tmp_path, mo
     f = tmp_path / "x.references.json"
     original = [{"id": "a", "DOI": "10.1/a", "title": "A"}]
     f.write_text(json.dumps(original), encoding="utf-8")
-    monkeypatch.setattr(RR, "_crossref_or_unreachable", lambda *a: (None, False))
+    monkeypatch.setattr(RR, "_crossref_lookup", lambda *a: (None, False))
     import src.scholar.fulltext as FT
     monkeypatch.setattr(FT, "ipv4_client",
                         lambda **k: type("C", (), {"__enter__": lambda s: None,
@@ -119,7 +116,7 @@ def test_repair_fallbacks_dry_run_touches_nothing(tmp_path, monkeypatch):
     original = [{"id": "a", "DOI": "10.1/a", "title": "A"}]
     f.write_text(json.dumps(original), encoding="utf-8")
     before = f.read_bytes()
-    monkeypatch.setattr(RR, "_crossref_or_unreachable",
+    monkeypatch.setattr(RR, "_crossref_lookup",
                         lambda *a: ({"doi": "10.1/a", "title": "A", "volume": "9"}, True))
     import src.scholar.fulltext as FT
     monkeypatch.setattr(FT, "ipv4_client",
@@ -147,7 +144,7 @@ def test_write_is_atomic_and_backup_stamp_has_microseconds(tmp_path, monkeypatch
     备份戳到微秒，否则同一秒两次成功修复会同名覆盖、原件找不回（B9）。"""
     f = tmp_path / "m.references.json"
     f.write_text(json.dumps([{"id": "a", "DOI": "10.1/a", "title": "A"}]), encoding="utf-8")
-    monkeypatch.setattr(RR, "_crossref_or_unreachable",
+    monkeypatch.setattr(RR, "_crossref_lookup",
                         lambda *a: ({"doi": "10.1/a", "title": "A", "volume": "9"}, True))
     import src.scholar.fulltext as FT
     monkeypatch.setattr(FT, "ipv4_client",
@@ -165,7 +162,7 @@ def test_junk_volume_zero_is_not_written_in(tmp_path, monkeypatch):
     该条**永久退出**将来的修复目标集（压测 B8）。"""
     f = tmp_path / "n.references.json"
     f.write_text(json.dumps([{"id": "a", "DOI": "10.1/a", "title": "A"}]), encoding="utf-8")
-    monkeypatch.setattr(RR, "_crossref_or_unreachable",
+    monkeypatch.setattr(RR, "_crossref_lookup",
                         lambda *a: ({"doi": "10.1/a", "title": "A", "volume": "0",
                                      "pages": "   "}, True))
     import src.scholar.fulltext as FT

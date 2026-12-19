@@ -546,8 +546,7 @@ class JournalScreener:
 
     def export_candidates(self, result: Dict[str, Any]) -> Tuple[Path, Path]:
         """导出候选 JSON 和人类可读 Markdown。"""
-        journal_slug = (result.get("journal", "journal")
-                        .lower().replace(" ", "_").replace("-", "_"))
+        journal_slug = _journal_slug(result.get("journal") or "journal")
 
         # JSON
         json_path = self.output_dir / "{}_candidates.json".format(journal_slug)

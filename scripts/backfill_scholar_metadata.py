@@ -664,7 +664,9 @@ def rename_ledgers(notes_dir: Path, mapping: Dict[str, str], backup: Backup) -> 
             new_text = _key_re(old).sub(new, new_text)
         if new_text != text:
             backup.save(p)
-            p.write_text(new_text, encoding="utf-8")
+            tmp = p.with_name(p.name + ".tmp-{}".format(os.getpid()))
+            tmp.write_text(new_text, encoding="utf-8")
+            tmp.replace(p)
             changed.append(name)
     return changed
 
@@ -778,12 +780,8 @@ def run_rekeys(notes_dir: Path, pending_path: Path, backup: Backup) -> Dict[str,
     _set_stage(pending_path, payload, "renamed" if ok_rename else stage,
                result={"done": len(done), "refused": refused, "partial": partial})
 
-    lock = notes_dir / "topics" / ".rekey.lock"
-    lock_existed = lock.exists()
     side = announce_rekey_side_effects(notes_dir, touched, rekey_map=list(mapping.items()),
                                        old_keys_retired=True) or {}
-    if not lock_existed and lock.exists() and lock.stat().st_size == 0:
-        lock.unlink()                                       # 改名工具留下的空锁文件（R2 审计）
     ledgers = rename_ledgers(notes_dir, mapping, backup)
     index = update_index(notes_dir, full=True)
     write_outputs(index, notes_dir)

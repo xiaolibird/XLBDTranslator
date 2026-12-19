@@ -536,15 +536,21 @@ def main():
     # 只统计本次 run_months：progress 文件跨运行续用，历史遗留的陈旧 error 条目
     # 不该让这次全部成功的运行误报非零退出。
     errs = [r for r in results if r.get("month") in run_months and r.get("status") == "error"]
+    # sidecar 写失败：札记落盘了，但阅读深度量尺永久丢失，需要 --force 重跑该月
+    sidecar_lost = [r for r in results if r.get("month") in run_months
+                    and r.get("status") == "ok" and r.get("sidecar_ok") is False]
     logger.info("\n" + "=" * 60)
     logger.info("回填完成：成功 {} 个月 / 共 {}".format(len(ok), len(months)))
     logger.info("札记目录: {}".format(settings.processing.notes_dir))
     logger.info("=" * 60)
-    if errs or index_err is not None:
+    if errs or sidecar_lost or index_err is not None:
         # launchd 月度 job 无人值守：失败必须退非零 + 弹通知，否则整月缺失无人知晓
         parts = []
         if errs:
             parts.append("失败月份: {}".format(", ".join(sorted(r.get("month", "?") for r in errs))))
+        if sidecar_lost:
+            parts.append("sidecar 写失败需 --force 重跑: {}".format(
+                ", ".join(sorted(r.get("month", "?") for r in sidecar_lost))))
         if index_err is not None:
             parts.append("收尾索引刷新失败: {}".format(index_err))
         msg = "；".join(parts)

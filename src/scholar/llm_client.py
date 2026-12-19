@@ -105,6 +105,14 @@ class _RetryableHTTP(Exception):
     partial: str = ''
 
 
+class _NonSwitchableAgentError(RuntimeError):
+    """内部：claude CLI 针对**这一次请求**的确定性失败（超长 prompt、单篇 4xx 请求错误）。
+
+    换 provider 不会让同一个请求变合法，粘性切链只会把共享 `LLMClient` 上后续所有
+    正常请求一并推到下家。故原样抛给调用方，不触发 `_advance_chain`。
+    """
+
+
 # claude CLI headless（走 Claude 订阅，不需要 API key）。DeepSeek 欠费时的主力路径。
 _AGENT_PROVIDERS = {'claude-agent', 'claude_agent', 'claude', 'agent'}
 _AGENT_TIMEOUT = 600
@@ -158,6 +166,10 @@ _MAX_DEGRADED_STREAK = 3
 # CLI 把上游 HTTP 错误原样透传成 `API Error: <code> <detail>`。4xx 是确定性的请求
 # 错误（schema 非法、prompt 超长…），重试无意义；408/429 除外，那两个是瞬时的。
 _AGENT_API_ERR_RE = re.compile(r'api error:\s*(4\d\d)\b', re.I)
+# 单请求确定性失败：只与本次 prompt 有关，切链无益（见 _NonSwitchableAgentError）。
+_AGENT_TERM_PER_REQUEST = frozenset({'prompt_too_long', 'blocking_limit', 'rapid_refill_breaker'})
+# 这几个 4xx 仍属 provider 级（鉴权/欠费/禁用/模型不存在）或瞬时，不归入单请求失败
+_AGENT_PROVIDER_4XX = ('401', '402', '403', '404', '408', '429')
 _FATAL_CODE_RE = re.compile(r'\b(401|402|403)\b')
 _FATAL_PHRASES = ('quota', 'resource_exhausted', 'resource exhausted', 'api key',
                    'permission denied', 'payment required', 'insufficient balance')
@@ -464,6 +476,8 @@ class LLMClient:
 
     def _is_switchable(self, e: Exception) -> bool:
         """该异常是否意味着「当前 provider 不可用，应切换」（而非单次瞬时失败）。"""
+        if isinstance(e, _NonSwitchableAgentError):
+            return False
         # 重试循环耗尽后抛出的瞬时类错误：该 provider 当前不可用
         if isinstance(e, (_RetryableHTTP, httpx.TimeoutException, httpx.TransportError,
                           subprocess.TimeoutExpired)):
@@ -687,7 +701,10 @@ class LLMClient:
             # claude CLI 没有原生 json_mode，靠指令约束 + 事后剥 ``` 围栏
             prompt = prompt + "\n\n【输出要求】只输出一个合法 JSON 对象，不要任何解释文字或 Markdown 代码围栏。"
 
-        cmd = [conn['cli_path'], '-p', '--output-format', 'json', '--model', model]
+        # 纯文本补全：禁用全部内置工具与 MCP，任何需要授权的动作直接拒绝而不是挂起等待
+        cmd = [conn['cli_path'], '-p', '--tools', '', '--strict-mcp-config',
+               '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
+               '--output-format', 'json', '--model', model]
         try:
             _AGENT_CWD.mkdir(parents=True, exist_ok=True)
             cwd = str(_AGENT_CWD)
@@ -735,6 +752,11 @@ class LLMClient:
                     k in low for k in ('rate limit', 'usage limit', 'overloaded', 'timeout', '529'))):
                 raise _RetryableHTTP(
                     "claude CLI 可重试错误（terminal_reason={}）: {}".format(term, msg))
+            per_request = term in _AGENT_TERM_PER_REQUEST or (
+                bool(m) and m.group(1) not in _AGENT_PROVIDER_4XX)
+            if per_request and not self._is_content_refusal(RuntimeError(msg)):
+                raise _NonSwitchableAgentError(
+                    "claude CLI 请求失败（terminal_reason={}）: {}".format(term, msg))
             raise RuntimeError(
                 "claude CLI 调用失败（terminal_reason={}）: {}".format(term, msg))
 
