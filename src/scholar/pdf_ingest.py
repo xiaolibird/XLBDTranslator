@@ -27,7 +27,7 @@ from .schema import (
 from .closereading import (
     pdf_to_text, parse_closeread, _pdf_text_with_stats,
     call_llm_with_meta, apply_meta_to_closereading, chunk_models_from_metas, prompt_fingerprint,
-    meta_provenance,
+    meta_provenance, verify_citable_numbers,
 )
 from .research_profile import get_contamination_example_terms
 from ..utils.logger import get_logger
@@ -1283,6 +1283,8 @@ def ingest_pdf(pdf_path: Path, notes_dir: Path, month: str, llm, *,
         cr.chunk_models = chunk_models_from_metas(chunk_metas)
         if any(m is not None and m.fell_back for m in chunk_metas):
             cr.fell_back = True
+        # 草稿与 auto 链路同一道数值防线：「可引用证据」句的数字回查喂入全文
+        verify_citable_numbers(cr, full_text, label=meta.paper_id[:8])
 
     # 草稿状态（五态，语义见 write_bundle docstring）：
     #   有草稿 → ok / degraded（部分块失败）；无草稿 → api_error / empty / synth_failed。

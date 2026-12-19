@@ -946,17 +946,28 @@ def validate_synthesis(data: dict, evidences: Sequence[Evidence]
         all_refs_b = sorted(set(refs_b) | mine_b, key=lambda r: int(r[1:]))
         _check_grounding(pos_a, all_refs_a, ev_map, report, len(evidences), "分歧·一方")
         _check_grounding(pos_b, all_refs_b, ev_map, report, len(evidences), "分歧·另一方")
+        # 分歧说明对照两侧证据：它综述的正是这两侧，数字同样得在两侧原句里找得到
+        mine_n: set = set()
+        note = _free_text(d.get("note"), mine_n)
+        inline.update(mine_n)
+        _check_grounding(note, sorted(set(all_refs_a) | set(all_refs_b) | mine_n,
+                                      key=lambda r: int(r[1:])),
+                         ev_map, report, len(evidences), "分歧说明")
         disputes.append({
             "issue": issue,
             "position_a": pos_a, "refs_a": refs_a, "citekeys_a": _refs_to_keys(refs_a),
             "position_b": pos_b, "refs_b": refs_b, "citekeys_b": _refs_to_keys(refs_b),
-            "note": _free_text(d.get("note")),
+            "note": note,
         })
 
     gaps = [t for t in (_free_text(g) for g in (data.get("gaps") or [])) if t]
     summary = _free_text(data.get("summary"))
     used |= inline
     report.used_refs = len(used)
+    # 总述综合全页：匹配池取本页实际用到的全部证据
+    if used:
+        _check_grounding(summary, sorted(used, key=lambda r: int(r[1:])),
+                         ev_map, report, len(evidences), "总述")
     return {
         "summary": summary,
         "sections": sections,

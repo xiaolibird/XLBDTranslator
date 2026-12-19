@@ -37,6 +37,7 @@ from src.scholar.settings import load_scholar_settings  # noqa: E402
 from src.scholar.llm_client import LLMClient  # noqa: E402
 from src.scholar.paths import repo_path  # noqa: E402
 from src.scholar.notes_index import _atomic_write  # noqa: E402
+from src.scholar.closereading import number_tokens, unmatched_numbers  # noqa: E402
 from src.utils.logger import get_logger  # noqa: E402
 
 logger = get_logger("backfill_methods")
@@ -130,7 +131,7 @@ def load_ledger(notes_dir: Path) -> dict:
 def save_ledger(notes_dir: Path, ledger: dict) -> None:
     p = _ledger_path(notes_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write(p, json.dumps(ledger, ensure_ascii=False, indent=2))
 
 
 # ---------------- PDF → 带页码锚的全文 ----------------
@@ -251,9 +252,6 @@ def validate(sents: list) -> str:
     return ""
 
 
-# 数字 token 口径与 closereading.verify_citable_numbers 一致（去千分位后子串回查），
-# 额外认科学计数法（3e-4）：超参最常这么写，拆成裸的 3 和 4 去回查必然全中、等于没查。
-_NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?")
 _URL_RE = re.compile(r"https?://[^\s）】，。；、'\"()\[\]<>]+")
 
 
@@ -267,6 +265,8 @@ def fact_check(sents: list, body: str) -> tuple:
     取证链，这道防线必须盖到回填这条路。两种口径：
     · 数字（软）：「可引用证据」句里任一数字 token 在原文找不到 → tag 降级为 None
       （句子保留、内容不动，只是不再冒充可引用证据），与 auto 链路同款处置；
+      token 切分与判等复用 closereading.number_tokens/unmatched_numbers（token 级
+      numbers_match，科学计数法整体比值——超参最常写 3e-4，拆成裸 3 和 4 必然全中）；
     · URL（硬）：编出来的仓库地址会被可得性设卡当成「代码可得」写进札记，比错数字
       更毒——任一 URL 在原文里找不到，整批判不合格，走 backfill_one 的重试路径。
       对照用去空白的原文（PDF 抽取常把长 URL 折行）；模型偶尔会按 prompt 的
@@ -279,13 +279,12 @@ def fact_check(sents: list, body: str) -> tuple:
             if url in body_nospace or url.split("://", 1)[-1] in body_nospace:
                 continue
             return "URL 在原文中找不到（疑似编造）：{}".format(url), 0
-    body_num = body.replace(",", "")
+    pool = number_tokens(body)
     demoted = 0
     for s in sents:
         if s.get("tag") != "可引用证据":
             continue
-        missing = [t for t in _NUM_TOKEN_RE.findall(s["text"])
-                   if t.replace(",", "") not in body_num]
+        missing = unmatched_numbers(s["text"], pool)
         if missing:
             s["tag"] = None
             demoted += 1

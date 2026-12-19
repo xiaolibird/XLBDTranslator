@@ -831,7 +831,7 @@ def _grounding_result(text: str, refs: Sequence[str], ev_map: Dict[str, Any],
 _LEADING_MARK_RE = re.compile(r"^[\s❌❔⚠📌\ufe0f]+")
 
 # v3 页面里不该喂回合成 prompt 的东西（见 `_strip_v3_annotations`）
-_PREV_NOTICE_RE = re.compile(r"^>\s*⚠️?\s*本页(?:有\s*\d+\s*条论断审计|未经蕴含审计)")
+_PREV_NOTICE_RE = re.compile(r"^>\s*⚠️?\s*本页(?:有\s*\d+\s*条论断审计|未经蕴含审计|总述含)")
 _PREV_AUDIT_REASON_RE = re.compile(r"^\s+>\s*❌\s*审计：(.*)$")
 
 
@@ -956,8 +956,13 @@ def validate_qa(data: dict, evidences) -> Tuple[dict, QAValidationReport]:
     inline |= prose_inline
     used |= inline
     report.used_refs = len(used)
+    # answer 概括全页：数字接地的匹配池取本页实际用到的全部证据
+    answer_refs = sorted(used, key=lambda r: int(r[1:]))
+    if answer and answer_refs:
+        _check_grounding(answer, answer_refs, ev_map, report, len(evidences), "总述")
     return {
         "answer": answer,
+        "answer_ungrounded": _grounding_result(answer, answer_refs, ev_map, len(evidences)),
         "points": points,
         "caveats": caveats,
         "gaps": gaps,
@@ -1217,6 +1222,24 @@ def run_audit(llm, qa: dict, evidences, template: str, *, question: str = "",
                     ung_details.append({
                         "where": "论断", "numbers": list(chk.ungrounded), "text": it["text"],
                     })
+            # answer 的匹配池随丢弃的论断一起收窄，重算它的接地结果
+            ans_refs = sorted((kept_all_refs | set(qa["inline_refs"])) & set(ev_map),
+                              key=lambda r: int(r[1:]) if r[1:].isdigit() else 0)
+            answer = qa.get("answer") or ""
+            qa["answer_ungrounded"] = []
+            if answer and ans_refs:
+                pool = build_pool(*(part for r in ans_refs
+                                    for part in (ev_map[r].text, ev_map[r].title)))
+                chk = check_numbers(answer, pool, exempt=[len(evidences)])
+                n_chk += chk.total
+                n_der += len(chk.derived)
+                if chk.ungrounded:
+                    qa["answer_ungrounded"] = list(chk.ungrounded)
+                    n_ung_num += len(chk.ungrounded)
+                    n_ung_claims += 1
+                    ung_details.append({
+                        "where": "总述", "numbers": list(chk.ungrounded), "text": answer,
+                    })
             report.numbers_checked = n_chk
             report.numbers_derived = n_der
             report.ungrounded_numbers = n_ung_num
@@ -1371,6 +1394,9 @@ def render_qa_block(question: str, qa: dict, evidences, *,
             if note:
                 L += [note, ""]
         L += ["> {}".format(qa["answer"]), ""]
+        if qa.get("answer_ungrounded"):
+            L += ["> ⚠️ 本页总述含所引证据中未出现的数字：{}，引用前请回原句核对。".format(
+                "、".join(qa["answer_ungrounded"])), ""]
 
     if qa["points"]:
         L += ["## 依据", ""]

@@ -202,12 +202,23 @@ def segments_from_book(notes_dir: Path, manifest: BookManifest,
                        ) -> Tuple[List[PaperSegment], List[str], List[str],
                                   List[Tuple[Dict[str, Any], CloseReading]]]:
     """全书 final 章 bundle → PaperSegment 列表。返回 (segments, skipped, broken, accepted)；
-    `accepted` 是过了门禁的原始章数据，`book_pdf_specs` 要靠它取每章的 PDF 页段。"""
+    `accepted` 是过了门禁的原始章数据，`book_pdf_specs` 要靠它取每章的 PDF 页段。
+
+    引文回验门按**当前终稿**判：manifest 的 PDF 在场时，对每章 close_reading_final 现场
+    重跑 `verify_close_reading`（全书只建一次页索引）——bundle 里缓存的 quote_verify
+    是上次 `book_digest verify` 时的结果，终稿此后再改就不作数了。PDF 不在场时退回缓存
+    并告警。"""
     bdir = book_dir(notes_dir, manifest.slug)
     files = sorted(bdir.glob("*{}".format(CHAPTER_BUNDLE_SUFFIX))) if bdir.exists() else []
     skipped: List[str] = []
     broken: List[str] = []
     accepted: List[Tuple[Dict[str, Any], CloseReading]] = []
+    page_index = None
+    pdf = manifest.pdf_path or ""
+    live_verify = bool(files) and bool(pdf) and Path(pdf).is_file()
+    if files and not live_verify:
+        logger.warning("  ⚠️ {}：manifest.pdf_path 缺失或文件已不在（{}），引文回验沿用章 bundle "
+                       "缓存的 quote_verify".format(manifest.slug, pdf or "未记录"))
 
     for bf in files:
         try:
@@ -218,6 +229,19 @@ def segments_from_book(notes_dir: Path, manifest: BookManifest,
             logger.warning("  ⚠️ 读 bundle 失败 {}: {}".format(bf.name, e))
             broken.append(bf.name)
             continue
+        if live_verify and data.get("close_reading_final"):
+            try:
+                cr_now = _close_reading_from(data)
+            except Exception:                        # noqa: BLE001 — 结构非法由下方统一记 broken
+                cr_now = None
+            if cr_now is not None:
+                if page_index is None:
+                    from .book_ingest import page_index_for
+                    page_index = page_index_for(manifest)
+                from .quote_verify import verify_close_reading
+                number = int((data.get("chapter") or {}).get("number") or 0)
+                data = dict(data, quote_verify=verify_close_reading(
+                    cr_now, page_index, chapter=number).to_dict())
         gate = check_gates(data, quote_pass_min=quote_pass_min)
         if not gate.ok:
             logger.warning("  ⛔ {}：{}".format(bf.name, gate.reason))

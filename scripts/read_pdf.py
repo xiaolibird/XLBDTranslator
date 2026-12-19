@@ -98,6 +98,13 @@ def _expand_pdfs(paths, recursive: bool = False):
 
 def cmd_ingest(args):
     from src.scholar.pdf_ingest import ingest_pdf
+    if getattr(args, "profile", ""):
+        from src.scholar.research_profile import apply_profile_arg
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            logger.error("❌ {}".format(e))
+            return 2
     settings = _load_settings(args.config)
     proc = settings.processing
     notes_dir = Path(proc.notes_dir)
@@ -608,6 +615,34 @@ def _bundle_pdf_paths(mdir: Path) -> dict:
     return out
 
 
+def _verify_final_numbers(seg, data: dict, name: str) -> int:
+    """终稿「可引用证据」句的数字回查原 PDF 全文（与 ingest 草稿同一道防线），逐条打印降级句。
+
+    终稿是 agent 手写的，草稿阶段的回查管不到它。pdf_path 缺失或抽不出文本时打印
+    提示并跳过。返回降级句数。
+    """
+    from src.scholar.closereading import verify_citable_numbers
+    from src.scholar.pdf_ingest import extract_pdf_text
+    cr = seg.close_reading
+    if cr is None:
+        return 0
+    pdf = data.get("pdf_path") or ""
+    if not pdf or not Path(pdf).is_file():
+        print("   ⚠️ {}：pdf_path 缺失或文件已不在（{}），跳过终稿数字回查"
+              .format(name, pdf or "未记录"))
+        return 0
+    text = extract_pdf_text(Path(pdf))
+    if not text.strip():
+        print("   ⚠️ {}：PDF 抽不出文本，跳过终稿数字回查".format(name))
+        return 0
+    citable = [s for sec in cr.sections for s in sec.sentences if s.tag == "可引用证据"]
+    n = verify_citable_numbers(cr, text, label=name)
+    for s in citable:
+        if s.tag is None:
+            print("   ⚠️ {}：可引用证据数字回查不中，降级为普通句：{}".format(name, s.text))
+    return n
+
+
 def _collect_month_segments(mdir: Path, suffix: str):
     """扫当月 bundle → `(segments, skipped, broken, consumed)`。
 
@@ -680,6 +715,7 @@ def _collect_month_segments(mdir: Path, suffix: str):
         try:
             seg = segment_from_bundle(data)
             _inject_cross_check(seg, data.get("cross_check_report"))
+            _verify_final_numbers(seg, data, bf.name)
         except Exception as e:
             # bundle 的 close_reading_final / cross_check_report 是 agent 手写的 JSON，
             # 形状错误（tag 写成近义词、报告写成字符串）属常态失误。不隔离就是一份坏
@@ -1224,6 +1260,7 @@ def main():
     p_ing.add_argument("--context", default="",
                        help="本批阅读目的（拼进研究画像，只影响「对我研究的联想」一节；"
                             "如 \"景观-流形-缺失：本批为 A 层地基文献\"）")
+    p_ing.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
     p_ing.add_argument("--force", action="store_true",
                        help="覆盖已 final 的 bundle（默认跳过——覆盖会丢弃 agent 已写的核验成果）")
     p_ing.set_defaults(func=cmd_ingest)

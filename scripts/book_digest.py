@@ -90,6 +90,17 @@ def _kv(pairs):
     return out
 
 
+def _pdf_missing_hint(man) -> str:
+    """manifest.pdf_path 失效时的提示（含修复命令）；PDF 在场返回空串。"""
+    pdf = man.pdf_path or ""
+    if pdf and Path(pdf).is_file():
+        return ""
+    return ("⚠️ manifest.pdf_path 已失效（{}）：引文回验与原文截图都要读这份 PDF。\n"
+            "   修复：python scripts/book_digest.py manifest --slug {} --type {} <新PDF路径>\n"
+            "   （分诊结果与本书专属问题会保留；建 manifest 时用过的 --toc-csv/--page-offset/"
+            "--printed-toc-pages/--set 照原样带上）".format(pdf or "未记录", man.slug, man.entry_type))
+
+
 def _load(settings, slug):
     from src.scholar.book_ingest import BookManifest
     from src.scholar.book_notes import book_dir
@@ -436,6 +447,10 @@ def cmd_verify(args):
     settings = load_scholar_settings(args.config)
     man, bdir = _load(settings, args.slug)
     notes_dir = _notes_dir(settings)
+    hint = _pdf_missing_hint(man)
+    if hint:
+        print(hint)
+        return 1
     idx = page_index_for(man)
 
     files = sorted(bdir.glob("*{}".format(CHAPTER_BUNDLE_SUFFIX)))
@@ -528,6 +543,9 @@ def cmd_status(args):
         man.title or man.slug, len(man.chapters), man.toc_source or "无",
         "按 PDF 页标签" if man.page_labels else "{:+d}".format(man.page_offset)))
     print("   分诊 {}/{} 章；深读队列 {} 章".format(len(triage), len(man.chapters), len(sel)))
+    hint = _pdf_missing_hint(man)
+    if hint:
+        print("   " + hint)
     print()
     print("   章  分诊  队列  bundle    门禁")
     for c in man.chapter_objs():

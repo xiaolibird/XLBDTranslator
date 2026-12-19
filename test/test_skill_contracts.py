@@ -295,6 +295,7 @@ def test_skill_docs_and_agents_contracts_present():
 def _setup_book(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ch1_quotes: list[str], ch2_quotes: list[str]):
     notes_dir = tmp_path / "notes"
     notes_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "test.pdf").write_bytes(b"%PDF")      # cmd_verify 先确认 PDF 在场；页文本由下方打桩
     man = BI.BookManifest(
         slug="TestBook",
         pdf_path=str(tmp_path / "test.pdf"),

@@ -4,16 +4,114 @@ Deep Research API Integration
 用于调用 Gemini Deep Research 生成博士论文绪论和文献综述
 """
 import json
+import re
 import time
 from pathlib import Path
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from .llm_client import LLMClient
 from .schema import PaperSegment, ScholarSettings
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# 模型自写的参考文献节标题（任意级别 #，中英文）
+_REF_HEADING_RE = re.compile(
+    r"^(#{1,6})\s*(?:references?|bibliography|参考文献)\s*[:：]?\s*$", re.I | re.M)
+_HEADING_RE = re.compile(r"^(#{1,6})\s", re.M)
+# 编号引用组：[3] / [1, 4] / [2-5]
+_CITE_GROUP_RE = re.compile(r"\[(\d+(?:\s*[,，、–-]\s*\d+)*)\]")
+
+
+def _strip_model_references(content: str) -> Tuple[str, int]:
+    """剥掉模型自写的参考文献节（到下一个同级或更高级标题为止）。返回 (正文, 剥掉的节数)。"""
+    stripped = 0
+    while True:
+        m = _REF_HEADING_RE.search(content)
+        if m is None:
+            return content, stripped
+        level = len(m.group(1))
+        end = len(content)
+        for h in _HEADING_RE.finditer(content, m.end()):
+            if len(h.group(1)) <= level:
+                end = h.start()
+                break
+        content = content[:m.start()].rstrip() + "\n\n" + content[end:].lstrip()
+        stripped += 1
+
+
+def _expand_cite_group(group: str) -> List[int]:
+    """`1, 3-5` → [1, 3, 4, 5]；倒序区间按两个端点处理。"""
+    nums: List[int] = []
+    for part in re.split(r"\s*[,，、]\s*", group.strip()):
+        ends = [int(x) for x in re.split(r"\s*[–-]\s*", part)]
+        if len(ends) == 2 and ends[0] <= ends[1]:
+            nums.extend(range(ends[0], ends[1] + 1))
+        else:
+            nums.extend(ends)
+    return nums
+
+
+def format_reference(i: int, paper: PaperSegment) -> str:
+    """一条输入论文的书目行：`[i] 作者 (年). 标题. 期刊. DOI: x`，全部取自元数据。"""
+    meta = paper.metadata
+    line = "[{}] {} ({}). {}".format(
+        i,
+        ", ".join(meta.authors[:3]) + (" et al." if len(meta.authors) > 3 else ""),
+        meta.publication_date.year if meta.publication_date else "n.d.",
+        meta.title
+    )
+    if meta.journal:
+        line += ". {}".format(meta.journal)
+    if meta.doi:
+        line += ". DOI: {}".format(meta.doi)
+    return line
+
+
+def finalize_citations(content: str, papers: List[PaperSegment]) -> Tuple[str, Dict[str, int]]:
+    """落盘前的确定性引用后处理。返回 (定稿正文, 统计)。
+
+    prompt 只允许引用输入列表的 [1]..[N]，模型的书目输出一律不采信：
+      1. 剥掉模型自写的 `## References` / `## 参考文献` 节；
+      2. 正文中越界编号（<1 或 >N）改写为 `⚠️[越界引用:k]`，计数并告警；
+      3. 按输入 `papers` 元数据重建参考文献表——只列被有效引用的编号；正文没有任何
+         有效引用时按输入顺序列出全部输入文献并注明。
+    """
+    n = len(papers)
+    body, stripped = _strip_model_references(content or "")
+    cited: set = set()
+    bad: List[int] = []
+
+    def _fix(m):
+        nums = _expand_cite_group(m.group(1))
+        valid = [k for k in nums if 1 <= k <= n]
+        invalid = [k for k in nums if not 1 <= k <= n]
+        cited.update(valid)
+        if not invalid:
+            return m.group(0)
+        bad.extend(invalid)
+        kept = "[{}]".format(", ".join(str(k) for k in valid)) if valid else ""
+        return kept + "".join("⚠️[越界引用:{}]".format(k) for k in invalid)
+
+    body = _CITE_GROUP_RE.sub(_fix, body).rstrip()
+    if bad:
+        logger.warning("   ⚠️ 正文含 {} 处越界引用编号（有效范围 1..{}）：{}".format(
+            len(bad), n, " ".join(str(k) for k in bad[:10])))
+
+    if cited:
+        refs = [format_reference(k, papers[k - 1]) for k in sorted(cited)]
+        note = ""
+    else:
+        refs = [format_reference(i, p) for i, p in enumerate(papers, 1)]
+        note = "> 正文未出现有效编号引用，以下按输入顺序列出全部输入文献。\n\n"
+    stats = {
+        "n_input_papers": n,
+        "n_cited": len(cited),
+        "out_of_range": len(bad),
+        "stripped_model_references": stripped,
+    }
+    return body + "\n\n## 参考文献\n\n" + note + "\n\n".join(refs) + "\n", stats
 
 
 class DeepResearchClient:
@@ -104,7 +202,10 @@ class DeepResearchClient:
         # 调用 Deep Research API
         logger.info("\n[STEP 1] Calling Deep Research API...")
         result = self._call_deep_research(prompt)
-        
+        if result.get('success'):
+            result['content'], result['citation_check'] = finalize_citations(
+                result['content'], top_papers)
+
         # 保存输出
         if save_output and result.get('success'):
             output_file = self._save_result(result, research_topic)
@@ -188,10 +289,9 @@ You are helping a PhD student in Medical Informatics write the Introduction chap
    - Expected contributions
 
 ### 2. Citation Requirements
-- Use numbered citation format [1], [2], etc.
-- Include DOI when available
-- Prioritize recent publications (2022-2025)
-- Include both seminal works and recent advances
+- Cite only the input papers below, by their list number [1]..[{n}]
+- Never cite any work outside that list; do not invent papers, numbers, author-year citations or DOIs
+- A statement the listed papers cannot support is written without a citation
 
 ### 3. Writing Style
 - Academic and formal tone
@@ -205,14 +305,15 @@ You are helping a PhD student in Medical Informatics write the Introduction chap
 ## Output Format
 Please generate the thesis introduction in Markdown format with:
 - Clear section headers
-- Proper citations
-- Reference list at the end
+- Numbered citations restricted to [1]..[{n}]
+- No reference list: it is generated from the input metadata
 
 Begin generation:
 """.format(
             topic=research_topic,
             interests=self.settings.processing.research_interests,
             words=target_words,
+            n=len(papers),
             papers=papers_text
         )
 
@@ -222,18 +323,8 @@ Begin generation:
         """将论文格式化为 prompt 文本"""
         lines = []
         for i, paper in enumerate(papers, 1):
-            meta = paper.metadata
-            line = "[{}] {} ({}). {}".format(
-                i,
-                ", ".join(meta.authors[:3]) + (" et al." if len(meta.authors) > 3 else ""),
-                meta.publication_date.year if meta.publication_date else "n.d.",
-                meta.title
-            )
-            if meta.journal:
-                line += ". {}".format(meta.journal)
-            if meta.doi:
-                line += ". DOI: {}".format(meta.doi)
-            
+            line = format_reference(i, paper)
+
             # 添加摘要摘要（如果有翻译）
             if paper.translated_abstract:
                 abstract_preview = paper.translated_abstract[:200]
@@ -345,6 +436,7 @@ Begin generation:
             'prompt_length': result.get('prompt_length'),
             'output_length': result.get('output_length'),
             'generated_at': result.get('generated_at'),
+            'citation_check': result.get('citation_check'),
             'md_file': str(md_file)
         }
         meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -367,10 +459,13 @@ Begin generation:
         """
         logger.info("Generating {} literature review for: {}".format(review_type, focus_area))
         
+        papers = self._cap_review_papers(papers)
         prompt = self._build_review_prompt(papers, focus_area, review_type)
         result = self._call_deep_research(prompt)
-        
+
         if result.get('success'):
+            result['content'], result['citation_check'] = finalize_citations(
+                result['content'], papers)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_file = self.output_dir / "lit_review_{}_{}.md".format(
                 focus_area.replace(" ", "_")[:20], timestamp
@@ -380,6 +475,15 @@ Begin generation:
         
         return result
     
+    @staticmethod
+    def _cap_review_papers(papers: List[PaperSegment]) -> List[PaperSegment]:
+        """超过 30 篇时按优先级取 top-30（与 generate_thesis_introduction 走
+        _select_top_papers 的做法一致，砍尾留痕）。"""
+        if len(papers) > 30:
+            logger.info("  文献综述仅取优先级前 30/{} 篇进 prompt".format(len(papers)))
+            papers = sorted(papers, key=lambda p: p.priority_score, reverse=True)[:30]
+        return papers
+
     def _build_review_prompt(
         self,
         papers: List[PaperSegment],
@@ -387,12 +491,7 @@ Begin generation:
         review_type: str
     ) -> str:
         """构建文献综述 prompt"""
-        # 超过 30 篇时按优先级取 top-30（此前按传入顺序静默砍尾：调用方传 100 篇，
-        # 后 70 篇无声丢弃且无任何留痕，与 generate_thesis_introduction 走
-        # _select_top_papers 的做法不一致）。
-        if len(papers) > 30:
-            logger.info("  文献综述仅取优先级前 30/{} 篇进 prompt".format(len(papers)))
-            papers = sorted(papers, key=lambda p: p.priority_score, reverse=True)[:30]
+        papers = self._cap_review_papers(papers)
         papers_text = self._format_papers_for_prompt(papers)
         
         return """# Task: Generate {type} Literature Review
@@ -414,18 +513,20 @@ Begin generation:
 4. Future directions
 
 ## Citation Requirements
-- Cite every claim using the paper's list number below, e.g. [3] or (Author, Year)
-- The bracketed number must match that paper's numbering in "Papers for Review" below
-- Prefer the input papers below; do not invent papers or numbers not present in the list
+- Cite only the papers listed in "Papers for Review" below, by their list number [1]..[{n}]
+- Never cite any work outside that list; do not invent papers, numbers, author-year citations or DOIs
+- A statement the listed papers cannot support is written without a citation
 
 ## Papers for Review
 {papers}
 
 ## Output
 Generate a comprehensive literature review in academic style, in Markdown
-with clear section headers and a reference list at the end.
+with clear section headers. Do not write a reference list: it is generated
+from the input metadata.
 """.format(
             type=review_type.title(),
             area=focus_area,
+            n=len(papers),
             papers=papers_text
         )

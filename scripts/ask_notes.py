@@ -80,7 +80,9 @@ from src.scholar.embed_store import (                                     # noqa
     read_index_generated_at,
 )
 from src.scholar.llm_client import LLMClient                              # noqa: E402
-from src.scholar.research_profile import get_default_research_interests   # noqa: E402
+from src.scholar.research_profile import (                                 # noqa: E402
+    apply_profile_arg, get_default_research_interests, get_topics_file,
+)
 from src.scholar.notes_index import (                                     # noqa: E402
     keepers_by_citekey, load_index_file, write_if_changed,
 )
@@ -603,6 +605,7 @@ def main() -> int:
                          "缺省按问题文本自动生成——同一个问题因此总是落在同一页上。"
                          "不能与 --reask/--reask-all 同用（那两者已经知道目标 slug）")
     ap.add_argument("--config", default="config/scholar.env")
+    ap.add_argument("--profile", default="", help="激活研究方向 profile 名（覆盖 active_profile）")
     ap.add_argument("--prompt", default=Q.DEFAULT_PROMPT, help="合成 prompt 模板")
     ap.add_argument("--max-evidence", type=int, default=_UNSET,
                     help="喂给 LLM 的证据上限（默认 {}，上界 {}——超过按越界拒绝，"
@@ -625,9 +628,9 @@ def main() -> int:
                          "一句）。配合 --reask 的覆盖/沿用语义同 --max-evidence".format(
                              Q.DEFAULT_QA_PER_PAPER_CAP, Q.ASK_NUMERIC_UPPER_BOUND,
                              T.DEFAULT_PER_PAPER_CAP))
-    ap.add_argument("--topics-config", default="config/topics.yaml",
-                    help="概念页配置；用来提示「这个问题已经有一页概念页在回答」，"
-                         "以及给 gaps 回查提供概念页问题。读不出就跳过这两项")
+    ap.add_argument("--topics-config", default=None,
+                    help="概念页配置（默认取激活 profile 的 topics_file）；用来提示「这个问题"
+                         "已经有一页概念页在回答」，以及给 gaps 回查提供概念页问题。读不出就跳过这两项")
     ap.add_argument("--role", action="append", default=None,
                     choices=["citable", "refutable", "method", "all"],
                     help="只用该角色的证据（可重复）；缺省三者都要。`--role all` 显式清空角色限制"
@@ -707,6 +710,15 @@ def main() -> int:
         ap.error("--theory-min-sim 必须落在 [-1, 1] 区间内（收到 {}）".format(args.theory_min_sim))
     if args.max_evidence is not _UNSET and args.max_evidence <= 0:
         ap.error("--max-evidence 必须 ≥ 1（收到 {}）".format(args.max_evidence))
+
+    if args.profile:
+        try:
+            apply_profile_arg(args.profile)
+        except (ValueError, FileNotFoundError) as e:
+            print("❌ {}".format(e), file=sys.stderr)
+            return 2
+    if not args.topics_config:
+        args.topics_config = str(get_topics_file())
 
     cfg = repo_path(args.config)
     settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()

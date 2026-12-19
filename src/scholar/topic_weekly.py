@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import coverage as cov
+from . import grounding
 from . import topics as T
 from .notes_index import write_if_changed
 from .vault import GEN_END, split_frontmatter
@@ -490,6 +491,43 @@ def _synthesize(llm, template: str, changes: Sequence[Dict[str, Any]], *,
     return parse_digest_synthesis(raw, [x["slug"] for x in changes])
 
 
+def _mask_meta_counts(text: str, counts: Sequence[int]) -> str:
+    """只掩去明确计数短语里的正整数元计数，不把 0 或同值指标数字加入全局豁免。"""
+    pos = sorted({int(n) for n in counts if isinstance(n, int) and n > 0}, reverse=True)
+    if not pos:
+        return text
+    pat = re.compile(
+        r"(?<![\d.\-−])(?:" + "|".join(str(n) for n in pos)
+        + r")\s*(?:篇|个(?:页面|页|概念)?|页|条|项)"
+    )
+    return pat.sub(" ", text)
+
+
+def _flag_ungrounded(text: str, pool: str, exempt: Sequence[int]) -> str:
+    chk = grounding.check_numbers(_mask_meta_counts(text, exempt), pool)
+    if not chk.ungrounded:
+        return text
+    return "{}（⚠️ 含页面正文中未出现的数字：{}）".format(text, "、".join(chk.ungrounded))
+
+
+def flag_ungrounded_numbers(synthesis: Dict[str, Any],
+                            changes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """模型写的增量摘要逐条做数字接地：分页条目对照该页周初+最新正文，速览对照全部
+    变化页正文。找不到出处的数字原样保留，条目末尾追加提示。
+
+    豁免本周新进证据的论文篇数（速览另豁免变化页数）——这两个数来自 prompt 里的
+    元信息而不是正文。"""
+    pools = {x["slug"]: "{}\n{}".format(x["before"], x["after"]) for x in changes}
+    n_keys = {x["slug"]: len(x.get("new_citekeys") or []) for x in changes}
+    pages = {slug: [_flag_ungrounded(b, pools.get(slug, ""), [n_keys.get(slug, 0)])
+                    for b in bullets]
+             for slug, bullets in (synthesis.get("pages") or {}).items()}
+    overview_exempt = [len(changes), sum(n_keys.values())]
+    overview = [_flag_ungrounded(b, "\n".join(pools.values()), overview_exempt)
+                for b in (synthesis.get("overview") or [])]
+    return dict(synthesis, overview=overview, pages=pages)
+
+
 def _review_lines(item: Dict[str, Any], cached_note: str = "") -> Tuple[List[str], str]:
     """质检信号只从程序报告/frontmatter 生成，不让模型编。
 
@@ -909,7 +947,8 @@ def generate_weekly_digest(llm, topics_dir, results: Sequence[T.TopicResult],
     synthesis: Dict[str, Any] = {"overview": [], "pages": {}}
     degraded = False
     try:
-        synthesis = _synthesize(llm, template, changes, week=week, model=model)
+        synthesis = flag_ungrounded_numbers(
+            _synthesize(llm, template, changes, week=week, model=model), changes)
     except Exception as exc:
         degraded = True
         logger.warning("   ⚠️ 周报自动综合失败，改用原文差分：{}: {}".format(

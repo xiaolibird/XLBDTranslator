@@ -19,6 +19,7 @@ from .schema import (
 from .fulltext import (
     ipv4_client, resolve_oa_pdf, europepmc_fulltext, europepmc_pmcid,
 )
+from . import grounding
 from ..utils.logger import get_logger
 from ..utils.json_tools import loads_lenient, strip_code_fences as _strip_json
 
@@ -597,7 +598,24 @@ def parse_closeread(response: str) -> Optional[CloseReading]:
     return CloseReading(sections=sections)
 
 
-_NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
+# 科学计数法整体成 token（3e-4、1.2E-05）：交给 grounding 会被拆成裸的 3/1.2，
+# 而裸 3 在任何正文里都找得到，等于没查。float() 认这种写法，numbers_match 可直接比。
+_SCI_RE = re.compile(
+    r"(?:(?<![\d.%])(?<![" + grounding._LETTER + r"])-)?"
+    r"(?<![\dA-Za-z.])\d+(?:\.\d+)?[eE][+-]?\d+(?![\dA-Za-z])"
+)
+
+
+def number_tokens(text: str) -> set:
+    """文本里的数字 token 集合：科学计数法整体抽出，其余走 `grounding.pool_numbers`。"""
+    t = grounding.norm(text)
+    return set(_SCI_RE.findall(t)) | grounding.pool_numbers(_SCI_RE.sub(" ", t))
+
+
+def unmatched_numbers(text: str, pool: set) -> List[str]:
+    """`text` 中在数字 token 池 `pool` 里找不到等价项的 token（按 numbers_match 判等）。"""
+    return sorted(t for t in number_tokens(text)
+                  if not any(grounding.numbers_match(t, p) for p in pool))
 
 
 def verify_citable_numbers(cr: CloseReading, body_text: str, label: str = "") -> int:
@@ -605,19 +623,19 @@ def verify_citable_numbers(cr: CloseReading, body_text: str, label: str = "") ->
 
     这些句子会进 highlight/向量库/scholar-write 取证链，被当成可溯源事实直接写进
     论文——一个模型编出来（或自行换算出来）的数字在下游没有任何再核验的机会。
-    校验口径故意保守：数字 token 去千分位逗号后做子串匹配，任一 token 在正文里
-    找不到 → 该句 tag 降级为 None（句子保留、内容不动，只是不再冒充可引用证据），
-    逐句留告警。换算/改写过的数字（0.44→44%）也会被降级——无法逐字溯源的数字
-    本来就不该顶着「可引用」进库。返回降级句数。
+    判据与 topics/qa 的接地检查同源：句子与正文各自切成数字 token，按
+    `grounding.numbers_match` 逐 token 判等——`0.85` 不会被 `0.853` 接住、`48` 不会
+    被 `1948` 接住；`1,234`↔`1234`、`0.488`↔`48.8%` 视为同一事实；科学计数法整体
+    比值（`3e-4`↔`0.0003`）。任一 token 无处溯源 → 该句 tag 降级为 None（句子保留、
+    内容不动，只是不再冒充可引用证据），逐句留告警。返回降级句数。
     """
-    body_norm = body_text.replace(",", "")
+    pool = number_tokens(body_text)
     demoted = 0
     for sec in cr.sections:
         for s in sec.sentences:
             if s.tag != "可引用证据":
                 continue
-            missing = [t for t in _NUM_TOKEN_RE.findall(s.text)
-                       if t.replace(",", "") not in body_norm]
+            missing = unmatched_numbers(s.text, pool)
             if missing:
                 s.tag = None
                 demoted += 1
