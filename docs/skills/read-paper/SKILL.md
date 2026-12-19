@@ -50,7 +50,7 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 **残留的 draft bundle ≠ 待办**：ingest 失败会留下 draft，而那篇论文完全可能后来由别的路径读完了。
 所以看到 draft 先按 citekey / 标题查 `literature_index.json`：
 ```bash
-python3 -c "
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 -c "
 import json;ps=json.load(open('output/scholar_notes/literature_index.json'))['papers']
 for p in ps:
     if '关键词' in (p.get('title') or ''):
@@ -101,7 +101,7 @@ for p in ps:
 - 先基于**你自己的通读**写分节精读；
 - 再打开 bundle 的 `close_reading_script`，**逐条比对**：每个数字、效应量、样本量、方法主张都回到 PDF 原文核验；
 - 分歧一律**以你从 PDF 亲证的为准**；脚本有而你漏的，抽查属实才保留；脚本编造/串页的，删。
-- **自动数值与逐字引文防线**：脚本侧在产出 `CloseReading` 出口强制运行 `verify_citable_numbers`（将「可引用证据」中数字未能回查到喂入正文的句子降级为普通句，防模型改写/换算或编造数字）；核验包含逐字引句或页码定位时，可用 `src/scholar/quote_verify.py`（`quote_verify`）与下方 `shot_pdf.py` 截图双轨复核原文，不放过抄错或串页。
+- **自动数值与逐字引文防线**：`verify_citable_numbers` 按 token 级等值比对（拦截子串假命中与编造数字，容忍 `0.488`↔`48.8%`、`3e-4`↔`0.0003` 等值写法，将未能回查到正文的「可引用证据」降级为普通句），在 `ingest` 草稿与 `finalize`/`regen` 终稿出口共同执行（终稿需 `pdf_path` 在场且可抽取文本）；核验包含逐字引句或页码定位时，可用 `src/scholar/quote_verify.py`（`quote_verify`）与下方 `shot_pdf.py` 截图双轨复核原文，不放过抄错或串页。
 
 🖼 **核对数字、表格、图时，看原文版面截图，别只信抽取出来的文本**（2026-09-20 起）：
 ```bash
@@ -180,7 +180,7 @@ PDF（Downloads、会话临时目录……）会被**移动**到 `Reading/<目�
 - `finalize --reading-dir 2026-09-20-SM源头`：显式指定（**一批论文有共同主题时用这个**，目录名 = `日期-主题`）；
 - 不指定时：桶名带日期（`--month 2026-09-11-异配图GNN`）就用桶名；纯月份桶用精读当天建纯日期目录。
 - 已在 Reading 下的 PDF **不挪、不改名**（那是用户手工摆好的）；`⚠️ pdf_path 是死链` 表示文件已经不在了，要重新下载。
-- 不想搬加 `--no-home`；事后补跑：`PYTHONPATH=. python scripts/relink_manual_pdfs.py --month <月> --home [--reading-dir <名>] --apply`（不加 `--apply` 是 dry-run）。
+- 不想搬加 `--no-home`；事后补跑：`PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/relink_manual_pdfs.py --month <月> --home [--reading-dir <名>] --apply`（不加 `--apply` 是 dry-run）。
 - **agent 自己下载来读的 PDF 别放会话临时目录**——会话一结束就没了。直接下到 `Reading/<日期-主题>/` 再 ingest。
 - 书籍系列（`read-book`）不走这一步：书的路径同时写在 `books/<书>/book.manifest.json` **和各章 json** 里，要手动一起改。
 
@@ -219,7 +219,7 @@ PDF（Downloads、会话临时目录……）会被**移动**到 `Reading/<目�
 - 确实要中断：直接 Ctrl+C / kill 父进程即可，子进程组会一并终止（SIGTERM/SIGINT/SIGHUP 都转发；
   `kill -9` 拦不住，那时用 `pgrep -f build_topics.py` 手动清）。中断的代价是**本轮概念页不刷新**，
   归档本身（md/sidecar/索引/向量库）已完成，无需重跑 finalize；补概念页跑
-  `PYTHONPATH=. python3.12 scripts/build_topics.py --affected-by-note "<本月手动精读 md 路径>"`。
+  `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/build_topics.py --affected-by-note "<本月手动精读 md 路径>"`。
 - 若「向量库已同步」都没打印、进程就长时间 0% CPU，才是真的卡在向量同步（多为 Ollama 没起来）：
   抓栈（`py-spy dump --pid <pid>` 或 `sample <pid> 5`）再 kill，随后起 Ollama 补跑一次增量同步：
 ```bash

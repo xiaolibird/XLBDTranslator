@@ -30,7 +30,7 @@ Python：`/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12`
 ### 1. manifest —— 建结构脊柱
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py manifest <pdf> \
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py manifest <pdf> \
   --slug <BookSlug> --type book|chapter \
   [--printed-toc-pages 5-10] [--split-level 2] [--page-offset -12] \
   --set title="…" --set "authors=A; B" --set edition=3rd \
@@ -78,8 +78,8 @@ PYTHONPATH=. python3.12 scripts/book_digest.py manifest <pdf> \
 或问得比它更具体/更抽象的？」把它们补上再分诊。
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py questions --slug <Slug>          # 看当前轴
-PYTHONPATH=. python3.12 scripts/book_digest.py questions --slug <Slug> \
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py questions --slug <Slug>          # 看当前轴
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py questions --slug <Slug> \
   --add "slug|标题|这一问要问什么"
 ```
 
@@ -88,8 +88,8 @@ PYTHONPATH=. python3.12 scripts/book_digest.py questions --slug <Slug> \
 ### 3. triage —— 逐章打分，产出深读队列
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py triage --slug <Slug>            # dry-run
-PYTHONPATH=. python3.12 scripts/book_digest.py triage --slug <Slug> --apply
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py triage --slug <Slug>            # dry-run
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py triage --slug <Slug> --apply
 ```
 
 每章 1 次 LLM 调用（只喂章标题+子节+首尾几页，不喂全章）。产出
@@ -101,7 +101,7 @@ PYTHONPATH=. python3.12 scripts/book_digest.py triage --slug <Slug> --apply
 ### 4. read —— 建 draft bundle 并亲读
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py read --slug <Slug> --apply
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py read --slug <Slug> --apply
 # 只读指定章：--only 7,14-15
 ```
 
@@ -158,7 +158,7 @@ bundle >30KB 时分步落盘（同 read-paper 第 4 步的占位符事故）。
 ### 5. verify —— 引文回验（**不可跳过，未达标退出码 1 硬门禁**）
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py verify --slug <Slug> [--min-rate 0.8] [--slack 1]
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py verify --slug <Slug> [--min-rate 0.8] [--slack 1]
 ```
 
 把每条逐字引句归一化后 grep 回被引页 `±slack`（默认 ±1）。`quote_verify` 的 `PageIndex` 支持**跨页匹配**（自动剔除短行页眉页脚后拼接相邻页 `_joined([p1, p2])`，并附带去连字符重跑，连全书兜底 `find_anywhere` 同样覆盖相邻跨页；若跨页之间夹着独立图表标题块，仍建议拆回单页引句）。未通过的会打印原因：
@@ -174,7 +174,7 @@ PYTHONPATH=. python3.12 scripts/book_digest.py verify --slug <Slug> [--min-rate 
 ### 6. finalize —— 归档
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py finalize --slug <Slug>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py finalize --slug <Slug>
 ```
 
 三道门全过的章 → 札记四件套 + 刷索引。门禁：有 `cross_check_report`、
@@ -185,8 +185,8 @@ PYTHONPATH=. python3.12 scripts/book_digest.py finalize --slug <Slug>
 
 随后确认可检索（**dense 模式**，hybrid 按 RRF 名次排序、且默认再经 reranker 重排，都会给假阴性；dense 默认不重排、按余弦降序）：
 ```bash
-PYTHONPATH=. python3.12 scripts/notes_embed.py                       # 增量同步
-PYTHONPATH=. python3.12 scripts/notes_search.py "<该章核心论断>" \
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_embed.py                       # 增量同步
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py "<该章核心论断>" \
   --book <书的 citekey> --mode dense --min-score 0.62 --cite
 ```
 `--cite` 会输出带页码定位符的引用串 `[@little2020rubin, p. 247]`。
@@ -194,14 +194,14 @@ PYTHONPATH=. python3.12 scripts/notes_search.py "<该章核心论断>" \
 ### 7. 随时看进度
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py status --slug <Slug>
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py status --slug <Slug>
 ```
 逐章列出分诊分、是否在队列、bundle 状态与门禁结论。
 
 ## 旧手工 digest 的导入
 
 ```bash
-PYTHONPATH=. python3.12 scripts/book_digest.py import-legacy --slug <Slug> \
+PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/book_digest.py import-legacy --slug <Slug> \
   --dir <旧 digest 目录> [--apply]
 ```
 

@@ -177,7 +177,7 @@ def run_digest(args, settings):
     # 黑白名单词表来自配置链路：schema 默认值 <- env (PROCESSING__WHITELIST/BLACKLIST)
     # <- CLI。不再在这里硬编码覆盖（曾导致 env 配置静默失效）。
 
-    # Dry run 不发任何 LLM 调用，过滤强制回退关键词模式，且跳过外部网络检索
+    # Dry run 不发任何 LLM 调用，过滤强制回退关键词模式，且跳过外部网络检索与写库/标已读
     if args.dry_run:
         if settings.processing.filter_mode == 'llm':
             settings.processing.filter_mode = 'keyword'
@@ -185,7 +185,11 @@ def run_digest(args, settings):
         settings.processing.external_sources_enabled = False
         settings.processing.frontier_radar_enabled = False
         settings.processing.zotero_enabled = False
+        settings.processing.translate_abstracts = False
+        settings.processing.generate_summary = False
+        settings.processing.auto_mark_read = False
         logger.info("Dry Run 模式：跳过 PubMed/arXiv 外部检索、前沿雷达与 Zotero 写库（不发网络请求）")
+        logger.info("Dry Run 模式：仅获取和解析邮件")
 
     # 打印启动信息
     logger.info("=" * 60)
@@ -220,13 +224,6 @@ def run_digest(args, settings):
             sys.exit(1)
         # deepseek / openai-compatible 的密钥校验交给 workflow._create_llm_client
         #（支持回退复用 config/config.env 的 API__OPENAI_API_KEY）
-
-    # Dry run 模式
-    if args.dry_run:
-        settings.processing.translate_abstracts = False
-        settings.processing.generate_summary = False
-        settings.processing.auto_mark_read = False
-        logger.info("Dry Run 模式：仅获取和解析邮件")
 
     # 按月/区间回填：显式日期区间，且默认不标已读历史邮件
     month_range = _parse_month_range(args)
@@ -499,15 +496,17 @@ def main():
                                help='对高优先级 top-N 做全文精读（下 PDF 抽全文 → 强模型 → 句级三色联想）')
         zt_parser.add_argument('--debug', action='store_true', help='启用调试模式')
 
-        # 解析参数
-        args = parser.parse_args()
-
-        # 如果没有提供子命令，默认使用 digest
-        if args.command is None:
+        # 解析参数：无参数或首个非 -h/--help 参数不是已知子命令时，交由 legacy_parser 解析
+        subcommands = {'digest', 'deep-research', 'zotero'}
+        argv = sys.argv[1:]
+        first_arg = next((a for a in argv if a not in ('-h', '--help')), None)
+        if argv and (first_arg is None or first_arg in subcommands):
+            args = parser.parse_args(argv)
+        else:
             # 为了向后兼容，解析旧格式的参数（与 digest 子命令共用 add_digest_arguments）
             legacy_parser = argparse.ArgumentParser()
             add_digest_arguments(legacy_parser)
-            args = legacy_parser.parse_args()
+            args = legacy_parser.parse_args(argv)
             args.command = 'digest'
 
         # 加载配置（F1 收敛：加载/锚定统一走 load_scholar_settings，契约见其 docstring）。
@@ -519,6 +518,8 @@ def main():
         if args.debug:
             import logging
             logging.basicConfig(level=logging.DEBUG)
+            logger.remove()
+            logger.add(sys.stderr, level="DEBUG")
 
         # 执行对应命令
         if args.command == 'digest':

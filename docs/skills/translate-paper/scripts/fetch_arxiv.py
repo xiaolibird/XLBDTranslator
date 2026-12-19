@@ -4,12 +4,15 @@
 用法: fetch_arxiv.py <arXiv id 或链接> <工作目录> [--provided-file <本地 PDF/TeX/目录>]
 用户提供模式离线运行；链接模式保留许可检查。meta.json 区分许可与翻译依据。
 """
+from __future__ import annotations
+
 import argparse
-import shutil
 import gzip
+import html
 import io
 import json
 import re
+import shutil
 import sys
 import tarfile
 import urllib.request
@@ -36,7 +39,15 @@ def get(url: str) -> bytes:
 
 def classify(abs_html: str) -> tuple[str, str, str]:
     """返回 (许可名, 许可 URL, verdict)。verdict ∈ allow / block / unknown。"""
-    m = re.search(r"creativecommons\.org/(licenses|publicdomain)/([a-z-]+)/([\d.]+)/?", abs_html)
+    sec = re.search(
+        r"""<div[^>]*\bclass=["'][^"']*\babs-license\b[^"']*["'][^>]*>(.*?)</div>""",
+        abs_html,
+        re.S | re.I,
+    )
+    if not sec:
+        return "未声明（默认 arXiv 分发许可）", "", "block"
+    lic_html = sec.group(1)
+    m = re.search(r"creativecommons\.org/(licenses|publicdomain)/([a-z-]+)/([\d.]+)/?", lic_html)
     if m:
         kind, code, ver = m.groups()
         url = f"https://creativecommons.org/{kind}/{code}/{ver}/"
@@ -45,7 +56,7 @@ def classify(abs_html: str) -> tuple[str, str, str]:
         if code in BLOCK_CC:
             return f"{BLOCK_CC[code]} {ver}", url, "block"
         return f"CC {code} {ver}", url, "unknown"
-    m = re.search(r"arxiv\.org/licenses/([a-z-]+)/([\d.]+)/?", abs_html)
+    m = re.search(r"arxiv\.org/licenses/([a-z-]+)/([\d.]+)/?", lic_html)
     if m:
         code, ver = m.groups()
         url = f"http://arxiv.org/licenses/{code}/{ver}/"
@@ -54,7 +65,7 @@ def classify(abs_html: str) -> tuple[str, str, str]:
 
 
 def meta_tags(abs_html: str, name: str) -> list[str]:
-    return [m for m in re.findall(rf'<meta name="{name}" content="([^"]*)"', abs_html)]
+    return [html.unescape(m) for m in re.findall(rf'<meta name="{name}" content="([^"]*)"', abs_html)]
 
 
 def extract(blob: bytes, dest: Path) -> list[str]:
@@ -64,7 +75,10 @@ def extract(blob: bytes, dest: Path) -> list[str]:
             safe = [m for m in tf.getmembers()
                     if not (m.name.startswith("/") or ".." in Path(m.name).parts)
                     and (m.isfile() or m.isdir())]
-            tf.extractall(dest, members=safe)
+            if sys.version_info >= (3, 12):
+                tf.extractall(dest, members=safe, filter="data")
+            else:
+                tf.extractall(dest, members=safe)
             return [m.name for m in safe if m.isfile()]
     except tarfile.ReadError:
         pass
@@ -84,10 +98,15 @@ def find_toplevel(dest: Path) -> str | None:
     readme = dest / "00README.json"
     if readme.exists():
         try:
+            root = dest.resolve()
             for s in json.loads(readme.read_text())["sources"]:
                 if s.get("usage") == "toplevel":
-                    return s["filename"]
-        except (KeyError, ValueError):
+                    fn = s.get("filename")
+                    if isinstance(fn, str) and fn:
+                        cand = (dest / fn).resolve()
+                        if cand.is_relative_to(root) and cand.is_file():
+                            return str(cand.relative_to(root))
+        except (KeyError, ValueError, TypeError, AttributeError):
             pass
     cands = [p for p in dest.rglob("*.tex")
              if re.search(r"^\s*\\documentclass", p.read_text(errors="ignore"), re.M)]

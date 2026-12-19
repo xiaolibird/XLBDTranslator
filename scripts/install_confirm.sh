@@ -9,7 +9,7 @@
 # 与既有 job 互不影响；复用同一 python 实体二进制 → TCC 完全磁盘访问无需再授权。
 # 本脚本只读写 ~/Library/LaunchAgents 里它自己的 label，不碰 digest / weekly-ingest / monthly 的 plist。
 #
-# 安装后验证（会立刻触发一次，有待确认论文时会真的弹窗）:
+# 安装后验证（会立刻触发一次 auto_triage.py 自动筛选并写报告）:
 #   launchctl kickstart gui/$(id -u)/com.xlbd.scholar-confirm
 #   tail -f ~/Library/Logs/xlbd-scholar-digest/cron_confirm.log
 # ============================================================

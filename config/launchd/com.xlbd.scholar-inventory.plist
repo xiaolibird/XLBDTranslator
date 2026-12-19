@@ -14,9 +14,9 @@
     与那几个 job 无共享写目标，撞上也只是抢带宽。
   - **不设 RunAtLoad**：与备份 job 不同，漏跑一天没有任何损失（第二天补上即可），
     而 RunAtLoad 会让每次登录都白烧一次当日额度。
-  - `--resume-from latest` 自己挑最新报告，不必每天改命令。
+  - resume-from 参数设为 latest（双连字符，见该脚本 -h），自己挑最新报告，不必每天改命令。
   - **自停**：脚本在「没有待重查条目」时直接退出、不写新报告；届时用
-    `bash scripts/install_inventory_resume.sh --uninstall` 摘掉本 job（不会自动摘，
+    `bash scripts/install_inventory_resume.sh` 加 uninstall 参数（双连字符）摘掉本 job（不会自动摘，
     留着也只是每天空跑一次、不产生副作用）。
   - TCC：与既有 5 个 job 复用同一 python 实体二进制，无需重复授权。
 -->

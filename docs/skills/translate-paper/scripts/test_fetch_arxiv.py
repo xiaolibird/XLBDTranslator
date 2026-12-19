@@ -51,7 +51,13 @@ class InputTests(unittest.TestCase):
                 self.assertFalse((root / 'work/meta.json').exists())
 
     def test_remote_nonexclusive_nd_unknown_stop_before_download(self):
-        for license_html in ['https://arxiv.org/licenses/nonexclusive-distrib/1.0/', 'https://creativecommons.org/licenses/by-nd/4.0/', 'no license']:
+        cases = [
+            '<div class="abs-license"><a href="https://arxiv.org/licenses/nonexclusive-distrib/1.0/">arXiv</a></div>',
+            '<div class="abs-license"><a href="https://creativecommons.org/licenses/by-nd/4.0/">CC BY-ND</a></div>',
+            '<div class="abstract">Code under https://creativecommons.org/licenses/by/4.0/</div>',
+            'no license',
+        ]
+        for license_html in cases:
             with self.subTest(license=license_html), tempfile.TemporaryDirectory() as tmp, patch.object(m, 'get', return_value=license_html.encode()) as get:
                 root = Path(tmp)
                 self.assertEqual(self.run_cli(root), 3)
@@ -65,7 +71,8 @@ class InputTests(unittest.TestCase):
             info = tarfile.TarInfo('main.tex')
             info.size = len(tex)
             tf.addfile(info, io.BytesIO(tex))
-        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'get', side_effect=[b'https://creativecommons.org/licenses/by/4.0/', data.getvalue()]):
+        abs_html = b'<div class="abs-license"><a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a></div>'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'get', side_effect=[abs_html, data.getvalue()]):
             root = Path(tmp)
             self.assertEqual(self.run_cli(root), 0)
             self.assertEqual((root / 'work/eprint/main.tex').read_bytes(), tex)

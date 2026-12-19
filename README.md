@@ -23,11 +23,11 @@
 - **智能策略**：支持在交互式会话中选择自动检测、强制开启或强制关闭视觉模式。
 
 ### 🌐 多 API 支持
-- **Google Gemini**: 默认翻译引擎，支持多模态和长文本
-- **DeepSeek API**: 支持 128K 上下文，成本效益高，特别优化中文翻译
+- **DeepSeek API**: 默认主力引擎，支持 128K 上下文，成本效益高，特别优化中文翻译
   - 自动检测并启用长文本模式
   - 完整的 system + instruction + mode + context 合并为单 user message
   - 详见下文「3.2 编辑配置文件」中的 DeepSeek 配置示例
+- **Google Gemini**: 支持多模态（Vision 模式）和长文本
 - **Ollama 本地**: 支持本地部署模型，适合离线或隐私要求高的场景
 - **OpenAI 兼容**: 支持任何 OpenAI 兼容的 API
 
@@ -115,8 +115,8 @@ cp config/config.env.template config/config.env
 
 1.  **选择翻译引擎**:
     ```dotenv
-    # 可选: gemini (默认), openai-compatible (支持 DeepSeek/OpenAI/Ollama)
-    API__TRANSLATOR_PROVIDER=gemini
+    # 可选: deepseek (默认主力), gemini, claude-agent, ollama, openai-compatible
+    API__TRANSLATOR_PROVIDER=deepseek
     ```
 
 2.  **API 密钥 (必需)**:
@@ -305,7 +305,7 @@ python main.py /data/document.pdf \
         - **格式要求**: CSV 文件必须包含 `Page`, `Title`, `Level` 三个表头。
     - **Vision 模式**: (仅 PDF) 选择自动检测、强制开启或强制关闭。
     - **页面范围**: (仅 PDF) 指定翻译的起始和结束页码。
-    - **边距裁切**: (仅 Vision 模式) 设置裁切比例以移除页眉页脚。
+    - **边距裁切**: (仅 PDF) 设置裁切比例以移除页眉页脚。
     - **保留原文**: 设置是否生成双语对照的输出。
 
 配置完成后，翻译流程将自动开始。您可以在终端看到实时的进度日志。
@@ -326,8 +326,8 @@ python main.py /data/document.pdf \
 # 1. 从模板创建配置文件（包含密钥，已被 .gitignore 排除，不会入库）
 cp config/scholar.env.template config/scholar.env
 
-# 2. 编辑 config/scholar.env，填入 Gemini API Key 和 Gmail OAuth 凭据路径
-#    注意：嵌套配置使用双下划线命名，如 LLM__GEMINI_API_KEY、GMAIL__CREDENTIALS_PATH
+# 2. 编辑 config/scholar.env，填入 LLM API Key（默认 deepseek，或复用 config/config.env）和 Gmail OAuth 凭据路径
+#    注意：嵌套配置使用双下划线命名，如 LLM__OPENAI_API_KEY、GMAIL__CREDENTIALS_PATH
 
 # 3. 安装 Scholar 专用依赖
 pip install -r requirements_scholar.txt
@@ -367,7 +367,7 @@ python scholar_main.py deep-research --papers output/scholar_digest/digest_xxx.j
 
 ### 全文精读（句级角色标记 + 可调取 highlights）
 
-对每月优先级 top-N（默认 5）论文做**全文级**精读：解析 OA 全文（arXiv 直链 / Unpaywall，合法免费）→ 下载 PDF → PyMuPDF 抽文本 → 强模型（`LLM__CLOSEREAD_MODEL`）输出结构化中文精读（研究问题 / 方法与数据 / 关键结论 / 可质疑点 / **对我研究的联想**），并按**对后续工作流的用途**给句子打角色标记：`〔可引用证据〕`墨绿（含数字/效应量，写作取证）/ `〔可反驳观点〕`紫（作者主张/可质疑处，写 critique 的靶子）/ `〔方法论借鉴〕`蓝（可迁移方法思路）（docx 版真三色着色）。这些句子聚合成索引条目的 `highlights[]`，工作流可按 role（citable/refutable/method）跨全库 `jq` 直取，无需打开 md。历史札记保留旧三色标记（方法学创新/重要发现/研究背景），索引层自动近似映射到新 role。候选层做 **OA 择优**：在高优先级候选里优先挑能拿到全文的，避免 top-N 恰好全是付费墙；无全文则降级为摘要级精读并明确标注。开关 `PROCESSING__CLOSEREAD_ENABLED` 或 CLI `--close-read`。
+对每月优先级 top-N（默认 5）论文做**全文级**精读：解析 OA 全文（arXiv 直链 / Unpaywall，合法免费）→ 下载 PDF → PyMuPDF 抽文本 → 强模型（`LLM__CLOSEREAD_MODEL`）输出结构化中文精读（研究问题 / 方法与数据 / 关键结论 / 可质疑点 / **对我研究的联想**），并按**对后续工作流的用途**给句子打角色标记：`〔可引用证据〕`紫（含数字/效应量，写作取证）/ `〔可反驳观点〕`蓝（作者主张/可质疑处，写 critique 的靶子）/ `〔方法论借鉴〕`墨绿（可迁移方法思路）（docx 版真三色着色）。这些句子聚合成索引条目的 `highlights[]`，工作流可按 role（citable/refutable/method）跨全库 `jq` 直取，无需打开 md。历史札记保留旧三色标记（方法学创新/重要发现/研究背景），索引层自动近似映射到新 role。候选层做 **OA 择优**：在高优先级候选里优先挑能拿到全文的，避免 top-N 恰好全是付费墙；无全文则降级为摘要级精读并明确标注。开关 `PROCESSING__CLOSEREAD_ENABLED` 或 CLI `--close-read`。
 
 ### 按月科研札记回填（headless）
 
@@ -419,9 +419,9 @@ python scripts/notes_index.py --since 2025-01 --until 2025-12   # 强制重扫�
 |---|---|---|
 | scholar-digest | 每周一 09:00 | `scholar_main.py` 出 digest 速览（不出札记） |
 | scholar-weekly-ingest | 每周一 09:30 | `ingest_notes.py` 复用 digest 裁决出周札记 |
-| scholar-monthly | 每月 1 日 21:30 | `backfill_notes.py` 出上月精读札记并刷新文献索引 |
+| scholar-monthly-backfill | 每月 1 日 21:30 | `backfill_notes.py` 出上月精读札记并刷新文献索引 |
 | scholar-drift | 每月 1 日 10:30 | `profile_drift.py` 研究画像漂移提醒 |
-| scholar-confirm | 每天 10:00 | `confirm_ingest.py` 入库确认 |
+| scholar-confirm | 每天 10:00 | `auto_triage.py` LLM 自动筛选待入库论文（可选切回 `confirm_ingest.py` 人工弹窗） |
 | scholar-inventory | 每天 09:10 | `inventory_missing_ids.py` 无 DOI 盘点续跑 |
 | scholar-backup | 每周日 20:00 | `backup_snapshot.py` 札记库快照（恢复见 `docs/guides/backup_restore.md`） |
 | scholar-embed | 札记变动时 | `notes_embed.py` 增量同步向量库 |
@@ -572,4 +572,4 @@ body {
 
 ---
 
-**注意**：本工具需要有效的 Google Gemini API 密钥。根据您的 API 计划，使用可能会产生费用。
+**注意**：本工具需要有效的 LLM API 密钥（如 DeepSeek、Google Gemini 或 OpenAI 兼容接口；也可使用本地 Ollama）。根据您的 API 计划，使用可能会产生费用。

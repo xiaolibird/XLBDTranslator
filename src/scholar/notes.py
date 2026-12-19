@@ -343,7 +343,7 @@ def build_digest_note(segments: List[PaperSegment], citekeys: Dict[str, Optional
     fm = ["---", "title: {}".format(json.dumps(title, ensure_ascii=False)),
           'lang: zh', "---", ""]
     lines: List[str] = ["# {}".format(title), "", "共 {} 篇（按优先级降序）。".format(total), "",
-                        "> 句级角色标记：〔可引用证据〕〔可反驳观点〕〔方法论借鉴〕（按对后续工作流的用途；docx 版对应墨绿/紫/蓝三色）。历史札记可能保留旧标记〔方法学创新〕〔重要发现〕〔研究背景〕。", ""]
+                        "> 句级角色标记：〔可引用证据〕〔可反驳观点〕〔方法论借鉴〕（按对后续工作流的用途；docx 版对应紫/蓝/墨绿三色）。历史札记可能保留旧标记〔方法学创新〕〔重要发现〕〔研究背景〕。", ""]
     if instruction:
         lines.append("<!-- 归纳指令: {} -->".format(instruction))
         lines.append("")

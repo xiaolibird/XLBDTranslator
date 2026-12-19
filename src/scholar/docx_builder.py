@@ -4,7 +4,7 @@
 
 比 pandoc→docx 更可控——单元格底纹(w:shd) 和句级 run 着色 pandoc 做不到。
 markdown 版仍由 notes.py 产出（供 pandoc→LaTeX）；这里是并行的样式化 docx 分支。
-三色：方法学创新=墨绿 / 重要发现=紫 / 研究背景=蓝（关联研究主线）。
+三色：可引用证据=紫 / 可反驳观点=蓝 / 方法论借鉴=墨绿（关联研究主线；兼容历史三类：重要发现/研究背景/方法学创新）。
 """
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -32,6 +32,8 @@ _TAG_COLOR = {
     "重要发现": RGBColor(0x80, 0x00, 0x80),
     "研究背景": RGBColor(0x00, 0x00, 0xCD),
 }
+_NEW_TAGS = ("可引用证据", "可反驳观点", "方法论借鉴")
+_LEGACY_TAGS = ("方法学创新", "重要发现", "研究背景")
 _META_GRAY = RGBColor(0x66, 0x66, 0x66)
 
 
@@ -136,11 +138,24 @@ def build_digest_docx(segments: List[PaperSegment], citekeys: Dict[str, Optional
     r = p.add_run("共 {} 篇（按优先级降序）".format(total))
     _apply_font(r, size=10.5, color=_META_GRAY, cjk=cjk_font)
 
-    # 三色图例
+    # 三色图例（默认只渲染新三类；仅当本批存在 legacy tag 时附注旧三类）
+    used_tags = {
+        st.tag
+        for seg in ordered
+        if seg.close_reading and seg.close_reading.sections
+        for sec in seg.close_reading.sections
+        for st in sec.sentences
+        if st.tag
+    }
     lp = doc.add_paragraph()
     _apply_font(lp.add_run("句级联想标记："), size=9, color=_META_GRAY, cjk=cjk_font)
-    for name, col in _TAG_COLOR.items():
-        _apply_font(lp.add_run(" ■{} ".format(name)), size=9, color=col, cjk=cjk_font)
+    for name in _NEW_TAGS:
+        _apply_font(lp.add_run(" ■{} ".format(name)), size=9, color=_TAG_COLOR[name], cjk=cjk_font)
+    if used_tags & set(_LEGACY_TAGS):
+        _apply_font(lp.add_run(" （历史标记："), size=9, color=_META_GRAY, cjk=cjk_font)
+        for name in _LEGACY_TAGS:
+            _apply_font(lp.add_run(" ■{} ".format(name)), size=9, color=_TAG_COLOR[name], cjk=cjk_font)
+        _apply_font(lp.add_run("）"), size=9, color=_META_GRAY, cjk=cjk_font)
 
     # ---- 优先级速览表 ----
     doc.add_heading("优先级速览", level=1)

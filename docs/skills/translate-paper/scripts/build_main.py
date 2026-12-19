@@ -7,9 +7,12 @@
 前提：<工作目录>/meta.json（fetch_arxiv.py 产出）、<chunks>/preamble.en.tex、<chunks>/*.zh.tex。
 build 目录应事先由编排者复制好 eprint/ 全部文件，并用译好的 \\input 子文件覆盖同名原件。
 """
+from __future__ import annotations
+
 import argparse
 import json
 import re
+import shutil
 from pathlib import Path
 
 THEOREM_ZH = {
@@ -59,7 +62,12 @@ def localize_preamble(pre: str, times_like: bool) -> str:
         return m.group(1) + "{" + THEOREM_ZH.get(name, name) + "}"
     pre = re.sub(r"(\\newtheorem\*?\{[^}]+\}(\[[^\]]*\])?)\{([A-Za-z ]+)\}", th, pre)
 
-    tail = NAMES_ZH + r"\AtBeginDocument{\captionsetup{labelsep=quad}}" + "\n" + CREF_ZH
+    tail = (
+        NAMES_ZH
+        + r"\makeatletter\@ifpackageloaded{caption}{\captionsetup{labelsep=quad}}{}\makeatother"
+        + "\n"
+        + CREF_ZH
+    )
     if times_like:
         tail += r"\setmainfont{TeX Gyre Termes}\setsansfont{TeX Gyre Heros}\setmonofont{TeX Gyre Cursor}" + "\n"
     return pre.rstrip() + "\n\n% ===== translate-paper：中文化 =====\n" + tail + "\n"
@@ -84,11 +92,113 @@ def _latex_escape(text: str) -> str:
     return _LATEX_ESCAPE_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], str(text or ""))
 
 
-def notice_text(meta: dict) -> str:
-    authors = meta.get("authors") or []
+def _strip_tex_comments(text: str) -> str:
+    return re.sub(r"(?<!\\)%.*", "", text)
+
+
+def _find_cmd_arg_span(text: str, cmd: str) -> tuple[int, int, int, int] | None:
+    """找到首个非注释 \\cmd[...]{...} 的 (cmd_start, arg_start, arg_end, cmd_end)。"""
+    pat = re.compile(rf"(?<!\\)\\{cmd}(?![a-zA-Z])\s*(?:\[[^\]]*\]\s*)?\{{")
+    for m in pat.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        prefix = text[line_start:m.start()]
+        if re.search(r"(?<!\\)%", prefix):
+            continue
+        arg_start = m.end()
+        depth = 1
+        i = arg_start
+        n = len(text)
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return m.start(), arg_start, i, i + 1
+            i += 1
+    return None
+
+
+def _strip_cmd_with_arg(text: str, cmds: tuple[str, ...]) -> str:
+    pat = re.compile(rf"(?<!\\)\\(?:{'|'.join(cmds)})(?![a-zA-Z])\s*(?:\[[^\]]*\]\s*)?\{{")
+    while True:
+        m = pat.search(text)
+        if not m:
+            return text
+        depth = 1
+        i = m.end()
+        n = len(text)
+        while i < n and depth > 0:
+            if text[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        text = text[:m.start()] + " " + text[i:]
+
+
+def _clean_tex_text(raw: str) -> str:
+    s = _strip_tex_comments(raw)
+    s = _strip_cmd_with_arg(
+        s,
+        ("thanks", "footnote", "affil", "affiliation", "email", "inst", "orcidID",
+         "textsuperscript", "IEEEauthorrefmark"),
+    )
+    s = re.sub(r"\\([&%_#$])", r"\1", s)
+    s = s.replace(r"\\", " ")
+    s = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_title(tex: str) -> str:
+    span = _find_cmd_arg_span(tex, "title")
+    if not span:
+        return ""
+    return _clean_tex_text(tex[span[1]:span[2]])
+
+
+def _extract_authors(tex: str) -> list[str]:
+    span = _find_cmd_arg_span(tex, "author")
+    if not span:
+        return []
+    raw = _strip_tex_comments(tex[span[1]:span[2]])
+    raw = _strip_cmd_with_arg(
+        raw,
+        ("thanks", "footnote", "affil", "affiliation", "email", "inst", "orcidID",
+         "textsuperscript", "IEEEauthorrefmark"),
+    )
+    parts = re.split(r"\\and\b", raw)
+    authors: list[str] = []
+    for part in parts:
+        first_line = part.split(r"\\")[0]
+        cleaned = _clean_tex_text(first_line)
+        if cleaned:
+            authors.append(cleaned)
+    if len(authors) == 1 and "," in authors[0]:
+        comma_parts = [p.strip() for p in authors[0].split(",") if p.strip()]
+        if len(comma_parts) > 1:
+            return comma_parts
+    return authors
+
+
+def notice_text(meta: dict, preamble: str = "", body: str = "") -> str:
+    authors = list(meta.get("authors") or [])
+    if not authors:
+        authors = _extract_authors(preamble) or _extract_authors(body)
     first = _latex_escape(authors[0].split(",")[0]) if authors else ""
     who = (first + " 等人") if len(authors) > 1 and first else (first or "原作者")
-    title = _latex_escape(meta.get("title") or "原论文")
+    title_raw = str(meta.get("title") or "").strip()
+    if not title_raw:
+        title_raw = _extract_title(preamble) or _extract_title(body)
+    title = _latex_escape(title_raw or "原论文")
     arxiv_id = str(meta.get("arxiv_id") or "").strip()
     abs_url = str(meta.get("abs_url") or "").strip()
     src_parts = []
@@ -97,9 +207,12 @@ def notice_text(meta: dict) -> str:
     if abs_url:
         src_parts.append(r"\url{" + abs_url + "}")
     src_info = ("（" + "，".join(src_parts) + "）") if src_parts else ""
-    lic = _latex_escape(meta.get("license") or "")
+    raw_lic = str(meta.get("license") or "").strip()
+    lic = _latex_escape(raw_lic)
     lic_url = str(meta.get("license_url") or "").strip()
-    if lic and lic_url:
+    if raw_lic == "not_checked":
+        lic_clause = "依据用户提供的文件翻译，未核对许可。"
+    elif lic and lic_url:
         lic_clause = "原文按 " + lic + r" 许可发布（\url{" + lic_url + "}），本译文依同一许可提供。"
     elif lic:
         lic_clause = "原文按 " + lic + " 许可提供。"
@@ -113,9 +226,12 @@ def notice_text(meta: dict) -> str:
 
 
 def insert_notice(body: str, note: str) -> tuple[str, str]:
-    m = re.search(r"\\printAffiliationsAndNotice\{[^}]*\}", body)
-    if m:
-        return body[:m.start()] + r"\printAffiliationsAndNotice{" + note + "}" + body[m.end():], "printAffiliationsAndNotice"
+    span = _find_cmd_arg_span(body, "printAffiliationsAndNotice")
+    if span:
+        start, arg_start, arg_end, end = span
+        orig = body[arg_start:arg_end].strip()
+        merged = (orig + " " + note) if orig else note
+        return body[:start] + r"\printAffiliationsAndNotice{" + merged + "}" + body[end:], "printAffiliationsAndNotice"
     block = "\n{\\par\\noindent\\footnotesize " + note + "\\par\\medskip}\n"
     m = re.search(r"\\end\{abstract\}", body)
     if m:
@@ -148,10 +264,38 @@ def main() -> int:
                if not (chunks / p.name.replace(".en.", ".zh.")).exists()]
     if missing:
         raise SystemExit(f"缺译文块：{missing}")
+
+    manifest_path = chunks / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        missing_inputs = list(dict.fromkeys(
+            item["file"]
+            for item in (manifest.get("inputs") or [])
+            if (item.get("chars") or 0) > 0
+            and item.get("file")
+            and not (work / "zh" / item["file"]).exists()
+        ))
+        if missing_inputs:
+            raise SystemExit(f"缺子文件译文：{missing_inputs}")
+
     body = "".join(p.read_text() for p in parts)
-    body, where = insert_notice(body, notice_text(meta))
+    body, where = insert_notice(body, notice_text(meta, pre, body))
 
     out.write_text(localize_preamble(pre, times_like) + body)
+
+    toplevel = str(meta.get("toplevel") or "").strip()
+    target_bbl = out.with_suffix(".bbl")
+    if toplevel and not any(build.glob("*.bib")) and not target_bbl.exists():
+        top_path = Path(toplevel)
+        for bbl in (
+            build / top_path.with_suffix(".bbl"),
+            build / f"{top_path.stem}.bbl",
+            work / "eprint" / top_path.with_suffix(".bbl"),
+            work / "eprint" / f"{top_path.stem}.bbl",
+        ):
+            if bbl.is_file():
+                shutil.copy2(bbl, target_bbl)
+                break
 
     # 已知样式文件里写死的英文标签（本地副本，可随时加条目）
     patched = []

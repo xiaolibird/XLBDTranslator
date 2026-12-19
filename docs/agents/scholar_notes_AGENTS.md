@@ -30,9 +30,9 @@
 
 | 脚本 | 职责 | 关键子命令与常用参数 |
 |---|---|---|
-| `scripts/notes_search.py` | 语义 + BM25（英文词 + CJK 2-gram + 缩写 + citekey 泳道）混合检索 | `--role` `--series` `--book` `--year-from` `--year-to` `--venue` `--tag` `--project` `--status` `--include-muted` `--include-archived` `--mode hybrid\|dense\|sparse` `--rerank` / `--no-rerank` `--rerank-pool N` `--cite` `--json` |
+| `scripts/notes_search.py` | 语义 + BM25（英文词 + CJK 2-gram + 缩写 + citekey 泳道）混合检索 | `--role` `--series` `--book` `--year-from` `--year-to` `--venue` `--tag` `--project` `--status` `--include-muted` `--include-archived` `--mode hybrid\|dense\|sparse` `--rerank` / `--no-rerank` `--rerank-pool N` `--cite` `--evidence-only` `--json` |
 | `scripts/notes_query.py` | 精确子串 AND 匹配（role 硬门槛用它） | `--role citable\|refutable\|method` `--tier` `--month` `--series` `--book` `--cite` `--json` |
-| `scripts/manage_library.py` | 馆藏策展元数据与健康体检（不改写原札记 md） | `stats` `health` `list` `status --set active\|muted\|archived`（与 `RETRACTED` 严格隔离）`tag --add\|--remove` `project` `note` `export-bib` |
+| `scripts/manage_library.py` | 馆藏策展元数据与健康体检（不改写原札记 md） | `stats` `health` `check-cites`（撤稿/缺失退 `1`） `list` `status --set active\|muted\|archived`（与 `RETRACTED` 严格隔离）`tag --add\|--remove` `project` `note` `export-bib` |
 | `scripts/manage_profile.py` | 多研究方向 profile 管理（`config/profiles/*.yaml`） | `list` `show [name]` `use <name>` `create <name> [--standalone] [--from BASE]` `validate [name]` `diff <name>` |
 | `scripts/search_pubs.py` | 临时多源检索与引文滚雪球（不入库，命中库内撤稿标 `⛔ 已撤稿`） | `--source arxiv\|pubmed\|europepmc\|preprints\|openalex\|s2\|all\|multi` `--sort date\|relevance\|cited` `--min-citations` `--oa-only` `--dedup` `--snowball ID --direction refs\|cites\|both` `--profile` `--expand-profile` `--json` |
 | `scripts/frontier_radar.py` | 四大医学顶刊（NEJM / Lancet / JAMA / BMJ）及子刊前沿概念雷达 | `--list` `--group` `--all-groups` `--days` `--baseline-days` `--source pubmed\|openalex` `--exclude-commentary` `--summarize` `--profile` `--json` `--out` |

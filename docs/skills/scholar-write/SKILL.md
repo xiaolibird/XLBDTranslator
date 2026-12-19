@@ -60,12 +60,12 @@ description: 用本机科研札记文献库支撑论文写作：按 role 轴(可
 /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_search.py <中文或英文查询...> \
   --role citable|refutable|method [--year-from YYYY] [--year-to YYYY] [--venue VENUE] \
   [--tag TAG] [--project PROJ] [--status active|muted|archived|all] [--include-muted] [--include-archived] \
-  [--rerank-pool N] [--cite] [--json]
+  [--rerank-pool N] [--cite] [--evidence-only] [--json]
 ```
 `--mode` 默认 `hybrid`（dense 向量 + BM25 关键词含 CJK 2-gram RRF 融合 + citekey 泳道，展示集默认经 bge-reranker 重排——可用 `--rerank-pool N` 控制重排候选池大小，头行会标「已重排」，余弦分不再单调递减，判强弱看分不看位次），也可 `--mode dense`/`--mode sparse`。结构化过滤（`--year-from`/`--year-to`/`--venue`/`--tag`/`--project`/`--status`，默认隐藏 `muted`/`archived`）便于按稿件项目或年份精确收窄候选；**注意覆盖面**：句级证据（highlights）只覆盖库内约四成
 条目（精确数见 output/scholar_notes/AGENTS.md，实时数以 literature_index.json 为准）——`notes_search` 命中若标注"该篇无精读句级证据"，
 只是语义命中了标题/一句话用处，不能当句级可引证据用；真要引用还得回 `notes_query`/原文核实有没有
-对应句子。
+对应句子，或在配合 `--cite` 吐引用串时加 `--evidence-only` 只保留本次命中句级证据的条目（与 `--level paper` 互斥）。
 两路都跑过、结果按 citekey 去重合并即可。
 
 如引用**概念页**结论，先检查页面可追溯性与转述审计：
@@ -132,7 +132,7 @@ PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scri
 
 ## 硬规则
 
-- **撤稿硬闸（严禁引用 `RETRACTED` / `⛔ 已撤稿`）**：已打 `⚑ RETRACTED` 的条目会从 `all_references.json`、向量库与 `export-bib` 中自动排除；引用前核查 `topics/_lint.md`、跑 `scripts/manage_library.py health`，若在 `search_pubs.py` 中看到 `⛔ 已撤稿` 或被点名撤稿，一律不得作支撑论据引用。
+- **撤稿与引用硬闸（严禁引用 `RETRACTED` / `⛔ 已撤稿`）**：已打 `⚑ RETRACTED` 的条目会从 `all_references.json`、向量库与 `export-bib` 中自动排除；引用前核查 `topics/_lint.md`、跑 `scripts/manage_library.py health`，投稿前对成稿跑 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/manage_library.py check-cites <稿件.md|.tex>` 批量核查文中全部引用（已撤稿——含指向已撤稿 keeper 的重复键——或库中缺失 citekey 返回退出码 `1` 拦截；重复/静音/归档输出告警提示，文件不可读退 `2`）；若在 `search_pubs.py` 中看到 `⛔ 已撤稿` 或被点名撤稿，一律不得作支撑论据引用。
 - **引书先过 `book_digest.py verify` 硬门禁**：引用书籍章节/逐字引句前确认已过回验（`scripts/book_digest.py verify --slug <Slug>` 在任一章或总计未达 `--min-rate` 时返回退出码 `1` 拦截）。
 - **引用前确认无撞键**：`jq '.citekey_collisions' output/scholar_notes/literature_index.json` 应为 `[]`；
   非空先跑 `PYTHONPATH=. /Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 scripts/notes_index.py --fix-collisions`（否则同键不同文会串引用）。

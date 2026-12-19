@@ -17,7 +17,7 @@
   ingest_notes.py 的 list / pick 模式（参数名前加双连字符；XML 注释里写不了
   字面双连字符，见 ingest_notes.py -h）。
 
-  安装：cp 到 ~/Library/LaunchAgents/ 后 launchctl load -w。
+  安装：由 scripts/install_weekly_ingest.sh 安装（占位符替换后拷入 ~/Library/LaunchAgents/）。
   注意仓库在 ~/Documents 下受 TCC 保护，python 二进制需已在「完全磁盘访问权限」中授权
   （com.xlbd.scholar-digest 用的是同一个解释器，已授权则无需再操作）。
 -->
@@ -28,7 +28,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12</string>
+        <string>__PYTHON_BIN__</string>
         <string>scripts/ingest_notes.py</string>
         <string>--auto</string>
         <string>--top-n</string>
@@ -36,7 +36,7 @@
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev</string>
+    <string>__REPO_ROOT__</string>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -62,7 +62,7 @@
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>PYTHONPATH</key>
-        <string>/Users/xiaolibird/Documents/GitHub/XLBDTranslator-dev</string>
+        <string>__REPO_ROOT__</string>
     </dict>
 
     <!-- 每周一 09:30（digest 09:00 之后） -->
@@ -77,8 +77,8 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>/Users/xiaolibird/Library/Logs/xlbd-scholar-digest/cron_ingest.log</string>
+    <string>__LOG_DIR__/cron_ingest.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/xiaolibird/Library/Logs/xlbd-scholar-digest/cron_ingest.err.log</string>
+    <string>__LOG_DIR__/cron_ingest.err.log</string>
 </dict>
 </plist>

@@ -61,7 +61,8 @@ def main() -> int:
             "chars": sum(len(l) for l in seg),
             "starts_with": first,
         })
-    for f in INPUT.findall("".join(body)):
+    body_nocomments = "".join(re.sub(r"(?<!\\)%.*", "", l) for l in body)
+    for f in INPUT.findall(body_nocomments):
         p = src.parent / (f if f.endswith(".tex") else f + ".tex")
         manifest["inputs"].append({"file": str(p.relative_to(src.parent)),
                                    "chars": p.stat().st_size if p.exists() else None})

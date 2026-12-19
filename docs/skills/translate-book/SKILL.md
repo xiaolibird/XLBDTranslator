@@ -32,7 +32,7 @@ description: 用本项目翻译用户指定的整本 EPUB/PDF，按文体选择�
 下文 `S=docs/skills/translate-book/scripts`，`J=output/translations-book/<书籍标识>`。用项目依赖环境运行 `book.py`，不要在书籍解包目录执行命令。
 
 ```bash
-python "$S/book.py" prepare /path/to/book.epub --mode 5 --title 中文书名 --author 作者 --slug book-name
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" prepare /path/to/book.epub --mode 5 --title 中文书名 --author 作者 --slug book-name
 ```
 
 `prepare` 只解析、不调用模型，写 `book.json`、本书专属 `modes.json` 和结构缓存。用 `--instructions /path/to/rules.txt` 加本书规则；PDF 扫描件应先设定正确的视觉策略，不把 OCR 失败当作空白内容。需要时重新 `prepare --vision-mode force`。
@@ -42,8 +42,8 @@ python "$S/book.py" prepare /path/to/book.epub --mode 5 --title 中文书名 --a
 按 [审核数据格式](references/review-format.md) 建 `reviews/glossary.json`，关注人物身份、昵称、译名、专门概念与普通词义。多义词写进语境规则，不硬锁单译。罕见译名注明暂定。术语审核后再正式主译：
 
 ```bash
-python "$S/book.py" glossary "$J" "$J/reviews/glossary.json"
-python "$S/book.py" run "$J"
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" glossary "$J" "$J/reviews/glossary.json"
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" run "$J"
 ```
 
 默认单段并发，复用项目的断点、重试与质检。外层严格校验响应 JSON，拒绝正则抢救半段译文；这条限制也适用于局部重译。不要为重试而换成有损解析。认证、余额、明确内容拒绝或反复同一错误应停止并保留进度；不要无限重跑或静默换供应商。
@@ -55,9 +55,9 @@ python "$S/book.py" run "$J"
 把确定修正写入 `reviews/*_corrections.json`，保留段号、原译 SHA-256、完整修正译文与中文理由。不同审核者同段修正须合成一条，不能后写覆盖。不要仅为润色整段重译；否定、指代、反讽、引述立场、亲缘/财产方向和段尾遗漏优先。
 
 ```bash
-python "$S/book.py" audit "$J"
-python "$S/book.py" retry "$J" --ids 3,152,153
-python "$S/book.py" run "$J"
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" audit "$J"
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" retry "$J" --ids 3,152,153
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" run "$J"
 ```
 
 `audit` 的短译、长外文只是候选，不自动判错。逐项复核后按数据格式记录 `reviews/integrity.json`。重译后旧修正和完整性结论会因哈希不符失效，重新审，不绕过检查。主程序结束后再统一正文、目录、导航及注释中的章题。
@@ -67,7 +67,7 @@ python "$S/book.py" run "$J"
 读 [渲染与验收](references/rendering.md)。先应用校对，再从同一份译文生成 PDF 和 EPUB，不能只改某一个成品。原文只留在缓存与审校材料中，默认不渲染。
 
 ```bash
-python "$S/book.py" render "$J" --pdf-python /path/to/pdf-runtime/python
+/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/book.py" render "$J" --pdf-python /path/to/pdf-runtime/python
 ```
 
 此命令产出 Markdown、EPUB、PDF。`--epub-only` 供分阶段运行；随后可单独用 PDF 依赖环境运行 `render_pdf.py "$J"`。PDF 字体可用 `--font`、`--font-index`、`--bold-font`、`--bold-font-index` 指定，不静默用缺汉字的字体替代。
@@ -76,7 +76,7 @@ PDF 默认 160×240 mm、宋体类正文 11pt、宽行距、章节分页、目�
 
 跨章节拆分、源 PDF 页覆盖、索引恢复与图表清单按 [复杂书籍结构处理](references/book-structure.md) 执行。对原书目录孤立页码、插图、嵌套索引和内部跳转，按渲染参考处理。不要把电子索引直接排成大量失效的“here／此处”。只有明确导航片段才可用新目录替代，记录片段及理由；正文不能借此删除。
 
-运行 `python "$S/validate_delivery.py" "$J"` 检查最终双格式内容窗口、内部链接、图片哈希和 PDF 文字边界；这是机器筛查，不能代替源译核对与视觉验收。有错误或候选时逐项处理，重新渲染后重新检查。
+运行 `/Users/xiaolibird/miniconda3/envs/env002_reader/bin/python3.12 "$S/validate_delivery.py" "$J"` 检查最终双格式内容窗口、内部链接、图片哈希和 PDF 文字边界；这是机器筛查，不能代替源译核对与视觉验收。有错误或候选时逐项处理，重新渲染后重新检查。
 
 最后确认：保留正文失败/空译文/替换字符为零、完整性候选已解决、修正哈希匹配、标题一致、字体覆盖、EPUB ZIP 与内部链接有效，PDF 最新预览无缺字、溢出或错页眉。修复章目、补译处和所有删节起始页纳入针对性验收；图片检查以实际最终含图页为准。改动文字、字体、页眉或分页后，旧预览与验收哈希失效，重新验证后才复制交付。
 

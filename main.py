@@ -239,8 +239,6 @@ def main():
         if args.margins:
             if ext != '.pdf':
                 logger.warning("⚠️  --margins 参数仅适用于 PDF 文件，将被忽略")
-            elif settings.processing.use_vision_mode is False:
-                logger.warning("⚠️  Vision 模式已禁用，--margins 参数将被忽略")
             else:
                 try:
                     parts = [p.strip() for p in args.margins.split(',')]
@@ -297,8 +295,8 @@ def main():
         need_interactive_strategy = any([
             # Vision 模式需要交互（仅 PDF）
             ext == '.pdf' and settings.processing.use_vision_mode is None and not args.vision_mode,
-            # 边距需要交互（仅 PDF 且 Vision 模式未禁用）
-            ext == '.pdf' and settings.processing.use_vision_mode is not False and 
+            # 边距需要交互（仅 PDF）
+            ext == '.pdf' and
             all(val is None for val in [settings.document.margin_top, settings.document.margin_bottom, 
                                        settings.document.margin_left, settings.document.margin_right]) and not args.margins,
             # 保留原文需要交互
