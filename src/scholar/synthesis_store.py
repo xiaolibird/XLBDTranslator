@@ -94,23 +94,25 @@ def _extract_synthesis_text(body: str, fm: dict) -> str:
     return "\n".join(chunks)
 
 
-def collect_synthesis_pages(notes_dir: Path, model: str = "") -> List[SynthesisPage]:
-    notes_dir = Path(notes_dir)
-    topics_dir = notes_dir / "topics"
+def _iter_synthesis_md_files(notes_dir: Path) -> List[Tuple[str, Path]]:
+    """扫描二阶合成页候选（仅 topics/*.md 与 topics/qa/*.md，排除 topics/weekly/）。"""
+    topics_dir = Path(notes_dir) / "topics"
     if not topics_dir.exists():
         return []
-
-    pages: List[SynthesisPage] = []
-    scan_dirs = [
-        ("topic", topics_dir),
-        ("qa", topics_dir / "qa"),
-    ]
-    for kind, d in scan_dirs:
+    out: List[Tuple[str, Path]] = []
+    for kind, d in (("topic", topics_dir), ("qa", topics_dir / "qa")):
         if not d.exists():
             continue
         for p in sorted(d.glob("*.md")):
-            if not _is_synthesis_md(p):
-                continue
+            if _is_synthesis_md(p):
+                out.append((kind, p))
+    return out
+
+
+def collect_synthesis_pages(notes_dir: Path, model: str = "") -> List[SynthesisPage]:
+    notes_dir = Path(notes_dir)
+    pages: List[SynthesisPage] = []
+    for kind, p in _iter_synthesis_md_files(notes_dir):
             try:
                 raw = p.read_text(encoding="utf-8")
                 fm, body = split_frontmatter(raw)
@@ -145,6 +147,12 @@ def sync_synthesis_store(
     model = getattr(client, "model", "bge-m3") or "bge-m3"
     pages = collect_synthesis_pages(notes_dir, model=model)
     expected = {pg.path: pg for pg in pages}
+    source_max_mtime = ""
+    all_md_paths = [p for _kind, p in _iter_synthesis_md_files(notes_dir)]
+    if all_md_paths:
+        mtimes = [p.stat().st_mtime for p in all_md_paths if p.exists()]
+        if mtimes:
+            source_max_mtime = datetime.fromtimestamp(max(mtimes)).isoformat()
 
     existing_hash: Dict[str, str] = {}
     reset_table = bool(full)
@@ -202,6 +210,7 @@ def sync_synthesis_store(
                 ("model", model),
                 ("dim", str(dim)),
                 ("built_at", datetime.now().isoformat()),
+                ("source_max_mtime", source_max_mtime),
             ],
         )
         conn.commit()
@@ -259,6 +268,25 @@ class SynthesisStore:
                 conn.close()
         except Exception:  # noqa: BLE001
             return None
+
+        current_rows = []
+        for row in rows:
+            if (db_path.parent / row[0]).exists():
+                current_rows.append(row)
+        rows = current_rows
+        source_max = meta.get("source_max_mtime") or meta.get("built_at") or ""
+        if source_max:
+            try:
+                threshold = datetime.fromisoformat(source_max).timestamp()
+                newer = [
+                    p for _kind, p in _iter_synthesis_md_files(db_path.parent)
+                    if p.stat().st_mtime > threshold
+                ]
+                if newer:
+                    logger.warning("topics/ 下存在比二阶向量库更新的页面（{} 个），建议重新同步",
+                                   len(newer))
+            except (OSError, TypeError, ValueError):
+                pass
 
         n = len(rows)
         if n == 0:

@@ -53,6 +53,7 @@ def _print_stats(db_path: Path, index_path: Path):
     try:
         n_paper = conn.execute("SELECT COUNT(*) FROM chunks WHERE level='paper'").fetchone()[0]
         n_ab = conn.execute("SELECT COUNT(*) FROM chunks WHERE level='abstract'").fetchone()[0]
+        n_ch = conn.execute("SELECT COUNT(*) FROM chunks WHERE level='chapter'").fetchone()[0]
         n_hl = conn.execute("SELECT COUNT(*) FROM chunks WHERE level='highlight'").fetchone()[0]
     finally:
         conn.close()
@@ -62,8 +63,8 @@ def _print_stats(db_path: Path, index_path: Path):
     print("  model = {}  dim = {}  normalized = {}".format(
         meta.get("model"), meta.get("dim"), meta.get("normalized")))
     print("  built_at = {}".format(meta.get("built_at")))
-    print("  paper chunks = {}  abstract chunks = {}  highlight chunks = {}  合计 = {}".format(
-        n_paper, n_ab, n_hl, n_paper + n_ab + n_hl))
+    print("  paper chunks = {}  abstract chunks = {}  chapter chunks = {}  highlight chunks = {}  合计 = {}".format(
+        n_paper, n_ab, n_ch, n_hl, n_paper + n_ab + n_ch + n_hl))
     # 喂厚生效的直接观测：sidecar 条数应≈abstract chunks（无摘要条目不产 ab:）。
     # sidecar 损坏时 stats 仍是只读报告，只提示不改退出码（sync 才会硬拒）。
     if not (db_path.parent / ABSTRACTS_NAME).exists():

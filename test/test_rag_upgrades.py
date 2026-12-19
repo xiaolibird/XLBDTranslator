@@ -102,8 +102,8 @@ def test_bm25_tokenize_cjk_alnum_and_superset():
         assert expected in toks
 
 
-def test_bm25_cache_version_2_and_rejects_v1(tmp_path):
-    assert bi.BM25_CACHE_VERSION == 2
+def test_bm25_cache_version_3_and_rejects_v1(tmp_path):
+    assert bi.BM25_CACHE_VERSION == 3
     idx = bi.BM25Index.build(["黎曼流形优化 ICD10"], content_version="cv1")
     cache_path = tmp_path / bi.BM25_CACHE_NAME
     idx.save(cache_path)

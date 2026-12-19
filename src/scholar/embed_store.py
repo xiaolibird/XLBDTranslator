@@ -172,6 +172,25 @@ def load_abstracts(dir_path) -> Dict[str, str]:
     return out
 
 
+def read_abstracts_generated_at(dir_path) -> Optional[str]:
+    """读取 abstracts.json 的生成时间，缺失时使用文件 mtime。"""
+    p = Path(dir_path) / ABSTRACTS_NAME
+    if not p.exists():
+        return None
+    try:
+        import json as _json
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        value = data.get("generated_at") if isinstance(data, dict) else None
+        if isinstance(value, str) and value:
+            return value
+    except Exception:
+        pass
+    try:
+        return datetime.fromtimestamp(p.stat().st_mtime).isoformat()
+    except OSError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Chunk 抽取（纯函数）
 # ---------------------------------------------------------------------------
@@ -249,7 +268,20 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
         one_line = (e.get("one_line") or "").replace("\n", " ").strip()
         abstract = ""
         if abstracts:
-            abstract = (abstracts.get(e.get("dedup_key") or "") or "").replace("\n", " ").strip()
+            dedup_key = e.get("dedup_key") or ""
+            abstract = abstracts.get(dedup_key) or ""
+            if not abstract:
+                from ._citekey_utils import dedup_key_fields
+                candidates = (
+                    dedup_key_fields(None, e.get("arxiv_id"), e.get("title"), url=e.get("url")),
+                    dedup_key_fields(None, None, e.get("title"), url=e.get("url")),
+                    dedup_key_fields(None, None, e.get("title")),
+                )
+                for candidate in candidates:
+                    if candidate != dedup_key and candidate in abstracts:
+                        abstract = abstracts[candidate]
+                        break
+            abstract = (abstract or "").replace("\n", " ").strip()
         paper_text = "{}\n{}".format(title, one_line) if one_line else title
         if not paper_text:
             # title 与 one_line 都空：嵌空串只会得到无意义向量占据检索名额。
@@ -415,7 +447,9 @@ def sync_store(db_path, index: dict, client, *, full: bool = False,
     db_path = Path(db_path)
     # abstracts 单点加载：按库文件同目录自动发现，5 个生产入口零改动。
     # 若改成调用方传参，任一入口漏传都会让期望集在厚/瘦文本间震荡（全体 paper 级重嵌）。
-    chunks = chunks_from_index(index, abstracts=load_abstracts(db_path.parent))
+    abstracts = load_abstracts(db_path.parent)
+    abstracts_generated_at = read_abstracts_generated_at(db_path.parent)
+    chunks = chunks_from_index(index, abstracts=abstracts)
     if not chunks:
         # 索引为空（重建中途产物/误配置）时 --full 会把现有库整体替换成 0 行，不可逆丢失。
         # 宁缺毋滥：空期望集一律拒绝落库，提示先核对索引。
@@ -757,6 +791,7 @@ def sync_store(db_path, index: dict, client, *, full: bool = False,
                 "normalized": "l2",
                 "built_at": datetime.now().isoformat(),
                 "source_generated_at": index.get("generated_at") or "",
+                "abstracts_generated_at": abstracts_generated_at or "",
                 "content_version": content_version,
             })
             if not full:
@@ -1121,7 +1156,8 @@ class VectorStore:
         idx = idx[np.argsort(-scores[idx])]
         return [(int(i), float(scores[i])) for i in idx if np.isfinite(scores[i])]
 
-    def freshness_warning(self, index_generated_at: Optional[str]) -> Optional[str]:
+    def freshness_warning(self, index_generated_at: Optional[str],
+                          abstracts_generated_at: Optional[str] = None) -> Optional[str]:
         """向量库落后当前索引时给一句提醒（不阻塞，stderr 打印用）。
 
         措辞必须点明**两类**后果。只说"可能漏掉最新入库内容"会把危害说轻：读者的
@@ -1130,15 +1166,19 @@ class VectorStore:
         磁盘上根本不存在这个条目，pandoc --citeproc 会报 not found 并渲染成 (key?)。
         """
         src = self.meta.get("source_generated_at") or ""
-        if not src or not index_generated_at:
+        abstract_src = self.meta.get("abstracts_generated_at") or ""
+        candidates = [x for x in (index_generated_at, abstracts_generated_at) if x]
+        if not candidates:
             return None
-        if src < index_generated_at:
+        stale_source = bool(src and index_generated_at and src < index_generated_at)
+        stale_abstracts = bool(abstract_src and abstracts_generated_at and abstract_src < abstracts_generated_at)
+        if stale_source or stale_abstracts:
             return (
-                "⚠️ 向量库落后于当前索引（库快照 {} vs 索引 {}）：可能漏掉最新入库内容，"
+                "⚠️ 向量库落后于当前源文件（库快照 {} vs 当前 {}）：可能漏掉最新入库内容，"
                 "且检索结果里的 citekey 可能是已改名/已删除的旧键"
                 "（粘进 pandoc 稿会挂不上书目，渲染成 (key?)）。"
                 "请跑 PYTHONPATH=. python scripts/notes_embed.py 增量同步".format(
-                    src, index_generated_at))
+                    src or abstract_src, ", ".join(candidates)))
         return None
 
     def freshness_lag_seconds(self, index_generated_at: Optional[str]) -> Optional[float]:

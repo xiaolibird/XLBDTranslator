@@ -58,7 +58,8 @@ from src.scholar.embeddings import (                                      # noqa
     EmbeddingClient, EmbeddingError, resolve_embedding_base_url,
 )
 from src.scholar.embed_store import (                                      # noqa: E402
-    DB_NAME, INDEX_NAME, VectorStore, VectorStoreError, model_matches, read_index_generated_at,
+    DB_NAME, INDEX_NAME, VectorStore, VectorStoreError, model_matches,
+    read_abstracts_generated_at, read_index_generated_at,
 )
 from src.scholar.bm25_index import BM25_CACHE_NAME, BM25Index, bm25_tokenize  # noqa: E402
 from src.scholar.synthesis_store import SYNTHESIS_DB_NAME, SynthesisStore  # noqa: E402
@@ -473,6 +474,7 @@ def _citekey_hits(
     thick_mask: np.ndarray,
     query: str,
     top_k: int = TOP_K_PER_LEVEL,
+    chapter_mask: Optional[np.ndarray] = None,
 ) -> List[Tuple[int, float]]:
     """第三路 citekey 精确/前缀匹配（遵守 mask，不走余弦门槛）。"""
     tokens = _extract_citekey_tokens(query)
@@ -489,6 +491,11 @@ def _citekey_hits(
         ck = citekeys[int(idx)]
         if ck and ck not in rep_idx:
             rep_idx[ck] = int(idx)
+    if chapter_mask is not None:
+        for idx in np.nonzero(chapter_mask)[0]:
+            ck = citekeys[int(idx)]
+            if ck and ck not in rep_idx:
+                rep_idx[ck] = int(idx)
     if not rep_idx:
         return []
 
@@ -576,14 +583,16 @@ def _paper_side_hits(store: VectorStore, base_mask: np.ndarray, level_arr: np.nd
     # 该模式就是喂厚前检索行为的精确复现——rag_bench A/B 对照用，日常检索别用。
     thick_mask = (base_mask & (level_arr == "abstract")) if lanes == "both" \
         else np.zeros(len(base_mask), dtype=bool)
-    merged_mask = thin_mask | thick_mask
+    chapter_mask = (base_mask & (level_arr == "chapter")) if lanes == "both" \
+        else np.zeros(len(base_mask), dtype=bool)
+    merged_mask = thin_mask | thick_mask | chapter_mask
 
     if mode == "sparse":
         hits = _bm25_search(store, merged_mask, query_tokens, top_k=top_k, bm25_idx=bm25_idx)
         return [(idx, s, "bm25", s) for idx, s in hits]
 
     dense_lists = []
-    for m in (thin_mask, thick_mask):
+    for m in (thin_mask, thick_mask, chapter_mask):
         dense_lists.append([(idx, s) for idx, s in _dense_top_k(store, query_vec, m, top_k, all_cos=all_cos)
                             if s >= min_score])
 
@@ -606,7 +615,8 @@ def _paper_side_hits(store: VectorStore, base_mask: np.ndarray, level_arr: np.nd
         all_cos, min_score,
     )
     sparse_hits = _dedup_hits_by_citekey(sparse_gated, store.records, top_k=top_k)
-    ck_hits = _citekey_hits(store, thin_mask, thick_mask, query, top_k=top_k)
+    ck_hits = _citekey_hits(store, thin_mask, thick_mask, query, top_k=top_k,
+                            chapter_mask=chapter_mask)
     lists = dense_lists + [sparse_hits] + ([ck_hits] if ck_hits else [])
     rank_maps = [{idx: r for r, (idx, _s) in enumerate(lst, start=1)} for lst in lists]
     dense_score = {}
@@ -672,9 +682,10 @@ def _freshness_hint(store: VectorStore, notes_dir: Path):
     """best-effort：仅读索引文件头 8KB，避免整份解析 27MB JSON。"""
     try:
         index_path = notes_dir / INDEX_NAME
-        if not index_path.exists():
-            return None
-        return store.freshness_warning(read_index_generated_at(index_path))
+        return store.freshness_warning(
+            read_index_generated_at(index_path) if index_path.exists() else None,
+            read_abstracts_generated_at(notes_dir),
+        )
     except Exception:
         return None
 
@@ -741,7 +752,7 @@ def _execute_single_query(
     base_mask: np.ndarray,
     level_arr: np.ndarray,
     bm25_idx: Optional[BM25Index],
-    highlight_citekeys: set,
+    highlight_citekeys: Optional[set],
     paper_meta: Dict[str, dict],
     abstract_texts: Dict[str, str],
     syn_store: Optional[SynthesisStore],
@@ -752,6 +763,10 @@ def _execute_single_query(
     all_cos = _compute_all_cos(store, args.mode, query_vec)
     search_paper = args.level in ("auto", "paper")
     search_highlight = args.level in ("auto", "highlight")
+    searched_highlight_citekeys = {
+        r["citekey"] for r, allowed in zip(store.records, base_mask)
+        if allowed and search_highlight and r.get("level") == "highlight"
+    }
 
     paper_hits: List[Tuple[int, float, str, float]] = []
     if search_paper:
@@ -765,7 +780,8 @@ def _execute_single_query(
         highlight_hits = _level_hits(store, highlight_mask, args.mode, query_vec, query_tokens,
                                       args.min_score, all_cos=all_cos, bm25_idx=bm25_idx)
 
-    groups = defaultdict(lambda: {"paper": None, "paper_src": None,
+    groups = defaultdict(lambda: {"paper": None, "paper_src": None, "paper_chapter": None,
+                                  "paper_cos_chapter": None,
                                   "paper_cos": None, "hits": [], "sample_rec": None})
     for idx, score, kind, sort_score in paper_hits:
         r = store.records[idx]
@@ -775,8 +791,10 @@ def _execute_single_query(
         if g["paper"] is None or sort_score > g["paper"][2]:
             g["paper"] = (score, kind, sort_score)
             g["paper_src"] = r["level"]
+            g["paper_chapter"] = r.get("chapter")
         if kind == "cosine" and (g["paper_cos"] is None or score > g["paper_cos"][0]):
             g["paper_cos"] = (score, r["level"])
+            g["paper_cos_chapter"] = r.get("chapter")
     for idx, score, kind, sort_score in highlight_hits:
         r = store.records[idx]
         g = groups[r["citekey"]]
@@ -818,19 +836,22 @@ def _execute_single_query(
             score_from = "paper" if (g["paper"] and _b is g["paper"]) else "highlight"
         match_level = "highlight" if g["hits"] else "paper"
         paper_src = (g["paper_cos"][1] if g["paper_cos"] else g.get("paper_src")) or "paper"
-        no_evidence = not g["hits"] and ck not in highlight_citekeys
+        no_evidence = not g["hits"] and ck not in searched_highlight_citekeys
         g["hits"].sort(key=lambda t: -t[2])
         rows.append({
             "citekey": ck, "score": best_score, "score_kind": best_kind, "_sort": best_sort,
             "_ck_tier": _citekey_match_tier(ck, ck_tokens),
             "score_from": score_from,
             "match_level": match_level, "paper_src": paper_src,
+            "chapter": (g.get("paper_cos_chapter") if g["paper_cos"] else g.get("paper_chapter")),
             "year": meta.get("year"), "title": title, "one_line": one_line,
             "tier": meta.get("tier"), "note_file": meta.get("note_file"),
             "note_line": meta.get("note_line"), "hits": g["hits"],
             "no_sentence_evidence": no_evidence,
         })
 
+    if getattr(args, "evidence_only", False):
+        rows = [row for row in rows if row["hits"]]
     rows.sort(key=lambda row: (-row["_ck_tier"], -row["_sort"], TIER_ORDER.get(row["tier"], 3), row["citekey"]))
     rerank_on = args.rerank if args.rerank is not None else (args.mode == "hybrid")
     rerank_pool = getattr(args, "rerank_pool", 0) or 0
@@ -875,6 +896,7 @@ def _execute_single_query(
     payload = {
         "total": len(rows), "shown": len(shown), "truncated": truncated,
         "query": query, "mode": args.mode,
+        "evidence_searched": search_highlight,
         "reranked": reranked,
         "related_syntheses": related_syntheses,
         "results": [{
@@ -885,7 +907,8 @@ def _execute_single_query(
             "score_from": row["score_from"],
             "match_level": row["match_level"],
             "match_source": ("highlight" if row["hits"]
-                             else ("abstract" if row["paper_src"] == "abstract" else "title")),
+                             else (row["paper_src"] if row["paper_src"] in ("abstract", "chapter") else "title")),
+            "chapter": row.get("chapter"),
             "no_sentence_evidence": row["no_sentence_evidence"],
             "year": row["year"],
             "title": row["title"], "one_line": row["one_line"],
@@ -941,6 +964,7 @@ def main() -> int:
                          ">0 时先按余弦门槛过滤，对前 max(limit, rerank_pool) 篇重排再截断）")
     ap.add_argument("--limit", type=int, default=10, help="最多显示条数（默认 10，0=不限）")
     ap.add_argument("--cite", action="store_true", help="只输出可直接粘贴的 [@a; @b] 引用串")
+    ap.add_argument("--evidence-only", action="store_true", help="只保留本次命中句级证据的结果")
     ap.add_argument("--book", default=None, metavar="CITEKEY",
                     help="只看某本书（专著的 citekey，或编著各章所属书的 book_key）")
     ap.add_argument("--year-from", type=int, default=None, help="起始发表年份（含）")
@@ -968,6 +992,9 @@ def main() -> int:
     if args.level == "paper" and args.role:
         ap.error("--level paper 与 --role 互斥：paper 级 chunk 无 role，该组合必然 0 命中"
                  "（--role 请配 --level auto 或 highlight）")
+    if args.level == "paper" and args.evidence_only:
+        ap.error("--level paper 与 --evidence-only 互斥：--level paper 不检索句级证据，"
+                 "该组合必然 0 命中（--evidence-only 请配 --level auto 或 highlight）")
 
     if args.batch_queries:
         batch_path = Path(args.batch_queries)
@@ -1022,9 +1049,6 @@ def main() -> int:
     cols = _get_store_cols(store)
     level_arr = cols["levels"]
     bm25_idx = _get_bm25_index(store, db_path) if args.mode in ("sparse", "hybrid") else None
-    highlight_citekeys = {
-        ck for ck, lvl in zip(cols["citekeys"], cols["levels"]) if lvl == "highlight"
-    }
     paper_meta = {r["citekey"]: r for r in store.records if r["level"] == "paper"}
     abstract_texts = {r["citekey"]: r["text"] for r in store.records if r["level"] == "abstract"}
     syn_store = SynthesisStore.load(notes_dir / SYNTHESIS_DB_NAME, expected_model=store.model)
@@ -1034,7 +1058,7 @@ def main() -> int:
         for q, qv in zip(queries, query_vecs):
             payload, shown, _r, _t, _rr, _nq, _rs = _execute_single_query(
                 q, store, args, db_path, qv, base_mask, level_arr, bm25_idx,
-                highlight_citekeys, paper_meta, abstract_texts, syn_store,
+                None, paper_meta, abstract_texts, syn_store,
             )
             if shown:
                 any_hit = True
@@ -1044,7 +1068,7 @@ def main() -> int:
     query = queries[0]
     payload, shown, rows, truncated, reranked, no_query_tokens, related_syntheses = _execute_single_query(
         query, store, args, db_path, query_vecs[0], base_mask, level_arr, bm25_idx,
-        highlight_citekeys, paper_meta, abstract_texts, syn_store,
+        None, paper_meta, abstract_texts, syn_store,
     )
 
     if args.as_json:
@@ -1061,6 +1085,10 @@ def main() -> int:
             return "@{}{}".format(row["citekey"], ", p. {}".format(pages) if pages else "")
 
         print("[" + "; ".join(_cite_one(row) for row in shown) + "]")
+        no_evidence = [row["citekey"] for row in shown if not row["hits"]]
+        if no_evidence:
+            print("⚠️ 以下 citekey 本次仅命中题录/摘要、未命中句级证据，写稿前请核验原文或改用 --evidence-only：{}"
+                  .format(", ".join(no_evidence)), file=sys.stderr)
         if truncated:
             print("⚠️ 共 {} 条命中，仅输出前 {} 条（--limit 调整，0=不限）".format(
                 len(rows), len(shown)), file=sys.stderr)
@@ -1088,12 +1116,17 @@ def main() -> int:
     for row in shown:
         row_kw = "[关键词] " if row["score_kind"] != "cosine" else ""
         row_sfx = "句" if row.get("score_from") == "highlight" else ""
+        display_title = row["title"] or ""
+        if row.get("chapter"):
+            display_title = "{} · {}".format(display_title, row["chapter"]).strip(" ·")
         print("[@{}] ({}) {} {}{:.2f}{} {}".format(
             row["citekey"], row["year"] or "?", TIER_EMOJI.get(row["tier"], ""),
-            row_kw, row["score"], row_sfx, (row["title"] or "")[:90]))
+            row_kw, row["score"], row_sfx, display_title[:90]))
         if row["one_line"]:
             print("    ⭐ {}".format(row["one_line"]))
-        if row["no_sentence_evidence"]:
+        if not payload["evidence_searched"]:
+            print("    （本次未检索句级证据：--level paper）")
+        elif row["no_sentence_evidence"]:
             print("    （语义命中标题/一句话用处，该篇无精读句级证据）")
         for s, k, _ss, r in row["hits"][:MAX_SHOWN_HITS]:
             hit_kw = "[关键词] " if k != "cosine" else ""
