@@ -122,10 +122,14 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> Tuple[float, float, floa
     return (p, max(0.0, centre - half), min(1.0, centre + half))
 
 
+def _kept(verdict: str) -> bool:
+    return verdict in ("INCLUDE", "MAYBE")
+
+
 def keep_rate(verdicts: Sequence[str]) -> Tuple[int, int]:
-    """保留率分子/分母：INCLUDE 或 MAYBE 算保留（进库），EXCLUDE 才是丢论文。"""
+    """保留率分子/分母：INCLUDE 或 MAYBE 算保留（进库）。"""
     n = len(verdicts)
-    return (sum(1 for v in verdicts if v in ("INCLUDE", "MAYBE")), n)
+    return (sum(1 for v in verdicts if _kept(v)), n)
 
 
 def weighted_rate(flags: Sequence[bool], weights: Sequence[float]) -> float:
@@ -156,8 +160,8 @@ def paired_regression(base: Sequence[str], new: Sequence[str]) -> Dict[str, floa
         raise ValueError("配对比较要求两侧条目一一对应")
     kb, n = keep_rate(base)
     kn, _ = keep_rate(new)
-    lost = sum(1 for b, c in zip(base, new) if b != "EXCLUDE" and c == "EXCLUDE")
-    gained = sum(1 for b, c in zip(base, new) if b == "EXCLUDE" and c != "EXCLUDE")
+    lost = sum(1 for b, c in zip(base, new) if _kept(b) and not _kept(c))
+    gained = sum(1 for b, c in zip(base, new) if not _kept(b) and _kept(c))
     return {"n": n, "keep_base": kb / n if n else 0.0, "keep_new": kn / n if n else 0.0,
             "delta": (kn - kb) / n if n else 0.0, "lost": lost, "gained": gained}
 
@@ -671,7 +675,7 @@ def write_label_sheet(path: Path, rows: List[Dict[str, str]]) -> None:
 
 def import_labels(sheet_path: Path, key: Dict[str, Any], allow_partial: bool = False
                   ) -> List[Dict[str, str]]:
-    """回收盲标表：校验标签取值与完整性，返回 [{row_id, item_id, label, comment}]。"""
+    """回收盲标表：校验标签取值与完整性，同时保留送审文本。"""
     rows = _read_csv(sheet_path)
     out, bad, empty = [], [], []
     for r in rows:
@@ -686,7 +690,7 @@ def import_labels(sheet_path: Path, key: Dict[str, Any], allow_partial: bool = F
             bad.append((rid, lab))
             continue
         out.append({"row_id": rid, "item_id": key[rid]["item_id"], "label": lab,
-                    "comment": r.get("comment", "")})
+                    "title": r["title"], "abstract": r["abstract"], "comment": r.get("comment", "")})
     if bad:
         raise ValueError("标签只能是 应收/边缘/无关；非法：{}".format(bad[:10]))
     if empty and not allow_partial:
@@ -715,15 +719,14 @@ def stream_gold_items(labels: Sequence[Dict[str, Any]], *, as_of: Optional[datet
     它不是用户的主动判断，混进来会把筛选器自己的默认当成「人也同意」。include_default_accepted=True 可纳入；
     旧行（无该字段）按主动判断处理。
 
-    ⚠️ 锚定偏倚：INCLUDE/MAYBE 类条目默认勾选，用户「没取消」不等于「认真确认过」，所以
-    s_stream 里「筛选器收了但用户丢掉」的比例是**下界**；EXCLUDE 类默认不勾，用户勾上是主动行为，
-    漏判估计不受此影响。条目上记 anchored=True 以便分开看。
+    auto_agent 始终排除。只有主动改动的样本可用于复跑，但无法还原总体比例。
+    默认勾选有锚定偏倚，用户取消的比例只代表错误保留率的下界。
     """
-    rows = [r for r in labels if r.get("user_decision") in ("keep", "drop") and r.get("dedup_key")]
-    n_default = sum(1 for r in rows if r.get("user_decision_source") in ("default_accepted", "auto_agent"))
+    rows = [r for r in labels if r.get("user_decision") in ("keep", "drop") and r.get("dedup_key")
+            and r.get("user_decision_source") != "auto_agent"]
+    n_default = sum(1 for r in rows if r.get("user_decision_source") == "default_accepted")
     if not include_default_accepted:
-        # auto_agent（自动筛选 LLM 代勾）同样不是人的判断：让筛选器拿 LLM 的口径给自己判分是循环论证
-        rows = [r for r in rows if r.get("user_decision_source") not in ("default_accepted", "auto_agent")]
+        rows = [r for r in rows if r.get("user_decision_source") != "default_accepted"]
     stamps = {}
     for r in rows:
         t = _parse_ts(r.get("confirmed_at"))
@@ -842,16 +845,17 @@ def build_gold(*, lib: List[Dict[str, Any]], manual: List[Dict[str, Any]], abstr
 
     # H
     if labels and label_key:
-        lab_by_item = {l["item_id"]: l for l in labels}
-        meta_by_item = {v["item_id"]: v for v in label_key["key"].values()}
+        keys = label_key["key"]
+        meta_by_item = {v["item_id"]: v for v in keys.values()}
         cand_by_id = {item_id_of(c["dedup_key"]): c for c in stream}
-        for iid in sorted(lab_by_item):
-            k, c = meta_by_item.get(iid), cand_by_id.get(iid)
+        for lab in labels:
+            k = keys.get(lab.get("row_id")) or meta_by_item.get(lab.get("item_id"))
+            iid = k["item_id"] if k else None
+            c = lab if "title" in lab and "abstract" in lab else cand_by_id.get(iid)
             if not k or not c:
                 stats["dropped_dup"]["H-stream(标签找不到候选)"] += 1
                 continue
-            lab = lab_by_item[iid]
-            add(_item("H-stream", c["dedup_key"], c["title"], c["abstract"], "digest_original",
+            add(_item("H-stream", k["dedup_key"], c["title"], c["abstract"], "digest_original",
                       HUMAN_LABELS[lab["label"]], "blind_label", labeled_at=label_key.get("exported_at"),
                       notes=lab.get("comment", ""),
                       sample={"pool": k["pool"], "conf_bin": k["conf_bin"], "weight": k["weight"],
@@ -1157,11 +1161,17 @@ def _stream_metrics(s: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """S-stream（入库确认标签）的指标。n=0 时只返回 {"n": 0}。
 
     prod_miss：生产 EXCLUDE 的样本里用户勾上（=该收）的比例，按抽样权重还原总体
-               （lowconf 全取权重 1，audit 权重 = 池/抽中）。EXCLUDE 默认不勾，勾上是主动行为，无锚定偏倚。
+               （lowconf 全取权重 1，audit 权重 = 池/抽中）。只有改判记录时无法估计总体比例。
     prod_false_keep：生产收了（INCLUDE/MAYBE）而用户取消的比例——**下界**（默认勾选的锚定偏倚，见
                filter_eval.stream_gold_items 的注释）。
     now_keep_pos / now_false_include：本次复跑（当前 prompt/画像/模型）对用户 keep/drop 标签的表现。
     """
+    def production_rate(k, n):
+        # 每个生产判定组分别需要未改动样本，复跑指标不受此限制。
+        if n and k == n:
+            return {"k": k, "n": n, "p": None, "lo": None, "hi": None}
+        return _rate(k, n)
+
     if not s:
         return {"n": 0}
     sx = [e for e in s if (e.get("sample") or {}).get("prod_verdict") == "EXCLUDE"]
@@ -1170,23 +1180,25 @@ def _stream_metrics(s: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     by_cat: Dict[str, List[bool]] = defaultdict(list)
     for e, f in zip(sx, flags):
         by_cat[(e["sample"] or {}).get("category") or "?"].append(f)
-    sk = [e for e in s if (e.get("sample") or {}).get("prod_verdict") in ("INCLUDE", "MAYBE")]
+    miss = production_rate(sum(flags), len(sx))
+    miss["weighted"] = weighted_rate(flags, wts) if miss["p"] is not None else None
+    sk = [e for e in s if _kept((e.get("sample") or {}).get("prod_verdict"))]
     pos = [e for e in s if e["label"] == "positive"]
     neg = [e for e in s if e["label"] == "negative"]
     return {
         "n": len(s),
         "n_positive": len(pos), "n_negative": len(neg),
-        "prod_miss": dict(_rate(sum(flags), len(sx)), weighted=(weighted_rate(flags, wts) if sx else None)),
+        "prod_miss": miss,
         "prod_miss_by_category": {c: {"k": sum(v), "n": len(v)} for c, v in sorted(by_cat.items())},
-        "prod_false_keep": _rate(sum(1 for e in sk if e["label"] == "negative"), len(sk)),
+        "prod_false_keep": production_rate(sum(1 for e in sk if e["label"] == "negative"), len(sk)),
         "now_keep_pos": _keep(pos),
-        "now_false_include": _rate(sum(1 for e in neg if e["worst"] == "INCLUDE"), len(neg)),
+        "now_false_include": _rate(sum(1 for e in neg if "INCLUDE" in e["verdicts"]), len(neg)),
         "n_anchored": sum(1 for e in s if (e.get("anchored"))),
     }
 
 
 def compute_metrics(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """设计 §5.2/§5.6 的指标。每条取各遍中更差者（worst）；所有比例带 Wilson 95% 区间。
+    """设计 §5.2/§5.6 的指标。阳性任一遍丢弃即算丢弃，阴性任一遍误收即算误收。
 
     只有有人类/行为标签的层进门槛类指标；M-side 与 R-stable 只给裁决分布。
     """
@@ -1211,8 +1223,8 @@ def compute_metrics(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     m["include_recall"] = _rate(k_inc, len(positive))
     m["f_override_keep"] = dict(_keep(f_over), gated=len(f_over) >= F_OVERRIDE_MIN_N)
     neg = [e for e in h if e["label"] == "negative"]
-    m["h_false_include"] = _rate(sum(1 for e in neg if e["worst"] == "INCLUDE"), len(neg))
-    m["h_false_keep"] = _rate(sum(1 for e in neg if e["worst"] in ("INCLUDE", "MAYBE")), len(neg))
+    m["h_false_include"] = _rate(sum(1 for e in neg if "INCLUDE" in e["verdicts"]), len(neg))
+    m["h_false_keep"] = _rate(sum(1 for e in neg if any(map(_kept, e["verdicts"]))), len(neg))
     # 生产漏判率：生产 EXCLUDE 样本里人判「应收」的比例，按抽样权重还原总体；边缘不进分母
     hx = [e for e in h if (e.get("sample") or {}).get("prod_verdict") == "EXCLUDE"
           and e["label"] in ("positive", "negative")]
@@ -1290,7 +1302,7 @@ def paired_between_runs(base: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, 
     common = sorted(set(b) & set(n))
     res = paired_regression([b[i]["worst"] for i in common], [n[i]["worst"] for i in common])
     res["lost_items"] = [{"item_id": i, "title": n[i]["title"]} for i in common
-                         if b[i]["worst"] != "EXCLUDE" and n[i]["worst"] == "EXCLUDE"]
+                         if _kept(b[i]["worst"]) and not _kept(n[i]["worst"])]
     res["n_only_base"], res["n_only_new"] = len(set(b) - set(n)), len(set(n) - set(b))
     return res
 
@@ -1342,6 +1354,8 @@ def fingerprint_coverage(edir, fingerprint: str) -> Dict[str, Any]:
 def _fmt_rate(r: Dict[str, Any]) -> str:
     if not r["n"]:
         return "n=0（无样本）"
+    if r["p"] is None:
+        return "N/A（仅有主动改判，缺少未改动样本）"
     return "{:.1%} ({}/{})  Wilson95% [{:.1%}, {:.1%}]".format(r["p"], r["k"], r["n"], r["lo"], r["hi"])
 
 

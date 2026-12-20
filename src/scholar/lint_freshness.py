@@ -219,7 +219,7 @@ def read_store_meta(db_path: Path) -> Tuple[Optional[Dict[str, str]], str]:
     if not p.exists():
         return None, "missing"
     try:
-        con = sqlite3.connect("file:{}?mode=ro".format(p), uri=True, timeout=2)
+        con = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         try:
             rows = con.execute(
                 "SELECT key, value FROM meta WHERE key IN "
@@ -423,12 +423,15 @@ def check_freshness(index_path: Path, notes_dir: Path,
                 if behind:
                     details.append("topics 分量：vault 快照 {}，notes 侧最新改动 {}".format(
                         src_tm, _fmt_age(tm_age)))
+        elif src_tm is not None:
+            comp_states.append(PENDING)
+            details.append("topics 源文件缺失或不可读，无法比对 vault 快照")
         # 汇总：stale > pending > fresh
         state = STALE if STALE in comp_states else (
             PENDING if PENDING in comp_states else FRESH)
         # 死 job 诊断（self 戳 = vault 上次真跑时间）
         forced, note = (None, "")
-        if any(s != FRESH for s in comp_states):
+        if any(s != FRESH for s in comp_states) and not (cur_tm is None and src_tm is not None):
             forced, note = _diagnose_dead_job(
                 "vault", _iso_age_seconds(vmeta.get("generated_at"), now), probe)
         if forced:

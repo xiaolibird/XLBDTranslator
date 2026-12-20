@@ -340,9 +340,6 @@ PDF_MIN_PAGES = 2
 _PDF_MAGIC_WINDOW = 1024
 
 
-import dataclasses as _dc
-
-
 class HostBreaker:
     """按宿主熔断（2026-09-05，四通道默认打开时的配套闸）。
 

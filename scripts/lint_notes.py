@@ -30,7 +30,7 @@ frontmatter 的各计数与 `checks_ran_at` 同样结转。所以 `--offline --s
 退出码：
   0  跑完，没有需要立刻人工介入的发现
   1  **发现已撤稿论文仍在库中**（唯一会让自动化链路喊人的硬信号）
-  2  配置/索引/向量库异常，或报告落盘冲突，**且本轮没有撤稿命中**
+  2  配置/索引/向量库异常、对撞全部失败或报告落盘冲突，**且本轮没有撤稿命中**
 **1 优先于 2**：撤稿命中与落盘冲突同时发生时退 1，冲突的事实同时打进 stdout 与
 stderr（`summarize_lint_run` 两边都读）。理由是"发现了撤稿"这个信息绝不能因为报告
 写不进磁盘而丢失——那正是这套链路反复强调要避免的"发现被静默降级"。
@@ -52,7 +52,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar.paths import repo_path                                   # noqa: E402
-from src.scholar.schema import ScholarSettings                            # noqa: E402
+from src.scholar.settings import load_scholar_settings                    # noqa: E402
 from src.scholar.embed_store import (                                     # noqa: E402
     DB_NAME, INDEX_NAME, VectorStore, VectorStoreError, read_index_generated_at,
 )
@@ -127,8 +127,10 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="额外把可机读摘要打到 stdout")
     args = ap.parse_args()
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
+    if args.batch_size < 1:
+        print("--batch-size 必须 >= 1", file=sys.stderr)
+        return 2
+    settings = load_scholar_settings(args.config, patch_gemini=False)
     notes_dir = repo_path(settings.processing.notes_dir)
     index_path = notes_dir / INDEX_NAME
     topics_dir = notes_dir / T.TOPICS_DIRNAME
@@ -233,11 +235,19 @@ def main() -> int:
                     finally:
                         llm.close()
                     contradictions_skipped = False
-                    counts.contradictions = sum(
-                        1 for v in verdicts if v.relation in L.REPORTABLE_RELATIONS)
                     counts.batches_failed = vrep.batches_failed
-                    print("   裁决 {} 对 · 张力 {} 处 · 失败 {} 批".format(
-                        vrep.judged, counts.contradictions, vrep.batches_failed))
+                    if verdicts:
+                        counts.contradictions = sum(
+                            1 for v in verdicts if v.relation in L.REPORTABLE_RELATIONS)
+                        print("   裁决 {} 对 · 张力 {} 处 · 漏判 {} 对 · 失败 {} 批".format(
+                            vrep.judged, counts.contradictions, vrep.missing, vrep.batches_failed))
+                    else:
+                        infra_error = True
+                        counts.candidates = None
+                        print("❌ 本轮对撞失败，{} 批均无有效裁决".format(vrep.batches_failed),
+                              file=sys.stderr)
+                        for error in vrep.errors[:6]:
+                            print(error, file=sys.stderr)
 
     # ---- 陈旧论断 / 覆盖缺口（纯计算）----
     stale_claims = []
@@ -422,3 +432,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)
         sys.exit(130)
+    except Exception as exc:
+        print("lint 运行失败：{}: {}".format(type(exc).__name__, exc), file=sys.stderr)
+        sys.exit(2)

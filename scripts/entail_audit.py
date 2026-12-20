@@ -65,18 +65,6 @@ class Item:
     citekeys: List[str] = field(default_factory=list)
     raw_quotes: List[str] = field(default_factory=list)  # 纯证据内容，用于摘录回验
 
-    @property
-    def pool(self) -> str:
-        """摘录回验用的池：**只有证据内容**，不含脚本拼的表头。
-
-        ⚠️ 这里曾经用 `" ".join(self.evidence)`，而 evidence 每条形如
-        `E1（li2026Criticrag）：正文…` —— 前缀是本脚本自己拼的装饰。于是模型只要
-        把喂给它的表头原样抄回来（≥6 字符即可），一条**凭空捏造的报警**就通过了
-        「LLM 说它摘的、和它真摘的是两回事」这道唯一的防伪关。
-        实测 `_verify_quote("E1（li2026Criticrag）：", pool)` 返回 True。
-        """
-        return " ".join(self.raw_quotes)
-
 
 @dataclass
 class Verdict:
@@ -140,7 +128,7 @@ def build_prompt(batch: List[Item], template: str) -> str:
     return template.replace("{{PAIR_BLOCK}}", "## 待判定的论断\n\n" + "\n\n".join(blocks))
 
 
-def _verify_quote(quote: str, pool: str) -> bool:
+def _verify_quote(quote: str, raw_quotes: str | List[str]) -> bool:
     """LLM 说它从证据里摘了一段——核实它是不是真摘的。
 
     宽松比对（归一化 + 去空白 + 换行归一）：模型偶尔会顺手改标点或带回换行。
@@ -156,7 +144,9 @@ def _verify_quote(quote: str, pool: str) -> bool:
     q = _flat(quote)
     if len(q) < 6:
         return False          # 太短的"摘录"没有证明力
-    return q in _flat(pool)
+    if isinstance(raw_quotes, str):
+        raw_quotes = [raw_quotes]
+    return any(q in _flat(evidence) for evidence in raw_quotes)
 
 
 def adjudicate(items: List[Item], template: str, llm: LLMClient, *,
@@ -191,11 +181,11 @@ def adjudicate(items: List[Item], template: str, llm: LLMClient, *,
             rep.errors.append("第 {} 批（{} 条）失败：{}: {}".format(
                 bi + 1, len(batch), type(e).__name__, str(e)[:160]))
             continue
-        streak = 0
 
         by_id = {it.id: it for it in batch}
         seen = set()
-        for v in (data.get("verdicts") or []):
+        returned = data.get("verdicts")
+        for v in returned if isinstance(returned, list) else []:
             if not isinstance(v, dict):
                 continue
             vid = str(v.get("id", "")).strip()
@@ -217,7 +207,7 @@ def adjudicate(items: List[Item], template: str, llm: LLMClient, *,
             quote = str(v.get("quote") or "").strip()
             ok = True
             if verdict != "supported":
-                ok = _verify_quote(quote, it.pool)
+                ok = _verify_quote(quote, it.raw_quotes)
                 if not ok:
                     # 摘录对不上证据 = 判断没有依据，降级而不是照单全收
                     rep.unverified += 1
@@ -225,6 +215,11 @@ def adjudicate(items: List[Item], template: str, llm: LLMClient, *,
             verdicts.append(Verdict(id=vid, verdict=verdict,
                                     note=str(v.get("note") or "").strip(),
                                     quote=quote, verified=ok))
+        if seen:
+            streak = 0
+        else:
+            streak += 1
+            rep.batches_failed += 1
         missing = [i for i in by_id if i not in seen]
         if missing:
             rep.missing += len(missing)
@@ -320,10 +315,13 @@ def main() -> int:
 
     template = Path(args.prompt).read_text(encoding="utf-8")
     settings = load_scholar_settings()
+    logger.info("蕴含判定：{} 条论断 · {} 批", len(items), n_batches)
     llm = LLMClient(settings.llm)
-    logger.info("蕴含审计：{} 条论断 · {} 批", len(items), n_batches)
-    verdicts, rep = adjudicate(items, template, llm, batch_size=args.batch_size,
-                               model=args.model, max_tokens=args.max_tokens)
+    try:
+        verdicts, rep = adjudicate(items, template, llm, batch_size=args.batch_size,
+                                   model=args.model, max_tokens=args.max_tokens)
+    finally:
+        llm.close()
 
     by_id = {it.id: it for it in items}
     flagged = [v for v in verdicts if v.verdict != "supported"]

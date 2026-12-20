@@ -394,7 +394,6 @@ class LLMClient:
         切换后的 provider：override 是主 provider 的模型名，对当前家无效，忽略并
         改用该 provider 的缺省模型。
         """
-        name = conn.get('name') or ''
         if conn.get('chain_idx', self._chain_idx) == 0:
             return override or conn['model']
         if override and override != conn['model']:

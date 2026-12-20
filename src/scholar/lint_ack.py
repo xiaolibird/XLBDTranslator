@@ -192,6 +192,7 @@ def _unwrap_ack_fold(lines: List[str]) -> List[str]:
     """把上一轮折进去的块摊回原位（只拆我们自己插的三种标记，别人的 <details> 不动）。"""
     out: List[str] = []
     stack: List[bool] = []
+    has_ack_fold = any(_FOLD_OPEN_RE.match(ln.strip()) for ln in lines)
     for ln in lines:
         s = ln.strip()
         if _FOLD_OPEN_RE.match(s):
@@ -205,6 +206,8 @@ def _unwrap_ack_fold(lines: List[str]) -> List[str]:
             if stack and stack.pop():
                 continue
             out.append(ln)
+            continue
+        if has_ack_fold and s.startswith(("本轮**主视野没有待办**", "本轮没有**新的**张力：所有 ")):
             continue
         if _FOLD_LEAD_RE.match(s) or _FOLD_NOTE_RE.match(s):
             continue
@@ -495,7 +498,7 @@ def _strip_carry_banner(lines: List[str]) -> List[str]:
 
 
 def _carry_section(key: str, ran_at: str, text: str, now: datetime,
-                   acks: Optional[Dict[str, str]] = None) -> str:
+                   acks: Optional[Dict[str, str]] = None, failure: str = "") -> str:
     """把上一版某节结转，在标题下方插一行醒目的时效说明，并对已 ack 的条目再折叠一次。
 
     L2：折叠这一步是纯文本处理（`fold_acked_blocks`），不重跑 LLM。没有它，月度自动化
@@ -509,9 +512,9 @@ def _carry_section(key: str, ran_at: str, text: str, now: datetime,
     body, n_folded = fold_acked_blocks("\n".join(lines), acks)
     days = _days_since(ran_at, now)
     when = ran_at or "时间戳缺失"
+    reason = failure or "**本轮未执行**（{}）".format(SECTION_SKIP_FLAG.get(key, ""))
     banner = [
-        "> ⏸ **本轮未执行**（{}）。以下是 {}（{}）那次运行的结果，".format(
-            SECTION_SKIP_FLAG.get(key, ""), _age_phrase(days), when),
+        "> ⏸ {}。本节结转自 {}（{}），".format(reason, _age_phrase(days), when),
         "> **不代表当前状态**——库在这期间新增了论文，这一节的结论可能已经变了。",
     ]
     if key == "retraction":
@@ -541,7 +544,7 @@ def contradiction_reminder(checks_ran_at: Dict[str, str], now: datetime,
     cmd = ("PYTHONPATH=. python scripts/lint_notes.py "
            "--offline --skip-stale --skip-coverage")
     if not ran:
-        return ("⏰ **跨文献对撞从未执行过**（四项里质量最高的一项，月度自动化不跑它）。"
+        return ("⏰ **跨文献对撞从未执行过有效检查**（四项里质量最高的一项，月度自动化不跑它）。"
                 "补跑：`{}`".format(cmd))
     days = _days_since(ran, now)
     if days is None or days < max(0, threshold_days):
@@ -595,7 +598,7 @@ def _status_line(sections: List[Tuple[str, str, bool]], now: datetime,
             parts.append("{} ✅ 本轮刚跑（{}{}）".format(name, _date_of(ran), tail))
             continue
         if not ran:
-            parts.append("{} ❓ 从未执行".format(name))
+            parts.append("对撞 ❓ 暂无有效结果" if key == "contradictions" else "{} ❓ 从未执行".format(name))
             continue
         days = _days_since(ran, now)
         if days is None:

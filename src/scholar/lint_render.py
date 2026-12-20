@@ -13,7 +13,7 @@ from .topics import is_topic_page_file
 from .vault import ROLE_LABEL, split_frontmatter
 from .lint_checks import (
     CandidatePair, CoverageReport, PairSide, RetractionScan, StaleClaim, Verdict,
-    VerdictReport, DEFAULT_BATCH_SIZE,
+    VerdictReport,
     DEFAULT_MAX_PAIRS, DEFAULT_ORPHAN_LIMIT, DEFAULT_PAIR_MIN_SIM,
     DEFAULT_RECENT_MONTHS, DEFAULT_ROLES_A, DEFAULT_ROLES_B,
     DEFAULT_STALE_ANCHOR_LIMIT, DEFAULT_STALE_YEARS,
@@ -163,6 +163,10 @@ def render_lint_report(*, verdicts: Sequence[Verdict], candidates: Sequence[Cand
     skipped = {"retraction": retraction.skipped, "contradictions": contradictions_skipped,
                "stale": stale_skipped, "coverage": coverage_skipped}
 
+    failed = bool(candidates and not verdicts and not contradictions_skipped)
+    if failed:
+        skipped["contradictions"] = True
+
     rendered: List[Tuple[str, str, str, bool]] = []      # (key, ran_at, 正文, 本轮真跑过)
     for key in LINT_SECTIONS:
         if not skipped[key]:
@@ -177,9 +181,15 @@ def render_lint_report(*, verdicts: Sequence[Verdict], candidates: Sequence[Cand
         # N6：`carried[0]`（ran_at）为空 = 上一版那一节本身就是「从未执行且无历史可结转」
         # 的占位文本。把它当成"上一次运行的结果"结转回来，会渲染出一节自己打自己脸的
         # 东西：横幅说"以下是上一次运行的结果"，正文说"没有可结转的历史结果"。
+        failure = ""
+        if failed and key == "contradictions":
+            failure = "**本轮对撞失败**，{} 批未裁决，{} 对候选均无有效裁决，不等于它们没问题".format(
+                verdict_report.batches_failed, len(candidates))
         if carried and carried[1].strip() and carried[0]:
             rendered.append((key, carried[0],
-                             _carry_section(key, carried[0], carried[1], now, acks), False))
+                             _carry_section(key, carried[0], carried[1], now, acks, failure), False))
+        elif failure:
+            rendered.append((key, "", SECTION_HEADING[key] + "\n\n⚠️ " + failure + "。", False))
         else:
             rendered.append((key, "", "\n".join(_never_ran_section(key)).strip("\n"), False))
 
@@ -404,10 +414,9 @@ def _contradiction_section(verdicts: Sequence[Verdict],
               len(candidates), verdict_report.judged, none_n), ""]
     L += ["相似度只是**候选生成器**——它找的是「在讲同一件事」，不是「互相矛盾」。"
           "判定权在 LLM，所以下面每一条都要自己看两句原文再下结论。", ""]
-    if verdict_report.batches_failed:
-        L += ["⚠️ **{} 批未裁决**（约 {} 对候选本轮没看过，不等于它们没问题）：".format(
-            verdict_report.batches_failed,
-            verdict_report.batches_failed * params.get("batch_size", DEFAULT_BATCH_SIZE)), ""]
+    if verdict_report.missing or verdict_report.batches_failed:
+        L += ["⚠️ **{} 批未裁决**，共漏判 {} 对候选，不等于它们没问题。".format(
+            verdict_report.batches_failed, verdict_report.missing), ""]
         L += ["- {}".format(e) for e in verdict_report.errors[:6]]
         L.append("")
     flags = []
@@ -423,7 +432,10 @@ def _contradiction_section(verdicts: Sequence[Verdict],
         L += ["⚑ 裁决异常计数：{}（数字持续变大说明该换模型或改 prompt）。".format(
             "，".join(flags)), ""]
     if not reportable:
-        L += ["本轮没有判定为张力的句对。", ""]
+        if verdicts:
+            L += ["已裁决的句对均未发现张力。", ""]
+        elif not candidates:
+            L += ["本轮没有符合条件的候选句对。", ""]
         return L
 
     acked = [v for v in reportable if v.pair.pid in acks]
@@ -439,7 +451,7 @@ def _contradiction_section(verdicts: Sequence[Verdict],
             RELATION_EMOJI.get(rel, "•"), RELATION_LABEL[rel], len(group)), ""]
         for v in sorted(group, key=lambda x: -x.pair.score):
             L += _pair_lines(v)
-    if not main and (background or acked):
+    if not main and background and not acked:
         L += ["本轮**主视野没有待办**：没有「结论冲突」也没有「单篇内部自相矛盾」。", ""]
     if background:
         # L8：这一档默认折起来，**摘要行本身就写明它不是待办**（不展开也读得到）。

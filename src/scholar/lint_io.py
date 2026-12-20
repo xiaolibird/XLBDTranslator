@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 LINT_EXIT_CODES = {
     1: "发现已撤稿论文仍在库中（**优先于 2**：两件事同时发生时退 1，"
        "落盘冲突同时写进 stdout/stderr）",
-    2: "配置/索引/向量库异常，或报告落盘冲突（且本轮没有撤稿命中）",
+    2: "配置/索引/向量库异常、对撞全部失败或报告落盘冲突（且本轮没有撤稿命中）",
 }
 
 
@@ -77,15 +77,15 @@ def summarize_lint_run(stdout: str, stderr: str, returncode: int) -> LintOutcome
     err = (stderr or "").strip()
     if returncode == 0:
         return LintOutcome(ok=True, freshness_alert=fresh_alert)
-    if returncode == 1:
-        detail = "发现 {} 篇已撤稿论文仍在库中".format(len(hits) or "若干")
+    if returncode == 1 and hits:
+        detail = "发现 {} 篇已撤稿论文仍在库中".format(len(hits))
         if err:
             detail += "；stderr：{}".format(err[:200])
-        if hits:
-            detail += "；{}".format("；".join(hits[:5]))
+        detail += "；{}".format("；".join(hits[:5]))
         return LintOutcome(ok=True, alert=True, detail=detail,
                            freshness_alert=fresh_alert)
-    detail = "退出码 {}（{}）".format(returncode, LINT_EXIT_CODES.get(returncode, "未知退出码"))
+    reason = "lint 工具故障" if returncode == 1 else LINT_EXIT_CODES.get(returncode, "未知退出码")
+    detail = "退出码 {}（{}）".format(returncode, reason)
     if err:
         detail += "；stderr：{}".format(err[:300])
     # B2：退出码 2 也要扫 `🚨` 行。撤稿命中优先退 1，所以走到这里通常意味着"lint 自己

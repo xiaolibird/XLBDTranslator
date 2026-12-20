@@ -51,7 +51,7 @@ def loads_lenient(text: str) -> Any:
     """解析 LLM JSON；畸形时抢救出**畸形点之前**的完整前缀，按括号栈闭合后重试。
 
     实测覆盖的畸形类型（见 test_json_tools.py）：响应被截断、数组元素间漏逗号、
-    中途插入散文、尾随逗号、多个 JSON 对象拼接。
+    中途插入散文、尾随逗号。多个完整载荷无法区分时返回 None。
 
     **生产上真正发生的是截断，不是漏逗号。** 2026-08-17 那轮 digest 有 15 篇失败，
     分属**三个独立批次各 5 篇**（翻译 batch=5），报错分别在 line 124 col 1 /
@@ -77,64 +77,51 @@ def loads_lenient(text: str) -> Any:
     解析不出任何东西时返回 None（不抛），由调用方决定是抛还是走原有回退。
     """
     s = strip_code_fences(text)
-    # 模型常在 JSON 前面加开场白（"好的，以下是本批 20 篇的裁决结果："）。`workflow`
-    # 的两个解析点只剥 ``` 围栏、不抠前言，少了这一步这种响应会让 filter 整批 20 篇
-    # 降级成关键词裁决。
-    #
-    # **逐个候选起点试，不能只认第一个 `{`**：模型很爱在开场白里回显 schema
-    # （"我按 {"id": ..., "decision": ...} 的格式输出："），prompt 里本就摆着 JSON
-    # 示例，这是高频形状。只认第一个括号会从那个 schema 回显起截，必然解析失败。
-    cands = _json_start_candidates(s)
+    try:
+        return json.loads(s)
+    except (ValueError, RecursionError):
+        if len(s) > _SALVAGE_MAX_CHARS:
+            return None
 
-    # 第一遍**只用严格解析**。这一遍的顺序无关紧要（严格解析要求从该起点到串尾
-    # 全部合法，最多一个候选能通过），但它必须走在抢救之前——否则前言里的示例
-    # 会被抢救层当成载荷救回来：
-    #   '示例：{"id":1,"decision":"EXCLUDE"}\n实际裁决：\n[{"id":1,"decision":"INCLUDE"},…]'
-    # 从示例那个 `{` 抢救，得到的是 EXCLUDE 那条，而它的 id 完全合法，
-    # `valid_ids` 防线挡不住 —— 静默把 INCLUDE 覆盖成 EXCLUDE。
-    # 这正是 `workflow._parse_translation_response` 的 docstring 记载的已知生产危害：
-    # 「模型会把 prompt 里输出示例的 id 原样回显……静默覆盖同 id 的真实论文」。
-    # 用诚实的整批失败换一篇被投毒，是严格退步。
-    for cand in cands:
+    # raw_decode 的结束位置跳过整棵对象，包括嵌套数组和字符串里的括号。
+    # 前言可能复述格式，也可能含有完整示例；只有明确标出的示例可忽略。
+    decoder = json.JSONDecoder()
+    pos = 0
+    result = None
+    for _ in range(_MAX_START_CANDIDATES):
+        match = _JSON_START.search(s, pos)
+        if not match:
+            return result
+        start = match.start()
         try:
-            return json.loads(s[cand:])
-        except Exception:
+            obj, end = decoder.raw_decode(s, start)
+        except (ValueError, RecursionError):
+            if result is not None:
+                return result
+            prefix = _salvage_from(s[start:])
+            if prefix is not None or start == 0:
+                return prefix
+            pos = start + 1
             continue
-
-    # 第二遍才抢救。取**救出内容最多**的那个起点：前言里的示例通常是一两条，
-    # 真载荷是几十条，按体量取能把上面那种投毒挡在外面；而「前言 + 真截断」
-    # 里最外层那个起点本来就救得最多，也会自然胜出。
-    best, best_size = None, -1
-    for cand in cands:
-        got = _salvage_from(s[cand:])
-        if got is None:
-            continue
-        try:
-            size = len(json.dumps(got, ensure_ascii=False))
-        except Exception:
-            continue
-        if size > best_size:
-            best, best_size = got, size
-    return best
+        if result is not None:
+            is_footnote = (
+                isinstance(obj, list) and bool(obj)
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in obj)
+                and (isinstance(result, dict) or (isinstance(result, list) and bool(result) and isinstance(result[0], dict)))
+            )
+            if is_footnote:
+                pos = end
+                continue
+            return None
+        if not (_EXAMPLE_PREFIX.search(s[pos:start]) and _JSON_START.search(s, end)):
+            result = obj
+        pos = end
+    return result if not _JSON_START.search(s, pos) else None
 
 
-# 候选起点最多试几个：前言里的括号通常只有一两处，多了纯属浪费（每次都是 O(n)）。
 _MAX_START_CANDIDATES = 6
-
-
-def _json_start_candidates(s: str) -> list:
-    """JSON 可能的起始偏移量列表（正文本就以括号开头时只有 0）。"""
-    if not s:
-        return []
-    if s[0] in "{[":
-        return [0]
-    out = []
-    for i, ch in enumerate(s):
-        if ch in "{[":
-            out.append(i)
-            if len(out) >= _MAX_START_CANDIDATES:
-                break
-    return out
+_JSON_START = re.compile(r"[\[{]")
+_EXAMPLE_PREFIX = re.compile(r"(?:示例|格式(?:为)?|example|schema)\s*[:：]?\s*$", re.I)
 
 
 def _salvage_from(s: str) -> Any:
@@ -180,7 +167,7 @@ def looks_like_complete_json(text: str) -> bool:
     只有正文是半截的——光看信封判据一条都够不着，必须校验正文本身。
 
     **判的是「结构有没有写完」，不是「能不能直接 json.loads」。** 这两件事必须分开：
-    尾随逗号、数组元素间漏逗号、多个对象拼接、正文前后带说明文字——都让
+    尾随逗号、数组元素间漏逗号、正文前后带说明文字——都让
     `json.loads` 失败，但它们是**格式跑偏**，重试换不来更好的结果，而 `loads_lenient`
     本来就能救；只有括号栈没闭合（或字符串没收尾）才是**截断**，那才值得重试。
 

@@ -309,6 +309,7 @@ class VerdictReport:
     """裁决战果。落进报告头部，异常值一眼可见（`invalid_refs` 突然变大 = 模型开始
     乱编编号，`unknown_relations` 变大 = 模型不按白名单答，都该换模型或改 prompt）。"""
     judged: int = 0
+    missing: int = 0
     invalid_refs: int = 0
     unknown_relations: int = 0
     duplicate_refs: int = 0
@@ -393,6 +394,7 @@ def validate_verdicts(data: dict, pairs: Sequence[CandidatePair]
         out.append(Verdict(pair=pair, relation=relation, subject=subject,
                            note=_clean_text(item.get("note"), sink)))
     report.judged = len(out)
+    report.missing = len(by_ref) - len(seen)
     report.stripped_cites = sink.stripped_cites
     return out, report
 
@@ -413,14 +415,14 @@ def adjudicate_contradictions(llm, pairs: Sequence[CandidatePair], template: str
     连续失败熔断同 `build_topics.py`：回退链一旦整条耗尽，后面每批都会以同一个错误
     再失败一次，连挂 2 批就停。
     """
+    if batch_size < 1:
+        raise ValueError("batch_size 必须 >= 1")
     verdicts: List[Verdict] = []
     total = VerdictReport()
     streak = 0
-    n_batches = (len(pairs) + batch_size - 1) // max(1, batch_size)
+    n_batches = (len(pairs) + batch_size - 1) // batch_size
     for bi in range(n_batches):
-        batch = list(pairs)[bi * batch_size:(bi + 1) * batch_size]
-        if not batch:
-            continue
+        batch = pairs[bi * batch_size:(bi + 1) * batch_size]
         if streak >= 2:
             total.batches_failed += n_batches - bi
             total.errors.append("连续 2 批失败（多半是 LLM 回退链已整条耗尽），"
@@ -431,6 +433,7 @@ def adjudicate_contradictions(llm, pairs: Sequence[CandidatePair], template: str
             raw = llm.call(prompt, model=model, max_tokens=max_tokens,
                            temperature=0.1, json_mode=True)
             data = parse_synthesis(raw)
+            vs, rep = validate_verdicts(data, batch)
         except Exception as e:
             streak += 1
             total.batches_failed += 1
@@ -438,14 +441,23 @@ def adjudicate_contradictions(llm, pairs: Sequence[CandidatePair], template: str
                 bi + 1, len(batch), type(e).__name__, str(e)[:160]))
             logger.warning("对撞裁决第 {} 批失败：{}", bi + 1, e)
             continue
-        streak = 0
-        vs, rep = validate_verdicts(data, batch)
+        if rep.missing:
+            answered = {v.pair.ref for v in vs}
+            missing = [p.ref for p in batch if p.ref not in answered]
+            total.errors.append("第 {} 批漏判 {} 对：{}".format(
+                bi + 1, rep.missing, " ".join(missing[:8])))
+        if not vs:
+            total.batches_failed += 1
+            streak += 1
+        else:
+            streak = 0
         verdicts += vs
         total.judged += rep.judged
         total.invalid_refs += rep.invalid_refs
         total.unknown_relations += rep.unknown_relations
         total.duplicate_refs += rep.duplicate_refs
         total.stripped_cites += rep.stripped_cites
+    total.missing = len(pairs) - total.judged
     return verdicts, total
 
 

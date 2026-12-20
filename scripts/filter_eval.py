@@ -179,10 +179,17 @@ def cmd_build_gold(args):
     labels = key = None
     labf = Path(args.labels) if args.labels else _latest(edir, "labels_*.csv")
     if labf and labf.exists():
-        kf = edir / ("label_key_" + labf.stem.split("labels_")[1] + ".json")
+        date = labf.stem.split("labels_")[1]
+        kf = edir / ("label_key_" + date + ".json")
         key = json.loads(kf.read_text(encoding="utf-8"))
-        labels = [{"item_id": r["item_id"], "label": r["label"], "comment": r["comment"]}
-                  for r in FE._read_csv(labf)]
+        labels = FE._read_csv(labf)
+        sheet = edir / ("label_sheet_" + date + ".csv")
+        if sheet.exists():
+            by_row = {r["row_id"]: r for r in FE._read_csv(sheet)}
+            for lab in labels:
+                rid = lab["row_id"]
+                if rid in by_row:
+                    lab.update(title=by_row[rid]["title"], abstract=by_row[rid]["abstract"])
     p1f = edir / "p1_out_abstracts.json"
     p1_abs = json.loads(p1f.read_text(encoding="utf-8")) if p1f.exists() else {}
     f_over = None
@@ -198,9 +205,9 @@ def cmd_build_gold(args):
     from src.scholar import confirm as CF
     stream_labels, stream_as_of = None, None
     if args.stream_labels:
-        stream_labels = CF.load_stream_labels(notes)
         if args.stream_as_of:
             stream_as_of = datetime.fromisoformat(args.stream_as_of)
+        stream_labels = CF.load_stream_labels(notes, as_of=stream_as_of)
         if not stream_labels:
             print("提示：{} 里没有确认标签，S-stream 层为空".format(CF.labels_path(notes)), file=sys.stderr)
 
@@ -329,10 +336,9 @@ def cmd_run(args):
         return 2
     repeats = args.repeats if args.repeats is not None else (1 if args.smoke else FE.DEFAULT_REPEATS)
 
-    from src.scholar.schema import ScholarSettings
+    from src.scholar.settings import load_scholar_settings
     from src.scholar.workflow import FILTER_BATCH_SIZE, ScholarWorkflow
-    cfg_path = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg_path) if cfg_path.exists() else ScholarSettings()
+    settings = load_scholar_settings(args.config, patch_gemini=False)
     wf = ScholarWorkflow(settings)
     lib = FE.load_library(notes / "literature_index.json")
     cit_by_dedup = {e["dedup_key"]: e["citekey"] for e in lib if e.get("dedup_key") and e.get("citekey")}
@@ -351,21 +357,28 @@ def cmd_run(args):
     out = _runs_dir(edir) / (run_id + ".json")
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    llm_batches_ok = 0
+
     def save(reps, status, finished=None):
         rec = FE.assemble_run(run_id, config, sel, items, reps, status=status,
                               started_at=started.isoformat(timespec="seconds"), finished_at=finished)
-        rec["llm_batches_ok"] = sum(wf._filter_served_models.values())
+        rec["llm_batches_ok"] = llm_batches_ok
         tmp = out.with_suffix(".tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
         tmp.replace(out)
         return rec
 
+    def on_repeat(r, reps):
+        nonlocal llm_batches_ok
+        llm_batches_ok += sum(wf._filter_served_models.values())
+        save(reps, "partial")
+        print("  第 {}/{} 遍完成（{:.0f}s）".format(r + 1, repeats, time.time() - t0))
+
     t0 = time.time()
     try:
         reps = FE.run_eval(wf, items, repeats=repeats, seed=args.seed, abstract_mode=args.abstract_mode,
                            rag_on=args.rag == "on", cit_by_dedup=cit_by_dedup,
-                           on_repeat=lambda r, rs: (save(rs, "partial"),
-                                                    print("  第 {}/{} 遍完成（{:.0f}s）".format(r + 1, repeats, time.time() - t0))))
+                           on_repeat=on_repeat)
     finally:
         wf.close_rag_resources()
     rec = save(reps, "complete", datetime.now().isoformat(timespec="seconds"))
@@ -405,10 +418,9 @@ def cmd_check(args):
     if not FE.eval_dir(notes).is_dir():
         print("无评测目录（{}），跳过指纹检查".format(edir))
         return 0
-    from src.scholar.schema import ScholarSettings
+    from src.scholar.settings import load_scholar_settings
     from src.scholar.workflow import ScholarWorkflow
-    cfg_path = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg_path) if cfg_path.exists() else ScholarSettings()
+    settings = load_scholar_settings(args.config, patch_gemini=False)
     fp = ScholarWorkflow(settings)._get_filter_prompt_version()
     cov = FE.fingerprint_coverage(edir, fp)
     if not cov["runs_dir_exists"]:
