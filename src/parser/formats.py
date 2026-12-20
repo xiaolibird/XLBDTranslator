@@ -2,9 +2,7 @@
 文档解析器集合
 包含所有文档格式的解析器实现：BaseDocPipeline, PDFParser, EPUBParser
 """
-import os
 import csv
-import json
 import fitz  # PyMuPDF
 import ebooklib
 from abc import ABC, abstractmethod
@@ -16,7 +14,7 @@ from bs4 import BeautifulSoup
 
 from ..core.schema import ContentSegment, Settings
 from ..core.exceptions import DocumentParseError
-from .helpers import process_unified_toc, parse_epub_toc
+from .helpers import iter_epub_blocks, parse_epub_toc, process_unified_toc, split_text_unit
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -57,17 +55,24 @@ class BaseDocPipeline(ABC):
         logger.info(f"Starting pipeline '{self.__class__.__name__}' for {self.file_path.name}")
 
         self._load_metadata()
+        limit = self.settings.processing.max_chunk_size
+        if limit <= 0:
+            raise DocumentParseError("max_chunk_size 必须大于 0")
 
         # 遍历内容单元 (UnitKey 通常是 页码 或 文件名)
         for unit_key, content, content_type in self._iter_content_units():
-            # 1. 检查章节变更 (必须在过滤逻辑和空文本检查之前)
+            if isinstance(unit_key, int) and unit_key != self.current_page_index:
+                self._flush_buffer()
+                self.current_page_index = unit_key
+
+            # 空白页也可能是新章节的起点
             chap_info = self.chapter_map.get(unit_key)
 
             if chap_info:
                 new_title = chap_info.get("title", "Untitled")
                 new_level = chap_info.get("level", 1)
 
-                if new_title != self.current_chapter_title:
+                if new_title != self.current_chapter_title or new_level != self.current_toc_level:
                     self._flush_buffer()
                     self.current_chapter_title = new_title
                     self.current_toc_level = new_level
@@ -97,22 +102,22 @@ class BaseDocPipeline(ABC):
             if not content or not content.strip():
                 continue
 
-            # 4. 更新当前页码 (针对 PDF)
-            if isinstance(unit_key, int):
-                self.current_page_index = unit_key
-
-            # 5. 累积文本
-            self.rolling_buffer.append(content)
-            self.current_buffer_length += len(content)
-
-            # 6. 检查是否需要分块
-            if self.current_buffer_length >= self.settings.processing.max_chunk_size:
+            # 段间空行也计入长度。长段独立切分，便于 EPUB 按原段回填。
+            if self.rolling_buffer and self.current_buffer_length + 2 + len(content) > limit:
                 self._flush_buffer()
+            if len(content) > limit:
+                for part in split_text_unit(content, limit):
+                    self.rolling_buffer.append(part)
+                    self._flush_buffer()
+            else:
+                if self.rolling_buffer:
+                    self.current_buffer_length += 2
+                self.rolling_buffer.append(content)
+                self.current_buffer_length += len(content)
 
-        # 处理剩余内容
         self._flush_buffer()
-
-        self._save_cache()
+        if not self.all_segments:
+            raise DocumentParseError(f"{self.file_path.name} 未提取到可翻译内容")
         logger.info(f"Pipeline finished. Generated {len(self.all_segments)} segments.")
         return self.all_segments
 
@@ -140,15 +145,6 @@ class BaseDocPipeline(ABC):
         self.rolling_buffer = []
         self.current_buffer_length = 0
         self.pending_new_chapter = False
-
-    def _save_cache(self):
-        """保存为 JSON"""
-        try:
-            data = [seg.model_dump() for seg in self.all_segments]
-            with open(self.cache_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.warning(f"Failed to save cache: {e}")
 
     @abstractmethod
     def _load_metadata(self):
@@ -287,7 +283,6 @@ class PDFParser(BaseDocPipeline):
         Text 模式 -> type='text', content=string
         """
         use_vision = self.settings.processing.use_vision_mode
-        # --- Text 模式 ---
         # 根据 settings.document.page_range 进行页面切割
         actual_start_page = 0
         actual_end_page = len(self.doc) # 总页数
@@ -308,10 +303,28 @@ class PDFParser(BaseDocPipeline):
                 logger.warning(f"⚠️ 设定的页面范围 {user_start}-{user_end} 无效或超出文档范围，将跳过页面解析。")
                 return # 范围无效，不生成任何内容
 
+        previous = max((idx for idx in self.chapter_map if idx < actual_start_page), default=None)
+        if previous is not None:
+            chapter = self.chapter_map[previous]
+            self.current_chapter_title = chapter["title"]
+            self.current_toc_level = chapter["level"]
+            self.pending_new_chapter = True
+
         for i in range(actual_start_page, actual_end_page):
             page = self.doc[i]
 
-            if use_vision:
+            text = None if use_vision else self._extract_text(page, i)
+            render_image = use_vision
+            if use_vision is None and not text:
+                try:
+                    rect = self._get_crop_rect(page) or page.rect
+                    visible = rect * page.derotation_matrix
+                    render_image = any(visible.intersects(image["bbox"]) for image in page.get_image_info())
+                except Exception as e:
+                    logger.warning(f"第 {i + 1} 页图像检测失败: {e}")
+                    text = None
+
+            if render_image:
                 # --- Vision 模式 ---
                 img_path = self._save_page_image(page, i)
                 if img_path:
@@ -329,8 +342,6 @@ class PDFParser(BaseDocPipeline):
                     yield i, (f"[PDF 第{i + 1}页渲染失败] 本页原文未能渲染为图片，"
                               f"请检查源文件。"), "text"
             else:
-                # --- Text 模式 ---
-                text = self._extract_text(page, i)
                 if text is None:
                     # 抽取异常（None）≠ 真空白页（""）：前者注入占位段可见化，
                     # 后者维持跳过语义（run() 对空文本不建 segment）。
@@ -354,7 +365,10 @@ class PDFParser(BaseDocPipeline):
             image_dir.mkdir(parents=True, exist_ok=True)
 
             # 2. 生成文件名
-            filename = f"page_{page_idx + 1:04d}.jpg"
+            doc = self.settings.document
+            margins = (doc.margin_top, doc.margin_bottom, doc.margin_left, doc.margin_right)
+            crop = "_".join(str(value or 0) for value in margins)
+            filename = f"page_{page_idx + 1:04d}_{crop}.jpg"
             full_path = image_dir / filename
 
             if full_path.exists():
@@ -381,11 +395,11 @@ class PDFParser(BaseDocPipeline):
         提取页面文本，根据 settings 里的百分比参数进行裁切 (Clip)。
         """
         try:
-            # 计算裁切区域
-            clip_rect = self._get_crop_rect(page)
-
-            # 提取文本
-            text = page.get_text("text", clip=clip_rect, sort=True)
+            rect = self._get_crop_rect(page)
+            if rect is None:
+                text = page.get_text("text", sort=True)
+            else:
+                text = page.get_text("text", clip=rect * page.derotation_matrix, sort=True)
             return text.strip()
 
         except Exception as e:
@@ -393,18 +407,19 @@ class PDFParser(BaseDocPipeline):
             logger.error(f"Failed to extract text from page {page_idx}: {e}")
             return None
 
-    def _get_crop_rect(self, page: fitz.Page) -> fitz.Rect:
-        """计算裁切矩形"""
-        w = page.rect.width
-        h = page.rect.height
-
+    def _get_crop_rect(self, page: fitz.Page) -> Optional[fitz.Rect]:
+        """返回显示坐标下的裁切矩形，全页使用默认范围。"""
         # 获取边距设置
         m_top = self.settings.document.margin_top or 0.0
         m_bottom = self.settings.document.margin_bottom or 0.0
         m_left = self.settings.document.margin_left or 0.0
         m_right = self.settings.document.margin_right or 0.0
 
-        # 计算坐标
+        if not any((m_top, m_bottom, m_left, m_right)):
+            return None
+
+        w = page.rect.width
+        h = page.rect.height
         x0 = w * m_left
         y0 = h * m_top
         x1 = w * (1.0 - m_right)
@@ -412,7 +427,7 @@ class PDFParser(BaseDocPipeline):
 
         # 安全检查
         if x0 >= x1 or y0 >= y1:
-            return page.rect  # 返回全页
+            return None
 
         return fitz.Rect(x0, y0, x1, y1)
 
@@ -439,7 +454,7 @@ class EPUBParser(BaseDocPipeline):
         standardized_items = parse_epub_toc(self.book.toc)
 
         # 3. 兜底逻辑：如果目录为空，使用 Spine
-        if not standardized_items:
+        if not any(item["key"] for item in standardized_items):
             logger.warning("⚠️ EPUB TOC is empty. Falling back to Spine (linear reading order).")
 
             for item_id, linear in self.book.spine:
@@ -466,11 +481,6 @@ class EPUBParser(BaseDocPipeline):
 
     def _iter_content_units(self):
         """按照 EPUB Spine 遍历，并解析 HTML 块级元素"""
-        # div 必须在列（与 renderer/epub.py 的 BLOCK_TAGS 对齐）：Calibre 转制书
-        # 常把全部正文放 <div class="...">、<p> 只是空锚点——缺 div 时整本书
-        # 会被解析成 0 个正文段（实例：Girard 法语版仅剩封面图 alt 一个片段）
-        BLOCK_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'div']
-
         # 统计解析失败的 spine item，迭代结束后汇总告警一条，避免逐条日志被淹没
         failed_item_count = 0
 
@@ -495,33 +505,17 @@ class EPUBParser(BaseDocPipeline):
                 # 2. 找到 Body
                 root = soup.find('body') or soup
 
-                # 3. 遍历所有块级元素 (+ 处理图片占位以触发 TOC 更新)
-                tags = root.find_all(BLOCK_TAGS + ['img'])
-                
-                # 即使没有标签，也 yield 一个空行以维护 unit_key 的流转
-                if not tags:
-                    yield unit_key, "", "text"
-                    continue
-
-                for tag in tags:
-                    if tag.name == 'img':
-                        # 尝试提取 alt 作为可翻译文本，否则 yield 空信号
-                        alt_text = tag.get('alt', '').strip()
-                        if alt_text:
-                            yield unit_key, f"[插图: {alt_text}]", "text"
-                        else:
-                            yield unit_key, "", "text"
+                has_blocks = False
+                for block in iter_epub_blocks(root):
+                    has_blocks = True
+                    if block.name == "img":
+                        alt = block.get("alt", "").strip()
+                        text = f"[插图: {alt}]" if alt else ""
                     else:
-                        # 只提取"叶子块"：含任何块级/img 子标签的都是布局容器，
-                        # 直接 get_text 会把子块文本重复提取一遍（与 renderer
-                        # epub.py 的叶子守卫同一逻辑）
-                        if tag.find(BLOCK_TAGS + ['img']):
-                            continue
-                        # 4. 提取纯文本
-                        text = tag.get_text(separator=' ', strip=True)
-                        # 注意：BaseDocPipeline 会过滤掉纯空格/空字符串
-                        # 但 yield 它们可以确保 chap_info 被 check 到
-                        yield unit_key, text, "text"
+                        text = block.get_text(separator=" ", strip=True)
+                    yield unit_key, text, "text"
+                if not has_blocks:
+                    yield unit_key, "", "text"
 
             except Exception as e:
                 logger.error(f"Failed to parse HTML structure for {item_id}: {e}")

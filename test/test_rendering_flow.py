@@ -29,7 +29,7 @@ def test_pdf_blockquote_conversion(bilingual_settings, segments):
     html = PDFRenderer(bilingual_settings)._build_html_body(segments, "Document", "测试文档")
     soup = BeautifulSoup(html, "html.parser")
     assert "这是译文。" in soup.select_one(".content-block p").get_text()
-    original = soup.select_one("hr.bilingual-separator + span.original")
+    original = soup.select_one("hr.bilingual-separator + div.original")
     assert original.get_text(" ", strip=True) == "This is the original text. With multiple lines."
 
 

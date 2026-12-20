@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Dict, Tuple
 from urllib.parse import unquote, urlparse
 
-from ..core.schema import ContentSegment, Settings, SegmentList
+from ..core.schema import Settings, SegmentList
+from .markdown import MarkdownRenderer
 from ..utils.logger import get_logger
 
 # 渲染时允许加载的本地资源类型（图片 / 字体 / 样式）
@@ -178,12 +179,20 @@ class PDFRenderer:
     def _build_html_body(self, segments: SegmentList, title: str, translated_title: str) -> str:
         """把 SegmentList 渲染为 PDF 用的 html_body（版本无关的共享前半段）。"""
         import markdown2
-        from .markdown import MarkdownRenderer
 
         segment_metadata = self._build_segment_metadata(segments)
         md_renderer = MarkdownRenderer(self.settings)
-        markdown_content = md_renderer.render_to_string(segments, title, translated_title)
-        clean_markdown, _page_map = self._extract_page_numbers_and_clean(markdown_content)
+        # PDF 的页码由 content-block 输出。章节标题和段尾分隔线放在块外。
+        title_mode = md_renderer._detect_title_mode(segments)
+        md_renderer.render_page_markers = False
+        parts = [md_renderer.render_to_string([], title, translated_title)]
+        for index, segment in enumerate(segments):
+            parts.append(md_renderer._render_structure_elements(segment, title_mode))
+            body = md_renderer._render_segment_content(segment)
+            if body:
+                parts.append(f"\n\n<!-- segment:{index} -->\n\n{body}\n\n<!-- /segment -->")
+                parts.append(md_renderer.templates["section_separator"])
+        clean_markdown = "".join(parts)
         html_body = markdown2.markdown(
             _escape_dangerous_html(clean_markdown),
             extras=[
@@ -216,6 +225,9 @@ class PDFRenderer:
         """
         # 动态加载指定版本的 CSS
         css_path = self._locate_css_file(version)
+        if version == "mobile" and css_path is None:
+            self.logger.warning("未找到 pdf_style_mobile.css，跳过移动版 PDF")
+            return False
         version_label = "桌面版" if version == "desktop" else "移动版(iPhone)"
 
         try:
@@ -353,105 +365,41 @@ class PDFRenderer:
         return clean_markdown, page_map
 
     def _convert_blockquote_to_original(self, html: str) -> str:
-        """将 markdown2 生成的 <blockquote> 转换为带分隔符的双语结构
-        
-        转换规则：
-        - 译文 (普通 <p>)
-        - <hr class="bilingual-separator"> (分隔符)
-        - <span class="original">原文</span> (原文)
-        
-        示例：
-        <p>译文</p>
-        <blockquote><p>原文</p></blockquote>
-        ↓
-        <p>译文</p>
-        <hr class="bilingual-separator"/>
-        <span class="original">原文</span>
-        """
-        def replace_blockquote(match):
-            blockquote_content = match.group(1)
-            # 提取所有 <p> 标签的内容
-            paragraphs = re.findall(r'<p>(.*?)</p>', blockquote_content, re.DOTALL)
-            if paragraphs:
-                # 用 <br/> 连接多个段落
-                original_text = '<br/>'.join(p.strip() for p in paragraphs if p.strip())
-            else:
-                # 如果没有 <p> 标签，直接使用内容
-                original_text = blockquote_content.strip()
-            
-            # 返回：分隔符 + 原文
-            return f'<hr class="bilingual-separator"/><span class="original">{original_text}</span>'
-        
-        # 匹配 <blockquote>...</blockquote>
-        html = re.sub(r'<blockquote>(.*?)</blockquote>', replace_blockquote, html, flags=re.DOTALL)
-        return html
+        """替换外层引用容器，保留原文中的段落、标题、列表和嵌套引用。"""
+        if "<blockquote" not in html:
+            return html
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(html, "html.parser")
+        for quote in reversed(soup.find_all("blockquote")):
+            if quote.find_parent("blockquote"):
+                continue
+            quote.insert_before(soup.new_tag("hr", attrs={"class": "bilingual-separator"}))
+            quote.name = "div"
+            quote["class"] = [*quote.get("class", []), "original"]
+        return str(soup)
 
     def _enhance_blockquotes_with_metadata(self, html_body: str, segment_metadata: Dict[int, Dict]) -> str:
-        """
-        将普通段落包装成 content-block div，并添加 data-source-page 属性
-        
-        新策略（避免 blockquote 乱码）：
-        1. 查找 --- 分隔符之间的内容段落
-        2. 将每个内容段落包装成 <div class="content-block">
-        3. 从 segment_metadata 按顺序添加页码属性
-        """
-        # 提取所有 segment 的页码和章节标题（按 segment_id 排序）
-        page_numbers = []
-        chapter_titles = []
-        for seg_idx in sorted(segment_metadata.keys()):
-            meta = segment_metadata[seg_idx]
-            page_idx = meta.get('page_index')
-            if page_idx is not None:
-                # page_index 是 0-based，显示时 +1
-                page_numbers.append(page_idx + 1)
-            chapter_titles.append(meta.get('chapter_title', '') or '')
-        
-        # 使用 <hr> 作为分隔符来识别内容块
-        # markdown2 会将 --- 转换为 <hr />
-        parts = re.split(r'(<hr\s*/?>)', html_body)
-        
-        result_parts = []
-        content_block_count = 0
-        
-        for i, part in enumerate(parts):
-            # 如果是 <hr> 标签，直接保留
-            if re.match(r'<hr\s*/?>', part):
-                result_parts.append(part)
-                continue
-            
-            # 检查这部分是否包含实际内容（段落）
-            # 跳过标题和空内容
-            has_content = bool(re.search(r'<p[^>]*>.*?</p>', part, re.DOTALL))
-            
-            if has_content and part.strip():
-                # 获取当前块对应的页码（使用 HTML 元素而非 CSS 伪元素）
-                page_marker_html = ""
-                # 仅当 settings 中启用页码标记时才生成页码元素
-                if self.settings.processing.render_page_markers and content_block_count < len(page_numbers):
-                    page_num = page_numbers[content_block_count]
-                    page_marker_html = f'<span class="page-marker">P{page_num}</span>'
+        """用段索引绑定正文、来源页码和页眉，保留段内的 Markdown 分隔线。"""
+        show_pages = MarkdownRenderer(self.settings).render_page_markers
 
-                # 获取对应的章节标题并注入为隐藏元素用于 running header
-                chapter_title_html = ''
-                if content_block_count < len(chapter_titles):
-                    from html import escape
-                    ch_title = chapter_titles[content_block_count] or ''
-                    # Hidden element that sets the running string for headers
-                    chapter_title_html = f'<div class="chapter-title" style="string-set: chapter content(); display:none;">{escape(ch_title)}</div>'
-                
-                # 包装成 content-block，注入用于外侧装饰的元素，页码标记放在内容开头
-                # 注入 <span class="decor"> 以便通过 CSS 绝对定位放置在左侧外边距区域
-                result_parts.append(
-                    f'<div class="content-block">{chapter_title_html}<span class="decor" aria-hidden="true"></span>{page_marker_html}{part}</div>'
-                )
-                content_block_count += 1
-            else:
-                result_parts.append(part)
-        
-        self.logger.info(f"✅ 共创建 {content_block_count} 个 content-block（使用 HTML 页码标记）")
-        
-        return ''.join(result_parts)
-    
+        def wrap_segment(match):
+            meta = segment_metadata[int(match.group(1))]
+            page = meta["page_index"]
+            marker = ""
+            if show_pages and page is not None:
+                marker = f'<span class="page-marker">P{page + 1}</span>'
+            title = _html_escape(meta["chapter_title"])
+            return (
+                '<div class="content-block">'
+                f'<div class="chapter-title" style="string-set: chapter content(); display:none;">{title}</div>'
+                '<span class="decor" aria-hidden="true"></span>'
+                f'{marker}{match.group(2)}</div>'
+            )
+
+        return re.sub(r"<!-- segment:(\d+) -->(.*?)<!-- /segment -->",
+                      wrap_segment, html_body, flags=re.DOTALL)
+
     def _add_heading_spacing(self, html_body: str, segment_metadata: Dict[int, Dict]) -> str:
         """
         根据 toc_level 为标题元素添加间距样式
@@ -534,7 +482,6 @@ class PDFRenderer:
         Returns:
             清理后的 Markdown 字符串
         """
-        from .markdown import MarkdownRenderer
         md_renderer = MarkdownRenderer(self.settings)
         markdown_content = md_renderer.render_to_string(segments, title, translated_title)
         clean_markdown, _ = self._extract_page_numbers_and_clean(markdown_content)

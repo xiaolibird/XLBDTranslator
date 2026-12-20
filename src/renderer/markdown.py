@@ -41,16 +41,13 @@ class MarkdownRenderer:
         self.render_page_markers = self._get_page_markers_setting()
 
         # Markdown 格式模板
-        # 注意：不再使用 blockquote (>) 格式，改用普通段落
-        # 避免 WeasyPrint 在渲染 blockquote 时出现乱码/显示异常问题
         self.templates = {
             'document_title': "# {translated_title} - {original_title}\n\n---\n\n",
             'chapter_header': "\n\n{hashes} {emoji} {title}\n\n",
             'page_marker': "\n\n###### --- 原文第 {page} 页 --- \n\n",
             'image_segment': "\n\n![Segment {id}]({path})",
             'image_caption': "\n> 💡 **图注/内容译文**\n> {caption}",
-            'image_footer': "\n",
-            'section_separator': "\n\n---",
+            'section_separator': "\n\n---\n\n",
             'original_text': '> {text}',
             'translated_text': '{text}',
             'translated_only': "{text}",
@@ -74,7 +71,7 @@ class MarkdownRenderer:
         # For EPUB sources, page markers (PDF page numbers) are not meaningful.
         try:
             doc_path = getattr(self.settings.files, 'document_path', None)
-            if doc_path and getattr(doc_path, 'suffix', '').lower() == '.epub':
+            if doc_path and Path(doc_path).suffix.lower() == '.epub':
                 return False
         except Exception:
             pass
@@ -188,11 +185,20 @@ class MarkdownRenderer:
         if not isinstance(segment, ContentSegment):
             raise ValueError(f"Expected ContentSegment, got {type(segment)}")
 
-        # 根据内容类型分流渲染
+        structure = self._render_structure_elements(segment, title_mode)
+        content = self._render_segment_content(segment)
+        if content:
+            content += self.templates['section_separator']
+        return structure + content
+
+    def _render_segment_content(self, segment: ContentSegment) -> str:
         if segment.content_type == "image":
             return self._render_image_segment(segment)
-        else:
-            return self._render_text_segment(segment, title_mode)
+        if not (segment.original_text.strip() or segment.translated_text.strip()):
+            return ""
+        if self.retain_original:
+            return self._render_bilingual_content(segment)
+        return self._render_translation_only_content(segment)
 
     def _render_image_segment(self, segment: ContentSegment) -> str:
         """
@@ -207,29 +213,8 @@ class MarkdownRenderer:
             ))
 
             if segment.translated_text and segment.translated_text.strip():
-                clean_caption = self._clean_text(segment.translated_text)
+                clean_caption = self._clean_text(segment.translated_text).replace('\n', '\n> ')
                 parts.append(self.templates['image_caption'].format(caption=clean_caption))
-
-        parts.append(self.templates['image_footer'].format(id=segment.segment_id))
-        parts.append(self.templates['section_separator'])
-
-        return "".join(parts)
-
-    def _render_text_segment(self, segment: ContentSegment, title_mode: str = 'normal') -> str:
-        """
-        渲染文本类型的片段
-        """
-        parts = []
-
-        # 结构层：章节标题或页码标记
-        structure_content = self._render_structure_elements(segment, title_mode)
-        if structure_content:
-            parts.append(structure_content)
-
-        # 内容层：文本翻译
-        content = self._render_text_content(segment)
-        if content:
-            parts.append(content)
 
         return "".join(parts)
 
@@ -251,8 +236,7 @@ class MarkdownRenderer:
                 emoji=emoji,
                 title=self._clean_text(segment.chapter_title)
             ))
-            # 章节标题后添加分割线（补空行：否则正文紧贴 `---` 同行，`---` 以字面文本渲染）
-            parts.append(self.templates['section_separator'] + "\n\n")
+            parts.append(self.templates['section_separator'])
 
         # 页码标记（仅在非章节开头且配置允许时显示，永远使用 h6）
         elif (segment.page_index is not None and
@@ -261,43 +245,12 @@ class MarkdownRenderer:
             parts.append(self.templates['page_marker'].format(
                 page=segment.page_index + 1
             ))
-            # 页码标记后也添加分割线（同上，补空行）
-            parts.append(self.templates['section_separator'] + "\n\n")
+            parts.append(self.templates['section_separator'])
 
         return "".join(parts)
 
-    def _render_text_content(self, segment: ContentSegment) -> str:
-        """
-        渲染文本内容（不再包含 Segment 标记）
-        PDF 渲染器将直接从 SegmentList 获取页码信息
-        
-        注意：双语模式下，分割线已经在每对译文-原文后添加，这里不再重复添加
-        """
-        # 检查是否有实际的文本内容
-        has_content = (segment.original_text and segment.original_text.strip()) or \
-                      (segment.translated_text and segment.translated_text.strip())
-        
-        if not has_content:
-            return ""
-        
-        # 根据配置选择渲染模式
-        if self.retain_original:
-            # 双语模式：分割线已经在 _render_bilingual_content 中添加
-            return self._render_bilingual_content(segment)
-        else:
-            # 纯译文模式：在最后添加分割线
-            content = self._render_translation_only_content(segment)
-            return content + self.templates['section_separator']
-
     def _render_bilingual_content(self, segment: ContentSegment) -> str:
-        """渲染双语对照内容（纯 Markdown 语法）
-
-        格式：段内每对为 译文正文 + 原文引用块；分割线只在**整个 segment
-        末尾**加一条。此前每对都加 `---`，导致 PDF 侧按 <hr> 切出的
-        content-block 数量多于 segment 数，页码/页眉从文档开头就系统性
-        漂移（页码列表是按 segment 建的）。对内的视觉分隔由引用块转换出的
-        bilingual-separator 承担。
-        """
+        """逐段输出译文正文和原文引用块。"""
         parts = []
 
         original_text = self._clean_text(segment.original_text or "")
@@ -314,7 +267,8 @@ class MarkdownRenderer:
                     parts.append(self.templates['markdown_header'].format(header=trans_text))
                 else:
                     parts.append(self.templates['translated_text'].format(text=trans_text))
-                parts.append("\n")
+                # 结束译文列表，确保原文另起引用块。
+                parts.append("\n\n")
 
             # 2. 再输出原文（Quote 引用块，后续会被转换为 .original 样式）
             if i < len(orig_paras) and orig_paras[i].strip():
@@ -323,10 +277,6 @@ class MarkdownRenderer:
                 quoted_lines = ['> ' + line if line.strip() else '>' for line in orig_lines]
                 parts.append('\n'.join(quoted_lines))
                 parts.append("\n\n")
-
-        # 分割线：每个 segment 恰好一条（与纯译文模式的语义对齐）
-        parts.append(self.templates['section_separator'])
-        parts.append("\n")
 
         return "".join(parts)
 
@@ -348,25 +298,11 @@ class MarkdownRenderer:
         return "\n".join(formatted_lines)
 
     def _clean_text(self, text: str) -> str:
-        """
-        清理文本内容 - 保留缩进版
-        
-        处理：
-        1. 移除 \r 回车符
-        2. 转义的换行符还原
-        3. 将前导空格转换为安全的不间断空格 (\u00a0)
-           这样保留原始缩进格式，同时避免 CSS 渲染问题
-        4. 全角空格统一转换为半角
-        """
+        """规整空白并保留缩进和原文反斜线。"""
         if not text:
             return ""
-        
-        import re
-        
-        # 基础清理
         text = text.replace('\r', '')
-        text = text.replace('\\n', '\n')
-        
+
         # 处理每一行
         lines = text.split('\n')
         cleaned_lines = []

@@ -3,9 +3,8 @@
 包含 HTML 清理、PDF 工具等通用功能
 """
 import re
-from pathlib import Path
-from typing import Dict, Any, List, Tuple
-from bs4 import BeautifulSoup
+from typing import Dict, Any, Iterator, List
+from bs4 import BeautifulSoup, NavigableString, Tag
 from urllib.parse import unquote
 
 def clean_html_text(text: str) -> str:
@@ -52,6 +51,46 @@ def is_likely_chinese(text: str) -> bool:
     return False
 
 
+def split_text_unit(text: str, limit: int) -> Iterator[str]:
+    """按换行、句末或词间空白切分长段，连续长词按字符截断。"""
+    if limit < 1:
+        raise ValueError("max_chunk_size 必须大于 0")
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        for pattern in (r"\n", r"[。！？.!?]", r"\s"):
+            matches = list(re.finditer(pattern, text[start:end]))
+            if matches:
+                end = start + matches[-1].end()
+                break
+        part = text[start:end].strip()
+        if part:
+            yield part
+        start = end
+    if text[start:].strip():
+        yield text[start:].strip()
+
+
+_EPUB_BLOCKS = {
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "div",
+    "section", "article", "figure", "figcaption", "td", "th", "img",
+}
+
+
+def iter_epub_blocks(root: Tag) -> Iterator[Tag | NavigableString]:
+    """按文档顺序定位可回填的叶子块、图片和混合容器里的直接文本。"""
+    for child in root.children:
+        if isinstance(child, Tag):
+            if child.name in ("script", "style", "head"):
+                continue
+            if child.find(_EPUB_BLOCKS):
+                yield from iter_epub_blocks(child)
+            else:
+                yield child
+        elif type(child) is NavigableString and child.strip():
+            yield child
+
+
 def process_unified_toc(
     raw_toc_items: List[Dict[str, Any]],
     use_breadcrumb: bool = True
@@ -68,14 +107,15 @@ def process_unified_toc(
         raw_title = item['title'].strip()
         key = item['key']
 
-        # 1. 维护栈：保留父级路径
-        if len(title_stack) >= level:
-            title_stack = title_stack[:level - 1]
-        title_stack.append(raw_title)
+        while title_stack and title_stack[-1][0] >= level:
+            title_stack.pop()
+        title_stack.append((level, raw_title))
+        if key is None or key == "":
+            continue
 
         # 2. 策略应用
         if use_breadcrumb:
-            final_title = " > ".join(title_stack)
+            final_title = " > ".join(title for _, title in title_stack)
             final_level = 1  # 面包屑强制层级为 1 (H2)
         else:
             final_title = raw_title
@@ -100,16 +140,13 @@ def parse_epub_toc(toc, level: int = 1) -> List[Dict[str, Any]]:
         entry = node[0] if isinstance(node, (list, tuple)) else node
         children = node[1] if isinstance(node, (list, tuple)) and len(node) > 1 else []
 
-        # 检查是否有有效的 href
-        if hasattr(entry, 'href') and entry.href:
-            # URL-decode href so keys are comparable to spine item names
-            # Also normalize path by stripping leading slashes
-            href_key = unquote(entry.href.split('#')[0]).lstrip('/')
-            
+        href = getattr(entry, "href", "") or ""
+        href_key = unquote(href.split("#")[0]).lstrip("/")
+        if href_key or children:
             items.append({
-                'level': level,
-                'title': entry.title or "Untitled",
-                'key': href_key  # key 是文件名
+                "level": level,
+                "title": entry.title or "Untitled",
+                "key": href_key or None,
             })
 
         if children:

@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from ebooklib import epub
 
 from ..core.schema import SegmentList, Settings
+from ..parser.helpers import iter_epub_blocks, split_text_unit
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -32,24 +33,11 @@ class EPUBRenderer:
     - 输出为 {filename}_translated.epub
     """
 
-    # 需要翻译的块级标签
-    BLOCK_TAGS = [
-        "p",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "li",
-        "blockquote",
-        "pre",
-        "div",
-    ]
-
     def __init__(self, settings: Settings):
         self.settings = settings
         self.retain_original = self._get_retain_original_setting()
+        self._segments: SegmentList = []
+        self._segment_positions = defaultdict(list)
         self.logger = logger
 
     def _get_retain_original_setting(self) -> bool:
@@ -115,8 +103,8 @@ class EPUBRenderer:
                     content = item.get_content()
                     if content is None:
                         none_content_items.append(item.get_name())
-                except:
-                    pass
+                except Exception as e:
+                    self.logger.debug(f"读取 EPUB 文档内容时出错: {e}")
 
         if none_content_items:
             self.logger.warning(
@@ -437,7 +425,9 @@ class EPUBRenderer:
                 translation_map[key] = value
             return translation_map.get(key) == value
 
-        for seg in segments:
+        self._segments = segments
+        self._segment_positions.clear()
+        for index, seg in enumerate(segments):
             # 跳过图片类型
             if seg.content_type == "image":
                 continue
@@ -447,6 +437,9 @@ class EPUBRenderer:
 
             if not original or not translated:
                 continue
+
+            # 长段的首块可能重复，回填时按连续的原文片段定位。
+            self._segment_positions[original].append(index)
 
             # 策略1: 先尝试完整匹配（优先级最高）
             # 这样可以保留完整的译文，避免段落拆分导致的丢失
@@ -504,17 +497,22 @@ class EPUBRenderer:
         # 记录替换次数
         replacement_count = 0
 
-        # 只处理"叶子块"：自身不再包含任何块级子标签。
-        # find_all 是文档序（父先于子），此前包裹整章的容器 <div> 先于其
-        # <p> 被处理——模糊匹配一旦命中会 clear 掉整个 div 只塞一段译文，
-        # 该章其余段落在成品里直接消失；原 has_processed_child 守卫在
-        # 父先序下恒为 False，形同虚设。
-        for tag in body.find_all(self.BLOCK_TAGS):
-            if tag.find(self.BLOCK_TAGS):
-                continue  # 容器标签：交给其内部叶子块处理
-
-            result = self._process_tag(tag, translation_map, soup)
-            if result:
+        # 先定位全部原文节点，避免把新插入的译文再次作为原文处理。
+        for block in list(iter_epub_blocks(body)):
+            if block.name == "img":
+                alt = block.get("alt", "").strip()
+                translated = translation_map.get(self._normalize_text(f"[插图: {alt}]"))
+                if alt and translated:
+                    block["alt"] = re.sub(r"^\[插图[:：]\s*(.*?)\]$", r"\1", translated.strip())
+                    replacement_count += 1
+            elif isinstance(block, NavigableString):
+                # 混合容器只替换直接文本，保留相邻的图片和嵌套块。
+                span = soup.new_tag("span")
+                span.string = str(block)
+                if self._process_tag(span, translation_map, soup):
+                    block.replace_with(span)
+                    replacement_count += 1
+            elif self._process_tag(block, translation_map, soup):
                 replacement_count += 1
 
         # 返回修改后的 HTML（添加防护）
@@ -600,6 +598,27 @@ class EPUBRenderer:
         if translated_text == _CLEAR_LEAF_MARKER:
             tag.clear()
             return True
+
+        limit = self.settings.processing.max_chunk_size
+        if not translated_text and len(original_text) > limit:
+            chunks = list(split_text_unit(original_text, limit))
+            for start in self._segment_positions.get(chunks[0], []):
+                group = self._segments[start:start + len(chunks)]
+                if [seg.original_text for seg in group] != chunks:
+                    continue
+                if not all(seg.translated_text.strip() for seg in group):
+                    return False
+                # 沿用原文切点的空白，连续长词中间不插入空格。
+                end = 0
+                parts = []
+                for seg in group:
+                    pos = original_text.index(seg.original_text, end)
+                    parts.extend((original_text[end:pos], seg.translated_text.strip()))
+                    end = pos + len(seg.original_text)
+                translated_text = "".join(parts)
+                break
+            if not translated_text:
+                return False
 
         if not translated_text:
             # 尝试模糊匹配（处理小差异）
@@ -759,7 +778,7 @@ class EPUBRenderer:
             # 注意：需要包装在一个容器标签中以正确解析
             temp_soup = BeautifulSoup(f"<div>{html_text}</div>", "html.parser")
             # 提取容器内的所有子元素
-            for element in temp_soup.div.children:
+            for element in list(temp_soup.div.contents):
                 # 复制元素以避免移动问题
                 if isinstance(element, NavigableString):
                     tag.append(NavigableString(str(element)))
@@ -796,7 +815,7 @@ class EPUBRenderer:
         # 如果译文包含 HTML 标签，需要解析后插入
         if "<" in translated_html and ">" in translated_html:
             temp_soup = BeautifulSoup(f"<div>{translated_html}</div>", "html.parser")
-            for element in temp_soup.div.children:
+            for element in list(temp_soup.div.contents):
                 if isinstance(element, NavigableString):
                     trans_span.append(NavigableString(str(element)))
                 else:
@@ -818,7 +837,7 @@ class EPUBRenderer:
         # 如果原文包含 HTML 标签，需要解析后插入
         if "<" in original_html and ">" in original_html:
             temp_soup = BeautifulSoup(f"<div>{original_html}</div>", "html.parser")
-            for element in temp_soup.div.children:
+            for element in list(temp_soup.div.contents):
                 if isinstance(element, NavigableString):
                     orig_span.append(NavigableString(str(element)))
                 else:
