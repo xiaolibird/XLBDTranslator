@@ -394,6 +394,7 @@ def test_fulltext_mode_only_epmc_and_skip_and_fallback_diag(monkeypatch, tmp_pat
     monkeypatch.setattr(cr, "resolve_oa_pdf", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip OA")))
     monkeypatch.setattr(cr, "download_pdf", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip download")))
     monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip EPMC")))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip NCBI PMC")))
     diag_skip = {}
     out_skip = cr.close_read_segment(_seg(), "ri", _DeepLLM(), scratch_dir=tmp_path,
                                      fulltext_mode="skip", diag=diag_skip)
@@ -489,6 +490,7 @@ def test_real_close_read_segment_only_mode_miss_and_end_to_end_rollover(monkeypa
     llm_single = _DeepLLM()
     monkeypatch.setattr(cr, "download_pdf", lambda *a, **k: None)
     monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: (None, 0, ""))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **k: (None, 0, ""))
     oa_sup = OAResult(oa_status="green", pdf_url="https://blocked/p0.pdf",
                       source="unpaywall", extra={"routes_suppressed": 2})
     diag_only = {}

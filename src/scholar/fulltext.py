@@ -37,6 +37,7 @@ UNPAYWALL_API = "https://api.unpaywall.org/v2"
 # resolve_oa_pdf 的「email 未配置」进程级一次性告警标记（见该函数内注释）
 _WARNED_NO_EMAIL = False
 EUROPEPMC_API = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+NCBI_EUTILS_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
 
 def tls_context() -> ssl.SSLContext:
@@ -430,6 +431,8 @@ _PMCID_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
 # 未命中只在同一个 client 的生命周期内缓存；client 回收后条目随之消失（不按 id() 记，
 # 否则回收后新 client 复用同一 id 会继承别人的未命中，且字典只增不减）
 _PMCID_MISS_CACHE: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
+_NCBI_PMCID_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+_NCBI_PMCID_MISS_CACHE: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
 
 
 def _remember_pmcid_miss(client: Optional[httpx.Client], key: Tuple[str, str]) -> None:
@@ -439,11 +442,20 @@ def _remember_pmcid_miss(client: Optional[httpx.Client], key: Tuple[str, str]) -
         _PMCID_MISS_CACHE.setdefault(client, set()).add(key)
 
 
+def _remember_ncbi_pmcid_miss(client: Optional[httpx.Client], key: Tuple[str, str]) -> None:
+    if client is None:
+        return
+    with _PMCID_LOCK:
+        _NCBI_PMCID_MISS_CACHE.setdefault(client, set()).add(key)
+
+
 def reset_pmcid_cache() -> None:
-    """清空 europepmc_pmcid 结果缓存（进程级状态，测试用）。"""
+    """清空 europepmc_pmcid / ncbi_pmc_pmcid 结果缓存（进程级状态，测试用）。"""
     with _PMCID_LOCK:
         _PMCID_CACHE.clear()
         _PMCID_MISS_CACHE.clear()
+        _NCBI_PMCID_CACHE.clear()
+        _NCBI_PMCID_MISS_CACHE.clear()
 
 
 @_dc.dataclass
@@ -787,7 +799,24 @@ def _jats_walk(el, parts, budget, _total=None):
 _JATS_RAW_BUDGET = 2_000_000
 
 
-def _jats_to_text_ex(xml_text: str, max_chars: int = 40000):
+def _jats_tag(el) -> str:
+    tag = el.tag if isinstance(el.tag, str) else ""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _jats_article_root(root):
+    if _jats_tag(root) == "article":
+        return root
+    art = root.find("./article")
+    if art is not None:
+        return art
+    for child in root:
+        if _jats_tag(child) == "article":
+            return child
+    return root
+
+
+def _jats_to_text_ex(xml_text: str, max_chars: int = 40000, *, require_body: bool = False):
     """JATS 全文 XML → (纯文本, 原始长度, 总上限之外的余量)。原始长度是 max_chars 截断**之前**的长度。
 
     余量（tail）供两轮读的第二轮：EPMC 正文没有「页」，但总上限之外的部分同样能另起一轮读
@@ -795,6 +824,7 @@ def _jats_to_text_ex(xml_text: str, max_chars: int = 40000):
     改用 _JATS_RAW_BUDGET 后 text 的返回值逐字节不变：原预算下被跳过的下钻只发生在
     累计长度已 > 2×max_chars 之后，其产生的差异全部落在 > max_chars 的偏移上，
     被末尾 [:max_chars] 切掉。
+    require_body=True 时要求 XML 可解析且含非空 <body>，否则返回 ("", 0, "")。
     """
     if not xml_text or not xml_text.strip():
         return "", 0, ""
@@ -803,19 +833,27 @@ def _jats_to_text_ex(xml_text: str, max_chars: int = 40000):
     try:
         root = ET.fromstring(xml_text)
     except Exception:
+        if require_body:
+            return "", 0, ""
         # DTD 外部实体未定义等情况：粗暴剥标签也比丢掉整篇全文强
         stripped = _re.sub(r"<[^>]+>", " ", xml_text)
         text = _re.sub(r"\s+", " ", stripped).strip()
         return text[:max_chars], len(text), text[max_chars:]
 
+    article = _jats_article_root(root)
     parts: list = []
     for path in ("./front/article-meta/title-group/article-title",
-                 "./front/article-meta/abstract",
-                 "./body"):
-        for node in root.findall(path):
+                 "./front/article-meta/abstract"):
+        for node in article.findall(path):
             _jats_walk(node, parts, _JATS_RAW_BUDGET)
             parts.append("\n")
-    text = "".join(parts)
+    body_parts: list = []
+    for node in article.findall("./body"):
+        _jats_walk(node, body_parts, _JATS_RAW_BUDGET)
+        body_parts.append("\n")
+    if require_body and not "".join(body_parts).strip():
+        return "", 0, ""
+    text = "".join(parts + body_parts)
     text = _re.sub(r"[ \t]+", " ", text)
     text = _re.sub(r"\n{3,}", "\n\n", text)
     text = text.strip()
@@ -930,6 +968,112 @@ def europepmc_fulltext(doi: Optional[str] = None, pmid: Optional[str] = None,
         return (text, raw_chars) if return_stats else text
     except Exception as e:
         logger.warning("  ⚠️ Europe PMC 全文获取失败（{}）: {}".format(pmcid or doi or pmid, e))
+        return _fail()
+    finally:
+        if own:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def _normalize_pmcid(raw: Optional[str]) -> Optional[str]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.upper().startswith("PMC"):
+        digits = s[3:].strip()
+        return "PMC{}".format(digits) if digits.isdigit() else None
+    return "PMC{}".format(s) if s.isdigit() else None
+
+
+def ncbi_pmc_pmcid(doi: Optional[str] = None, pmid: Optional[str] = None,
+                   client: Optional[httpx.Client] = None,
+                   timeout: float = 20.0, *, breaker: Optional[HostBreaker] = None) -> Optional[str]:
+    """DOI/PMID → NCBI PMC 的 PMCID（E-utilities esearch；仅采信唯一命中）。异常一律 None。"""
+    d = (doi or "").strip()
+    p = str(pmid or "").strip()
+    if not d and not p:
+        return None
+    key = (d, p)
+    with _PMCID_LOCK:
+        if key in _NCBI_PMCID_CACHE:
+            return _NCBI_PMCID_CACHE[key]
+        if client is not None and key in _NCBI_PMCID_MISS_CACHE.get(client, ()):
+            return None
+    term = '"{}"[DOI]'.format(d) if d else "{}[PMID]".format(p)
+    own = client is None
+    c = client or ipv4_client(timeout=timeout)
+    br = breaker if breaker is not None else EPMC_BREAKER
+    try:
+        resp = polite_get(
+            c,
+            "{}/esearch.fcgi".format(NCBI_EUTILS_API),
+            params={"db": "pmc", "term": term, "retmode": "json", "retmax": 2},
+            breaker=br,
+        )
+        resp.raise_for_status()
+        idlist = ((resp.json() or {}).get("esearchresult") or {}).get("idlist") or []
+        if len(idlist) != 1:
+            _remember_ncbi_pmcid_miss(client, key)
+            return None
+        result = _normalize_pmcid(idlist[0])
+        if result:
+            with _PMCID_LOCK:
+                _NCBI_PMCID_CACHE[key] = result
+        else:
+            _remember_ncbi_pmcid_miss(client, key)
+        return result
+    except Exception as e:
+        logger.warning("  ⚠️ NCBI PMC 检索失败（{}）: {}".format(d or p, e))
+        return None
+    finally:
+        if own:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def ncbi_pmc_fulltext(doi: Optional[str] = None, pmid: Optional[str] = None,
+                      pmcid: Optional[str] = None,
+                      client: Optional[httpx.Client] = None,
+                      timeout: float = 40.0, max_chars: int = 40000,
+                      return_stats: bool = False, return_tail: bool = False,
+                      *, breaker: Optional[HostBreaker] = None):
+    """取 NCBI E-utilities PMC OA 全文纯文本（仅接受含非空 <body> 的 JATS XML）。"""
+    own = client is None
+    c = client or ipv4_client(timeout=timeout)
+    br = breaker if breaker is not None else EPMC_BREAKER
+
+    def _fail():
+        if return_stats and return_tail:
+            return (None, 0, "")
+        return (None, 0) if return_stats else None
+
+    try:
+        pid = _normalize_pmcid(
+            pmcid or ncbi_pmc_pmcid(doi=doi, pmid=pmid, client=c, timeout=timeout, breaker=br)
+        )
+        if not pid:
+            return _fail()
+        resp = polite_get(
+            c,
+            "{}/efetch.fcgi".format(NCBI_EUTILS_API),
+            params={"db": "pmc", "id": pid, "retmode": "xml"},
+            breaker=br,
+        )
+        if resp.status_code != 200:
+            logger.warning("  ⚠️ NCBI PMC 全文返回 {}（{}）".format(resp.status_code, pid))
+            return _fail()
+        text, raw_chars, tail = _jats_to_text_ex(resp.text, max_chars=max_chars, require_body=True)
+        if not text:
+            return _fail()
+        if return_stats and return_tail:
+            return text, raw_chars, tail
+        return (text, raw_chars) if return_stats else text
+    except Exception as e:
+        logger.warning("  ⚠️ NCBI PMC 全文获取失败（{}）: {}".format(pmcid or doi or pmid, e))
         return _fail()
     finally:
         if own:

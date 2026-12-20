@@ -338,18 +338,20 @@ def test_close_read_segment_degrades_to_abstract_when_no_source(monkeypatch):
         cr, "europepmc_fulltext",
         lambda doi=None, pmid=None, max_chars=40000, return_stats=False, **kw:
             ((None, 0) if return_stats else None))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **kw: (None, 0, ""))
     llm = _FakeLLM('{"sections":[{"heading":"关键结论","sentences":[{"text":"x","tag":null}]}]}')
     out = cr.close_read_segment(seg, "ri", llm)
     assert out.from_full_text is False and out.source == "abstract"
 
 
 def _degrade_to_abstract(monkeypatch):
-    """把 PDF 与 EPMC 两条全文来源都断掉，逼 close_read_segment 走摘要降级。"""
+    """把 PDF 与 EPMC/NCBI 两条全文来源都断掉，逼 close_read_segment 走摘要降级。"""
     monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, email="": None)
     monkeypatch.setattr(
         cr, "europepmc_fulltext",
         lambda doi=None, pmid=None, max_chars=40000, return_stats=False, **kw:
             ((None, 0) if return_stats else None))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **kw: (None, 0, ""))
 
 
 def test_verify_on_abstract_route_checks_original_not_translation(monkeypatch):
@@ -524,6 +526,7 @@ def test_close_read_segment_degrades_on_every_epmc_failure_exit(monkeypatch):
     """四条失败出口下都必须正常降级到 abstract，且不抛异常。"""
     ft, cases = _epmc_failure_cases(monkeypatch)
     monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, email="": None)
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **kw: (None, 0, ""))
     for name, kw in cases:
         client = kw["client"]
         monkeypatch.setattr(
@@ -643,6 +646,7 @@ def test_deep_never_pollutes_from_full_text_on_abstract_route(monkeypatch):
         cr, "europepmc_fulltext",
         lambda doi=None, pmid=None, max_chars=40000, return_stats=False, **kw:
             ((None, 0) if return_stats else None))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda *a, **kw: (None, 0, ""))
     llm = _RoutingLLM()
     out = cr.close_read_segment(_seg(doi="10.1/closed"), "ri", llm,
                                 deep=True, max_chars=120000)

@@ -466,6 +466,7 @@ def test_routes_suppressed_lands_in_diag(monkeypatch):
         extra = {"routes_suppressed": 2}
     monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, email="", client=None, **kw: _OA())
     monkeypatch.setattr(cr, "europepmc_fulltext", lambda **kw: (None, 0, ""))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", lambda **kw: (None, 0, ""))
     diag = {}
     seg = _seg()
     seg.original_abstract = ""

@@ -18,6 +18,7 @@ from .schema import (
 )
 from .fulltext import (
     ipv4_client, resolve_oa_pdf, europepmc_fulltext, europepmc_pmcid,
+    ncbi_pmc_fulltext, ncbi_pmc_pmcid, EPMC_BREAKER,
 )
 from . import grounding
 from ..utils.logger import get_logger
@@ -954,6 +955,16 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
                 # EPMC 正文没有「页」，但总上限之外的余量同样能走两轮读的第二轮——否则
                 # 「by_total_cap ⇒ 两轮读能救」这句话对 EPMC 来源不成立（第 1 轮审计 R1-1.1）。
                 pdf_ex = PdfText(text=epmc, raw_chars=int(epmc_raw or 0), page_dropped=0, tail=epmc_tail or "")
+        if not from_full:
+            _res = ncbi_pmc_fulltext(doi=seg.metadata.doi, pmid=seg.metadata.pmid,
+                                     max_chars=eff_max_chars, return_stats=True, return_tail=True)
+            if isinstance(_res, tuple):
+                pmc, pmc_raw, pmc_tail = (tuple(_res) + (0, ""))[:3]
+            else:
+                pmc, pmc_raw, pmc_tail = _res, 0, ""
+            if pmc and pmc.strip():
+                full_text, from_full, source, raw_chars = pmc, True, "ncbi-pmc", pmc_raw
+                pdf_ex = PdfText(text=pmc, raw_chars=int(pmc_raw or 0), page_dropped=0, tail=pmc_tail or "")
     if not from_full and fulltext_mode == "only":
         if diag is not None:
             diag["from_full_text"] = False
@@ -1087,7 +1098,10 @@ def close_read_segments(segments, research_interests: str, llm, top_n: int = 5,
                 if route_delay > 0:
                     _sleep(route_delay)
                 try:
-                    if europepmc_pmcid(doi=seg.metadata.doi, pmid=seg.metadata.pmid, client=xc):
+                    pmcid = europepmc_pmcid(doi=seg.metadata.doi, pmid=seg.metadata.pmid, client=xc)
+                    if not pmcid and EPMC_BREAKER.is_blocked("www.ebi.ac.uk"):
+                        pmcid = ncbi_pmc_pmcid(doi=seg.metadata.doi, pmid=seg.metadata.pmid, client=xc)
+                    if pmcid:
                         has_ft.append(seg)
                         has_ft_ids.add(id(seg))
                 except Exception:

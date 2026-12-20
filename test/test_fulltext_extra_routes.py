@@ -353,6 +353,7 @@ def test_close_read_segment_without_candidates_keeps_legacy_download_shape(monke
     monkeypatch.setattr(CR, "download_pdf", _legacy_download)
     monkeypatch.setattr(CR, "europepmc_fulltext",
                         lambda doi=None, pmid=None, max_chars=40000, return_stats=False, **kw: (None, 0))
+    monkeypatch.setattr(CR, "ncbi_pmc_fulltext", lambda *a, **kw: (None, 0, ""))
     monkeypatch.setattr(CR, "close_read",
                         lambda seg, body, ri, llm, **k: None)
     oa = F.OAResult(oa_status="gold", pdf_url="https://pub/a.pdf", source="unpaywall")

@@ -7,7 +7,7 @@
 import pytest
 
 from src.scholar import fulltext as FT
-from src.scholar.schema import PaperMetadata
+from src.scholar.schema import PaperMetadata, PaperSegment
 
 
 @pytest.fixture(autouse=True)
@@ -328,3 +328,142 @@ def test_europepmc_fulltext_return_tail_shape(monkeypatch):
     monkeypatch.setattr(FT, "europepmc_pmcid", lambda **kw: None)
     assert FT.europepmc_fulltext(doi="10.1/x", client=_C(), return_stats=True, return_tail=True) == (None, 0, "")
     assert FT.europepmc_fulltext(doi="10.1/x", client=_C(), return_stats=True) == (None, 0)
+
+
+# ---------------- NCBI E-utilities PMC OA 回退 ----------------
+
+def test_jats_to_text_ex_unwraps_pmc_articleset_and_requires_body():
+    wrapped = (
+        "<pmc-articleset><article>"
+        "<front><article-meta>"
+        "<title-group><article-title>Sample Title</article-title></title-group>"
+        "<abstract><p>Short abstract.</p></abstract>"
+        "</article-meta></front>"
+        "<body><p>" + ("body " * 400) + "</p></body>"
+        "</article></pmc-articleset>"
+    )
+    text, raw, tail = FT._jats_to_text_ex(wrapped, max_chars=200, require_body=True)
+    assert len(text) == 200 and raw > 200 and tail
+    assert text.startswith("Sample Title") and "Short abstract." in text
+
+    stub_no_body = (
+        "<pmc-articleset><article>"
+        "<front><article-meta>"
+        "<title-group><article-title>Restricted</article-title></title-group>"
+        "<abstract><p>Only abstract.</p></abstract>"
+        "</article-meta></front>"
+        "</article></pmc-articleset>"
+    )
+    assert FT._jats_to_text_ex(stub_no_body, require_body=True) == ("", 0, "")
+    assert FT._jats_to_text_ex("<pmc-articleset><article><body>&bad;</body>", require_body=True) == ("", 0, "")
+
+
+def test_ncbi_pmc_pmcid_lookup_and_breaker_isolation():
+    calls = []
+
+    class _Routed:
+        def get(self, url, params=None, **kw):
+            calls.append((url, dict(params or {})))
+            term = (params or {}).get("term", "")
+            if "10.1/one" in term:
+                return _Resp(200, payload={"esearchresult": {"idlist": ["12616189"]}})
+            if "41167252[PMID]" in term:
+                return _Resp(200, payload={"esearchresult": {"idlist": ["PMC12616189"]}})
+            if "10.1/dup" in term:
+                return _Resp(200, payload={"esearchresult": {"idlist": ["111", "222"]}})
+            return _Resp(200, payload={"esearchresult": {"idlist": []}})
+
+    FT.EPMC_BREAKER.tripped.add("www.ebi.ac.uk")
+    FT.EPMC_BREAKER._fails["www.ebi.ac.uk"] = 3
+    c = _Routed()
+    assert FT.ncbi_pmc_pmcid(doi="10.1/one", client=c) == "PMC12616189"
+    assert FT.ncbi_pmc_pmcid(doi="10.1/one", client=c) == "PMC12616189"
+    assert len(calls) == 1, "命中应缓存"
+    assert FT.ncbi_pmc_pmcid(pmid="41167252", client=c) == "PMC12616189"
+    assert FT.ncbi_pmc_pmcid(doi="10.1/none", client=c) is None
+    assert FT.ncbi_pmc_pmcid(doi="10.1/dup", client=c) is None
+    assert all("eutils.ncbi.nlm.nih.gov" in u for u, _ in calls)
+
+
+def test_ncbi_pmc_fulltext_failure_exits_honor_return_contract():
+    class _C:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def get(self, url, params=None, **kw):
+            if "esearch.fcgi" in url:
+                if self.mode == "no_pmcid":
+                    return _Resp(200, payload={"esearchresult": {"idlist": []}})
+                return _Resp(200, payload={"esearchresult": {"idlist": ["12345"]}})
+            if self.mode == "non_200":
+                return _Resp(500, text="server error")
+            if self.mode == "no_body":
+                return _Resp(200, text="<pmc-articleset><article><front><article-meta><abstract><p>A</p></abstract></article-meta></front></article></pmc-articleset>")
+            if self.mode == "raises":
+                raise ConnectionError("boom")
+            return _Resp(200, text="")
+
+    for mode in ("no_pmcid", "non_200", "no_body", "raises"):
+        FT.reset_pmcid_cache()
+        FT.EPMC_BREAKER.reset()
+        c = _C(mode)
+        assert FT.ncbi_pmc_fulltext(doi="10.1/x", client=c, return_stats=True, return_tail=True) == (None, 0, ""), mode
+        assert FT.ncbi_pmc_fulltext(doi="10.1/x", client=c, return_stats=True) == (None, 0), mode
+        assert FT.ncbi_pmc_fulltext(doi="10.1/x", client=c) is None, mode
+
+
+def test_close_read_segment_falls_back_to_ncbi_pmc_with_tail(monkeypatch):
+    from src.scholar import closereading as cr
+
+    class _FakeLLM:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, prompt, **kw):
+            self.calls.append(prompt)
+            return '{"sections":[{"heading":"关键结论","sentences":[{"text":"AUC 0.91。","tag":null}]}]}'
+
+    seen = {}
+
+    def _fake_ncbi(doi=None, pmid=None, max_chars=40000, return_stats=False, return_tail=False, **kw):
+        seen["max_chars"] = max_chars
+        seen["return_stats"] = return_stats
+        seen["return_tail"] = return_tail
+        return ("NCBI body text " * 20, 500, "tail appendix text")
+
+    monkeypatch.setattr(cr, "resolve_oa_pdf", lambda meta, email="": None)
+    monkeypatch.setattr(cr, "europepmc_fulltext", lambda *a, **k: (None, 0, ""))
+    monkeypatch.setattr(cr, "ncbi_pmc_fulltext", _fake_ncbi)
+    seg = PaperSegment(
+        segment_id=1,
+        paper_id="p_ncbi",
+        metadata=PaperMetadata(paper_id="p_ncbi", title="NCBI fallback test", doi="10.2196/65350"),
+        original_abstract="abs",
+    )
+    out = cr.close_read_segment(seg, "ri", _FakeLLM(), deep=False, max_chars=120000)
+    assert out is not None
+    assert out.from_full_text is True and out.source == "ncbi-pmc"
+    assert seen["return_stats"] is True and seen["return_tail"] is True
+    assert seen["max_chars"] == cr.AUTO_MAX_CHARS
+
+    # deep=True：确认 max_chars=120000 与 tail 均透传给第二轮
+    tail_seen = {}
+    monkeypatch.setattr(
+        cr, "deep_close_read",
+        lambda seg, text, ri, llm, **kw: cr.CloseReading(
+            from_full_text=True, source=kw.get("source"),
+            sections=[cr.CloseReadSection(heading="h", sentences=[cr.CloseReadSentence(text="s", tag=None)])],
+        ),
+    )
+
+    def _fake_tail(cr_obj, seg, tail, ri, llm, model, **kw):
+        tail_seen["tail"] = tail
+        return tail
+
+    monkeypatch.setattr(cr, "read_tail_appendix", _fake_tail)
+    seen.clear()
+    out_deep = cr.close_read_segment(seg, "ri", _FakeLLM(), deep=True, max_chars=120000, tail_max_chars=5000)
+    assert out_deep is not None
+    assert out_deep.from_full_text is True and out_deep.source == "ncbi-pmc"
+    assert seen["max_chars"] == 120000
+    assert tail_seen["tail"] == "tail appendix text"
