@@ -1160,6 +1160,52 @@ def test_sync_best_effort_failure_notifies_once_and_swallows(monkeypatch, tmp_pa
     assert closed == [True]     # sync_store 抛异常也必须走到 finally 关连接
 
 
+def test_sync_best_effort_concurrent_yield_retries_once_without_notify(monkeypatch, tmp_path):
+    import types
+    from src.scholar import embed_store as S
+    from src.utils import notify as N
+    closed = _patch_embedding_client(monkeypatch)
+    stats = types.SimpleNamespace(embedded=0, deleted=0, meta_refreshed=10)
+    attempts = []
+
+    def _race_once(*a, **kw):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise S.ConcurrentSyncError("并发写入避让：另一个进程在本次 diff 快照之后改了向量库（2 处）")
+        return stats
+
+    monkeypatch.setattr(S, "sync_store", _race_once)
+    calls = []
+    monkeypatch.setattr(N, "notify", lambda title, text: calls.append((title, text)))
+    out = S.sync_store_best_effort(tmp_path, {"papers": []}, _bes_settings(),
+                                   notify_title="Scholar 手动精读", context="手动精读归档")
+    assert out is stats
+    assert len(attempts) == 2
+    assert calls == []
+    assert closed == [True]
+
+
+def test_sync_best_effort_repeated_concurrent_yield_suppresses_notify(monkeypatch, tmp_path):
+    from src.scholar import embed_store as S
+    from src.utils import notify as N
+    closed = _patch_embedding_client(monkeypatch)
+    attempts = []
+
+    def _always_race(*a, **kw):
+        attempts.append(True)
+        raise S.ConcurrentSyncError("并发写入避让：另一个进程在本次 diff 快照之后改了向量库（2 处）")
+
+    monkeypatch.setattr(S, "sync_store", _always_race)
+    calls = []
+    monkeypatch.setattr(N, "notify", lambda title, text: calls.append((title, text)))
+    out = S.sync_store_best_effort(tmp_path, {"papers": []}, _bes_settings(),
+                                   notify_title="Scholar 手动精读", context="手动精读归档")
+    assert out is None
+    assert len(attempts) == 2
+    assert calls == []
+    assert closed == [True]
+
+
 # ---------------- R1：撞键 / schema 版本闸 / 漂移告警 ----------------
 
 def test_citekey_collision_warns_and_keeps_first(tmp_path):

@@ -139,6 +139,10 @@ class VectorStoreError(RuntimeError):
     据此退出码 2 并给可操作提示，不把 traceback 抛给用户。"""
 
 
+class ConcurrentSyncError(VectorStoreError):
+    """另一个进程（常见为 launchd com.xlbd.scholar-embed）并发写入后的主动避让。"""
+
+
 def load_abstracts(dir_path) -> Dict[str, str]:
     """读 <dir>/abstracts.json 的 abstracts 段 -> {dedup_key: 摘要文本}。
 
@@ -730,7 +734,7 @@ def sync_store(db_path, index: dict, client, *, full: bool = False,
                 if current != existing_hash:
                     diff_ids = [cid for cid in set(current) | set(existing_hash)
                                 if current.get(cid) != existing_hash.get(cid)]
-                    raise VectorStoreError(
+                    raise ConcurrentSyncError(
                         "并发写入避让：另一个进程在本次 diff 快照之后改了向量库（{} 处），"
                         "本次同步主动放弃，**库没有损坏、数据没有丢失**。\n"
                         "常见成因：手动跑 notes_embed.py 的同时，launchd 的 "
@@ -808,7 +812,7 @@ def sync_store(db_path, index: dict, client, *, full: bool = False,
                     raise VectorStoreError(
                         "向量库文件在同步期间消失（被删除或替换后清理）。本次增量已放弃，请重试。")
                 if (st.st_ino, st.st_dev) != pre_stat:
-                    raise VectorStoreError(
+                    raise ConcurrentSyncError(
                         "向量库文件被并发 --full 替换（inode 已换）。本次增量已放弃，请重试。")
                 conn.execute("COMMIT")
             sync_ok = True
@@ -886,6 +890,8 @@ def sync_store_best_effort(notes_dir, index: dict, settings, *,
 
     契约：向量库是索引的纯派生物，任何异常（Ollama 不可达 / 模型未 pull / 网络问题）
     只 log warning + 弹系统通知并返回 None——不抛、不改变调用方退出码、不中断主流程。
+    遇到 ConcurrentSyncError（常见于 launchd com.xlbd.scholar-embed 并发抢先写完）时，
+    先在当前连接上单次重试；若仍避让则只记 info 不弹系统通知，返回 None。
     成功返回 SyncStats。context 填主流程名（"入库"/"回填"/"手动精读归档"），
     notify_title 与调用方其它通知同名（如 "Scholar 周入库"）。
     """
@@ -897,9 +903,15 @@ def sync_store_best_effort(notes_dir, index: dict, settings, *,
             model=settings.llm.embedding_model,
         )
         try:
-            stats = sync_store(Path(notes_dir) / DB_NAME, index, client)
+            try:
+                stats = sync_store(Path(notes_dir) / DB_NAME, index, client)
+            except ConcurrentSyncError:
+                stats = sync_store(Path(notes_dir) / DB_NAME, index, client)
         finally:
             client.close()
+    except ConcurrentSyncError as e:
+        logger.info("向量库同步避让（{}，已由并发进程处理）：{}".format(context, e))
+        return None
     except Exception as e:
         logger.warning("向量库同步跳过（不影响{}）：{}".format(context, e))
         # 无人值守时 warning 没人看——弹系统通知（notify 自身失败静默，见 utils.notify）
