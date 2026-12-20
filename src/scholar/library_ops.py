@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from .notes_index import INDEX_JSON, RETRACTED_FLAG, is_missing_citekey
+from .notes_index import INDEX_JSON, RETRACTED_FLAG, is_missing_citekey, keepers_by_citekey, load_index_file
 
 META_FILENAME = "paper_meta.json"
 ALL_REFS_BIB = "all_references.bib"
@@ -184,6 +184,17 @@ def get_paper_meta(meta: Dict[str, Any], citekey: str) -> Dict[str, Any]:
     """Return normalized curation metadata for `citekey` with safe defaults."""
     papers = _extract_papers_map(meta)
     return _normalize_record(papers.get(citekey))
+
+
+def validate_keeper_citekeys(notes_dir: Union[str, Path], citekeys: Union[str, Iterable[str]]) -> None:
+    """Validate the entire CLI batch before changing paper_meta.json."""
+    index, error = load_index_file(Path(notes_dir).expanduser() / INDEX_JSON)
+    if error:
+        raise ValueError(error)
+    keepers = keepers_by_citekey(index)
+    unknown = [key for key in _normalize_citekeys(citekeys) if key not in keepers]
+    if unknown:
+        raise ValueError("Unknown keeper citekey(s): {}".format(", ".join(unknown)))
 
 
 def _update_records(

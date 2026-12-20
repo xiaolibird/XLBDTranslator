@@ -443,7 +443,7 @@ def test_write_vault_end_to_end(notes_dir, index, tmp_path):
     papers = list((vd / V.PAPERS_DIR).glob("*.md"))
     assert len(papers) == rep["selected"] == len(V.select_papers(index))
     assert (vd / V.OVERVIEW).exists() and (vd / "README.md").exists()
-    assert (vd / V.META_JSON).exists() and rep["conflicts"] == []
+    assert not (vd / V.META_JSON).exists() and rep["conflicts"] == []
     text = (vd / V.PAPERS_DIR / "public2025Deep.md").read_text(encoding="utf-8")
     assert V.GEN_END in text and V.USER_HEADING in text
     assert "## 句级证据" in text and "## 归属" in text

@@ -307,6 +307,8 @@ def main(argv=None) -> int:
             return cmd_health(args, notes_dir)
         if args.cmd == "list":
             return cmd_list(args, notes_dir)
+        if args.cmd in {"status", "tag", "project", "note"}:
+            LO.validate_keeper_citekeys(notes_dir, args.citekey if args.cmd == "note" else args.citekeys)
         if args.cmd == "status":
             return cmd_status(args, notes_dir)
         if args.cmd == "tag":

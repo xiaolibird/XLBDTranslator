@@ -7,10 +7,11 @@
 默认只收**已精读**的条目（约 299 篇）；`--include-abstract-only` 纳入仅摘要的 INCLUDE，
 `--include-maybe` 放宽到 keeper 全集。
 --vault-dir 必填无默认：vault 是用户资产（含手写札记），不能默认写进仓库或 iCloud 目录。
-退出码 0=成功 / 1=有 conflict 或切片失败 / 2=索引缺失或损坏。
+退出码 0=成功 / 1=有 conflict 或切片失败 / 2=索引不可用或构建失败。
 """
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from src.scholar.qa import sync_qa_to_vault, VAULT_QA_DIR   # noqa: E402
 from src.scholar.topic_weekly import (                     # noqa: E402
     sync_weekly_to_vault, VAULT_WEEKLY_DIR,
 )
-from src.scholar.notes_index import INDEX_JSON, load_index_file  # noqa: E402
+from src.scholar.notes_index import INDEX_JSON, keepers_by_citekey, load_index_file  # noqa: E402
 
 
 def main() -> int:
@@ -61,6 +62,14 @@ def main() -> int:
               "清理（不会误删其余未处理到的笔记，也不会补全清理）。".format(
                   args.limit, args.limit))
 
+    try:
+        return _build(args)
+    except Exception:
+        logging.exception("vault 构建失败")
+        return 2
+
+
+def _build(args: argparse.Namespace) -> int:
     notes_dir = repo_path(args.notes_dir)   # 相对路径锚死仓库根，别随 cwd 漂
     index_path = notes_dir / INDEX_JSON
     if not index_path.exists():
@@ -81,12 +90,11 @@ def main() -> int:
                 prev_meta = prev_raw
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             prev_meta = {}
+        # 旧 conflicts 混有主题页名，单篇冲突按索引键继承，三类主题页重新统计。
+        keepers = keepers_by_citekey(index)
         rep = {
-            "selected": 0, "new": 0, "merged": 0, "unchanged": 0,
-            "moc_pages": 0, "written": 0,
-            "conflicts": [],
+            "conflicts": [c for c in prev_meta.get("conflicts") or () if c in keepers],
             "slice_failures": list(prev_meta.get("slice_failures") or ()),
-            "counts": dict(prev_meta.get("counts") or {}) if isinstance(prev_meta.get("counts"), dict) else {},
             "filenames": collect_paper_filenames(
                 index,
                 include_maybe=args.include_maybe,
@@ -153,6 +161,13 @@ def main() -> int:
     except OSError as exc:
         print("每周增量摘要同步写盘失败（{}）：{}".format(type(exc).__name__, exc), file=sys.stderr)
         return 2
+
+    if args.topics_only:
+        rep["counts"] = {
+            f"{name}_{key}": result[key]
+            for name, result in (("topics", trep), ("qa", qrep), ("weekly", wrep))
+            for key in ("synced", "new", "merged", "unchanged") if key in result
+        }
 
     extra_conflicts = (
         list(trep.get("conflicts") or ())

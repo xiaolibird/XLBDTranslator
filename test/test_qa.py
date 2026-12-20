@@ -672,8 +672,8 @@ def test_both_sides_of_the_staleness_check_use_the_same_scan(tmp_path):
     from src.scholar import vault as V                         # noqa: E402
     import inspect
     assert "rglob" in inspect.getsource(SV.topics_mtime)
-    # write_vault 那侧的扫描语句
-    src = inspect.getsource(V.write_vault)
+    # write_vault_meta 那侧的扫描语句
+    src = inspect.getsource(V.write_vault_meta)
     assert "topics_dir.rglob" in src
 
 

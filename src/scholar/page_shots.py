@@ -986,16 +986,8 @@ def shots_for_paper(pdf_path: Path, citekey: str, highlights: List[dict], out_ro
     _reap_stale_tags(cdir, mytag, pdf_path)
     tag = "" if _owner_tag(cdir, mytag) == mytag else mytag       # 裸名归第一份 PDF，另一份带后缀
     vfile = cdir / (".v_" + tag if tag else ".v")
-    if not force and (not vfile.exists() or vfile.read_text().strip() != SHOT_VERSION):
-        force = True
-        if vfile.parent.is_dir():                 # 旧版本的整页图/图表图清掉，免得留下不再被引用的错图
-            # 逐句出处图（q_*）不归这里管：它们有自己的版本戳 PASSAGE_VERSION 与缓存。这里一并删掉的话，
-            # passages 缓存仍记着「这句已命中」→ 不重算 → 返回时又因文件不在被滤掉：那一句的出处图
-            # 静默消失且永不自愈（2026-09-21 对抗审核 F1；升一次 SHOT_VERSION 就是全库 1.5 万张）。
-            for old in vfile.parent.glob("*.jpg"):
-                mine = old.name.endswith("_{}.jpg".format(tag)) if tag else not _TAGGED.search(old.name)
-                if mine and not old.name.startswith("q_"):       # 只清**这份 PDF** 名下的图
-                    old.unlink()
+    # 同一份 PDF 可能被多篇札记引用，升版只重绘本次请求的图。
+    force = force or not vfile.exists() or vfile.read_text().strip() != SHOT_VERSION
     with fitz.open(str(pdf_path)) as doc:
         pm = page_map or build_page_map(doc, wanted_pages)
         stale_before = pdf_path.stat().st_mtime
@@ -1487,12 +1479,8 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
         items = cache.get("items") or {}
         return {k: items[k] for k in (sentence_key(x.get("text")) for x in sentences)
                 if items.get(k) and (out_root / items[k]["rel"]).is_file()}
-    model = str(getattr(getattr(embed, "__self__", None), "model", "") or "")
-    stale_q: set = set()
-    if cache.get("pdf_fp") != fp or cache.get("v") != PASSAGE_VERSION or cache.get("model", "") != model:
-        cache = {"pdf_fp": fp, "v": PASSAGE_VERSION, "model": model, "items": {}, "hints": {}}
-        if cdir.is_dir():
-            stale_q.update(cdir.glob("q_{}_*.jpg".format(tag)))
+    owner = getattr(embed, "__self__", None) or getattr(getattr(embed, "func", None), "__self__", None)
+    model = str(getattr(embed, "model", "") or getattr(owner, "model", "") or "")
     keyed = [(sentence_key(x.get("text")), x) for x in sentences]
     # 页码口径也是缓存键：items 里的 printed 是按当时的 PageMap 换算的，口径一变（页眉推断修正、
     # 书籍改按页标签）旧命中的页码标签就全错，而句子与 PDF 都没变、前面三项键判不出来。
@@ -1500,10 +1488,11 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
     with fitz.open(str(pdf_path)) as doc:
         pm = page_map or build_page_map(doc, [p for _, x in keyed for p in parse_pages(x.get("page"))])
     sig = "{}:{}:{}".format(pm.how, pm.offset, len(pm.labels or {}))
-    if cache.get("pmap", sig) != sig:
+    stale_q = set()
+    if (cache.get("pdf_fp") != fp or cache.get("v") != PASSAGE_VERSION
+            or cache.get("model", "") != model or cache.get("pmap", sig) != sig):
         cache = {"pdf_fp": fp, "v": PASSAGE_VERSION, "model": model, "items": {}, "hints": {}}
-        if cdir.is_dir():
-            stale_q.update(cdir.glob("q_{}_*.jpg".format(tag)))
+        stale_q = {cdir / f"q_{tag}_{k}.jpg" for k, _ in keyed}
     cache["pmap"] = sig
     items = cache["items"]
     hints = cache.setdefault("hints", {})
@@ -1525,14 +1514,13 @@ def passages_for_paper(pdf_path: Path, citekey: str, sentences: List[dict], out_
                 rel = "{}/q_{}_{}.jpg".format(safe, tag, k)
                 dst = out_root / rel
                 render_passage(doc, r["page"], r["rect"], dst)
-                written_q.add(dst.resolve())
+                written_q.add(dst)
                 items[k] = {"rel": rel, "printed": pm.to_printed(r["page"]), "score": r["score"],
                             "raw": r.get("raw"), "how": r.get("how")}
         cdir.mkdir(parents=True, exist_ok=True)
         tmp = cfile.with_suffix(".tmp")
         tmp.write_text(json.dumps(cache, ensure_ascii=False), "utf-8")
         tmp.replace(cfile)
-    for old in stale_q:
-        if old.is_file() and old.resolve() not in written_q:
-            old.unlink()
+    for old in stale_q - written_q:
+        old.unlink(missing_ok=True)
     return {k: items[k] for k, _ in keyed if items.get(k) and (out_root / items[k]["rel"]).is_file()}

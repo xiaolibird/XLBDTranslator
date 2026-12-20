@@ -15,12 +15,13 @@ import os
 import re
 import shutil
 import unicodedata
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..utils.logger import get_logger
-from .notes_index import _SECTION_RE, is_missing_citekey, write_if_changed
+from .notes_index import _SECTION_RE, _norm_doi, is_missing_citekey, write_if_changed
 from .research_profile import get_bucket_labels, get_bucket_legend_markdown
 
 logger = get_logger(__name__)
@@ -1145,8 +1146,9 @@ def write_vault_meta(vault_dir: Path, notes_dir: Path, index: Dict[str, Any],
             seen_c.add(cs)
             merged_conflicts.append(cs)
     sf = list(report.get("slice_failures") or ()) if slice_failures is None else list(slice_failures)
-    counts = dict(report.get("counts") or {}) if "counts" in report else {
-        k2: v for k2, v in report.items() if isinstance(v, int)
+    counts = {
+        key: value for key, value in (report.get("counts", report) or {}).items()
+        if isinstance(value, int) and not isinstance(value, bool)
     }
     meta = {
         "vault_schema": VAULT_SCHEMA_VERSION,
@@ -1161,16 +1163,50 @@ def write_vault_meta(vault_dir: Path, notes_dir: Path, index: Dict[str, Any],
     return meta
 
 
+def _paper_identity(fields: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    doi = _norm_doi(fields.get("doi"))
+    if doi:
+        return "doi", doi
+    title = fields.get("title")
+    if isinstance(title, str) and title.strip():
+        return "title", title
+    return None
+
+
+def _paper_orphans(directory: Path, known: Set[str]):
+    """记录落选笔记的手写内容，按文献身份归组供改键时合并。"""
+    keep: Dict[Path, bool] = {}
+    candidates: Dict[Tuple[str, str], List[Tuple[Path, str]]] = {}
+    for path in sorted(directory.glob("*.md")):
+        if path.stem in known or path.name.endswith(".conflict.md"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            keep[path] = True
+            continue
+        fm, body = split_frontmatter(text)
+        zone = extract_user_zone(body)
+        keep[path] = bool(
+            fm is None or zone is None or zone.replace(USER_HEADING, "").strip()
+            or any(key not in MANAGED_KEYS for key in fm)
+            or merge_tags([], fm.get("tags")) or generated_block_tampered(body)
+        )
+        identity = _paper_identity(fm or {})
+        if identity:
+            candidates.setdefault(identity, []).append((path, text))
+    return keep, candidates
+
+
 def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
                 include_maybe: bool = False, include_abstract_only: bool = False,
                 k: int = 5, dry_run: bool = False,
                 limit: int = 0, force_regen: bool = False) -> Dict[str, Any]:
     """生成/更新 vault。返回 report（供 CLI 打印与退出码判定）。"""
     notes_dir, vault_dir = Path(notes_dir), Path(vault_dir)
-    entries = select_papers(index, include_maybe=include_maybe,
-                            include_abstract_only=include_abstract_only)
-    if limit:
-        entries = entries[:limit]
+    selected = select_papers(index, include_maybe=include_maybe,
+                             include_abstract_only=include_abstract_only)
+    entries = selected[:limit] if limit else selected
     bodies, slice_failures = load_bodies(entries, notes_dir)
     neighbors = compute_neighbors(entries, k=k)
     one_lines = {e["citekey"]: e.get("one_line") or "" for e in entries}
@@ -1182,10 +1218,11 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
     }
 
     used_lower: Set[str] = set()
+    # 改键匹配按完整选集判断，避免把 --limit 之外仍在用的笔记当成旧文件。
+    filenames = [safe_filename(e["citekey"], used_lower) for e in selected]
     files: List[Tuple[Path, str, Dict[str, Any]]] = []
     shot_refs: Set[Tuple[str, str]] = set()
-    for e in entries:
-        fname = safe_filename(e["citekey"], used_lower)
+    for e, fname in zip(entries, filenames):
         path = vault_dir / PAPERS_DIR / "{}.md".format(fname)
         body_e, n_shots = mirror_shots(bodies.get(e["citekey"]) or [], notes_dir, vault_dir,
                                        dry_run=dry_run, referenced=shot_refs)
@@ -1204,38 +1241,19 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
     pages["README.md"] = README.format(bucket_legend=get_bucket_legend_markdown())
     report["moc_pages"] = len(pages) - 2
 
-    if dry_run:
-        for path, gen, e in files:
-            existing = path.read_text(encoding="utf-8") if path.exists() else None
-            try:
-                content, status = merge_note(e, gen, existing)
-            except OSError:
-                raise
-            except Exception as exc:
-                # 与非 dry-run 路径同一处理：merge_note 内部 build_frontmatter(preserved=fm)
-                # 对形状意外的用户 frontmatter（如能解析成 datetime 的键）会抛异常，
-                # --dry-run 只是预览，不该比真跑还脆弱地把整轮预览带崩。
-                logger.warning("  {} 合并失败（{}），按冲突处理".format(e["citekey"], type(exc).__name__))
-                content, status = None, "conflict"
-            if status == "conflict":
-                # force_regen 下预览「会被强制覆盖」而非「会卡在冲突」——与非 dry-run 路径
-                # 的判定口径对齐，方便先 --dry-run --force-regen 看一眼再真跑。
-                if force_regen and existing is not None:
-                    report["force_overwritten"].append(e["citekey"])
-                else:
-                    report["conflicts"].append(e["citekey"])
-            elif existing is None:
-                report["new"] += 1
-            elif content != existing:
-                report["merged"] += 1
-            else:
-                report["unchanged"] += 1
-        return report
-
+    orphans, candidates = _paper_orphans(vault_dir / PAPERS_DIR, set(filenames))
+    identities = Counter(_paper_identity(e) for e in selected)
     for path, gen, e in files:
-        existing = None   # 别让上一轮迭代的值在非 OSError 异常时悄悄留存到本轮
+        existing = None
+        old_path = None
         try:
-            existing = path.read_text(encoding="utf-8") if path.exists() else None
+            if path.exists():
+                existing = path.read_text(encoding="utf-8")
+            else:
+                identity = _paper_identity(e)
+                matches = candidates.get(identity, ())
+                if len(matches) == 1 and identities[identity] == 1:
+                    old_path, existing = matches[0]
             content, status = merge_note(e, gen, existing)
         except OSError:
             raise                              # 权限/磁盘问题交给 CLI 统一提示
@@ -1243,8 +1261,19 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
             # 「YAML 解析成功但形状意外」不该把整轮构建带崩——降级成 conflict，原文件不动
             logger.warning("  {} 合并失败（{}），按冲突处理".format(e["citekey"], type(exc).__name__))
             content, status = None, "conflict"
+        can_force = force_regen and existing is not None and old_path is None
+        if dry_run:
+            if status == "conflict":
+                report["force_overwritten" if can_force else "conflicts"].append(e["citekey"])
+            elif status == "new":
+                report["new"] += 1
+            elif old_path or content != existing:
+                report["merged"] += 1
+            else:
+                report["unchanged"] += 1
+            continue
         if status == "conflict":
-            if force_regen and existing is not None:
+            if can_force:
                 # 真正落实 --force-regen：conflict（哨兵被删/frontmatter 改坏/生成块内被
                 # 手写批注）不再永远卡在 .conflict.md 旁路——frontmatter 与用户区从旧文件
                 # 尽力抽取保留，抽不出来（YAML 真坏了/哨兵真没了）就退回全新 frontmatter /
@@ -1279,22 +1308,19 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
             continue
         if status == "new":
             report["new"] += 1
-        if force_regen and existing is not None:
-            # force 语义由本 if 分支保证（不看 status）；落盘必须与常规路径同走
-            # write_if_changed 的 tmp+os.replace——content 含用户手写区，裸 write_text
-            # 中途崩溃会截断用户唯一副本。unchanged 时不写也正确，计数随返回值走。
-            if write_if_changed(path, content):
-                report["written"] += 1
-                report["merged"] += 1
-            else:
-                report["unchanged"] += 1
-            continue
         if write_if_changed(path, content):
             report["written"] += 1
             if status == "merged":
                 report["merged"] += 1
+            if old_path:
+                # 新文件原子写入成功后才移除旧笔记。
+                old_path.unlink()
+                del orphans[old_path]
         else:
             report["unchanged"] += 1
+
+    if dry_run:
+        return report
 
     for rel, text in pages.items():
         if write_if_changed(vault_dir / rel, text.rstrip("\n") + "\n"):
@@ -1313,7 +1339,7 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
             "用截断后的 entries 判断 stale/orphan 会误删未处理到的其余笔记）".format(limit))
     else:
         # 清理过期索引页：_MOC/ 下全是生成内容（无用户数据），分片规则一变旧页就成
-        # 幽灵，会继续出现在图谱和搜索里。01-文献/ 含用户手写，只报告不删。
+        # 幽灵，会继续出现在图谱和搜索里。
         keep = {(vault_dir / rel).resolve() for rel in pages}
         for stale in sorted((vault_dir / MOC_DIR).rglob("*.md")):
             if stale.resolve() not in keep:
@@ -1323,28 +1349,12 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
 
-        # 落选笔记：口径收紧或论文退出索引后，旧笔记会滞留、不被任何 MOC 引用。
-        # 纯生成产物（用户区为空）直接删；写过东西的一律保留并报告——绝不替用户
-        # 做删除决定。known 必须复用写盘阶段实际产出的文件名（files 里的 path 含
-        # 撞名时的 X-2 后缀）；若用独立空集合重算 safe_filename，X-2.md 会被当成
-        # orphan 在同一次运行里写完即删。
-        known = {p.stem for p, _, _ in files}
-        kept_orphans: List[str] = []
-        for p in sorted((vault_dir / PAPERS_DIR).glob("*.md")):
-            if p.stem in known or p.name.endswith(".conflict.md"):
-                continue
-            try:
-                _, body = split_frontmatter(p.read_text(encoding="utf-8"))
-                zone = extract_user_zone(body or "")
-            except Exception:
-                zone = None
-            has_user_text = zone is None or zone.replace(USER_HEADING, "").strip()
-            if has_user_text:
-                kept_orphans.append(p.stem)
+        for p, has_user_content in orphans.items():
+            if has_user_content:
+                report["orphan_papers"].append(p.stem)
             else:
                 p.unlink()
                 report["pruned"].append(str(p.relative_to(vault_dir)))
-        report["orphan_papers"] = kept_orphans
 
         # 截图镜像的孤儿：与上面两段同理受 limit 保护（截断后的 shot_refs 只是全集的前缀）。
         # 月度 md 切片失败时 bodies 不全、shot_refs 会偏小，那一轮不清——宁可多留也不误删。
@@ -1360,28 +1370,4 @@ def write_vault(index: Dict[str, Any], notes_dir: Path, vault_dir: Path, *,
     if not gi.exists():
         gi.write_text("{}\n.obsidian/workspace*.json\n".format(META_JSON), encoding="utf-8")
 
-    # W5：陈旧判定（sync_vault.py::vault_stamp）此前只比对 source_index_generated_at，
-    # 而概念页（topics/*.md）由 _refresh_topics 在索引写盘**之后**才另起一个子进程异步
-    # 生成，经常在索引"已经不再变"之后才落盘完成——WatchPaths 不会为它再触发一次，
-    # vault 侧概念页因此可能无限期停在旧版本，实测过靠"凑巧later 有一次无关的 index
-    # 变动"才顺带同步过去（今天真实滞后 2 小时）。这里只负责记下"源侧 topics/ 目录
-    # 现在的最新 mtime"，交给 sync_vault.py 的陈旧判定去比对——不从 topics.py 导入
-    # TOPICS_DIRNAME 常量：topics.py 反过来导入本模块（vault.py）一堆符号，双向 import
-    # 会循环，故这里保留字面量 "topics"（与 topics.TOPICS_DIRNAME 同目录名，两边都
-    # 不太会改，人工保持一致的成本可以接受）。
-    # 用 rglob 而不是 glob：topics/ 下现在不止一层（`topics/qa/` 是 P4 的问答归档，
-    # 由 scripts/ask_notes.py 按需写入）。非递归扫描会让「归档一次问答」完全不改变
-    # 这个时间戳——索引没变、topics/*.md 也没变，陈旧判定于是认为"已同步"，
-    # 新归档的问答**永远到不了 Obsidian**。这正是 W5 那个真实事故的形状
-    # （概念页在索引不再变之后才落盘，vault 侧滞后 2 小时靠巧合自愈），
-    # 换了个目录层级重演一次。**与 sync_vault.topics_mtime 必须是同一个口径**，
-    # 改一处记得改另一处（两边都用 rglob，见那边的同款注释）。
-    topics_dir = notes_dir / "topics"
-    topics_times = ([p.stat().st_mtime for p in topics_dir.rglob("*.md")]
-                    if topics_dir.exists() else [])
-    write_vault_meta(
-        vault_dir, notes_dir, index, report,
-        slice_failures=slice_failures,
-        topics_mtime=max(topics_times) if topics_times else None,
-    )
     return report

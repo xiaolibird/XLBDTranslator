@@ -364,10 +364,11 @@ def test_multi_block_caption_is_kept_whole_and_version_bump_rerenders(tmp_path):
     PS.shots_for_paper(pdf, "k", [{"text": "Fig. 6"}], out)
     f = out / "k/fig6.jpg"
     (out / "k/.v").write_text("0")                                   # 假装是旧算法出的图
-    (out / "k/stale_wrong_crop.jpg").write_bytes(b"x")
+    (out / "k/fig7.jpg").write_bytes(b"x")
     m0 = f.stat().st_mtime_ns
     PS.shots_for_paper(pdf, "k", [{"text": "Fig. 6"}], out)
-    assert f.stat().st_mtime_ns > m0 and not (out / "k/stale_wrong_crop.jpg").exists()
+    assert f.stat().st_mtime_ns > m0
+    assert (out / "k/fig7.jpg").read_bytes() == b"x"
     assert (out / "k/.v").read_text() == PS.SHOT_VERSION
 
 
