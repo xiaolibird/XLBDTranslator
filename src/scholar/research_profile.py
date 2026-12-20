@@ -292,8 +292,14 @@ def _deep_merge_defaults(
     *,
     allow_new_keys: bool = False,
     path_prefix: str = "",
+    strict: bool = False,
 ) -> Dict[str, Any]:
     """yaml 里没写的键回落内嵌默认；处理受控默认配置与扩展可选字段。"""
+    def invalid(message):
+        if strict:
+            raise ValueError(message)
+        logger.warning(message)
+
     merged = copy.deepcopy(defaults)
     for k, v in loaded.items():
         full_path = "{}.{}".format(path_prefix, k) if path_prefix else k
@@ -317,44 +323,44 @@ def _deep_merge_defaults(
                     if isinstance(v, list):
                         filtered = [item for item in v if isinstance(item, str)]
                         if len(filtered) != len(v):
-                            logger.warning(
+                            invalid(
                                 "research_profile.yaml 新增键 {} 列表含 {} 个非字符串元素，"
                                 "已过滤".format(full_path, len(v) - len(filtered)))
                         merged[k] = filtered
                     else:
-                        logger.warning(
+                        invalid(
                             "research_profile.yaml 新增键 {} 类型应为 list，实际 {}，"
                             "已忽略、不会生效".format(full_path, type(v).__name__))
                 elif isinstance(sample, str):
                     if isinstance(v, str):
                         merged[k] = v
                     else:
-                        logger.warning(
+                        invalid(
                             "research_profile.yaml 新增键 {} 类型应为 str，实际 {}，"
                             "已忽略、不会生效".format(full_path, type(v).__name__))
                 else:
-                    logger.warning(
+                    invalid(
                         "research_profile.yaml 新增键 {} 无法推断预期类型，已忽略、"
                         "不会生效".format(full_path))
                 continue
-            logger.warning(
+            invalid(
                 "research_profile.yaml 含未知键 {}（不在默认 profile 结构中，"
                 "可能是拼写错误，该键已忽略、不会生效）".format(full_path))
             continue
 
         default_v = defaults[k]
         if v is None:
-            logger.warning("research_profile.yaml 键 {} 为空，回落内嵌默认".format(full_path))
+            invalid("research_profile.yaml 键 {} 为空，回落内嵌默认".format(full_path))
             continue
         if isinstance(default_v, dict):
             if isinstance(v, dict):
                 merged[k] = _deep_merge_defaults(
                     v, default_v,
                     allow_new_keys=(k in _OPEN_ENDED_DICT_KEYS),
-                    path_prefix=full_path,
+                    path_prefix=full_path, strict=strict,
                 )
             else:
-                logger.warning(
+                invalid(
                     "research_profile.yaml 键 {} 类型应为 dict，实际 {}，回落内嵌默认".format(
                         full_path, type(v).__name__))
             continue
@@ -362,17 +368,17 @@ def _deep_merge_defaults(
             if isinstance(v, list):
                 filtered = [item for item in v if isinstance(item, str)]
                 if len(filtered) != len(v):
-                    logger.warning(
+                    invalid(
                         "research_profile.yaml 键 {} 列表含 {} 个非字符串元素，已过滤".format(
                             full_path, len(v) - len(filtered)))
                 merged[k] = filtered
             else:
-                logger.warning(
+                invalid(
                     "research_profile.yaml 键 {} 类型应为 list，实际 {}，回落内嵌默认".format(
                         full_path, type(v).__name__))
             continue
         if not isinstance(v, type(default_v)):
-            logger.warning(
+            invalid(
                 "research_profile.yaml 键 {} 类型应为 {}，实际 {}，回落内嵌默认".format(
                     full_path, type(default_v).__name__, type(v).__name__))
             continue
@@ -456,32 +462,41 @@ def _load_cached(path_str: str) -> Dict[str, Any]:
         return copy.deepcopy(_DEFAULT_PROFILE)
 
 
-def _read_yaml_dict(path: Path) -> Dict[str, Any]:
+def _read_yaml_dict(path: Path, *, strict: bool = False) -> Dict[str, Any]:
     if yaml is None:
         raise RuntimeError("pyyaml 未安装，无法加载 profile: {}".format(path))
     with path.open("r", encoding="utf-8") as f:
         loaded = yaml.safe_load(f)
-    if loaded is None:
+    if loaded is None and not strict:
         return {}
     if not isinstance(loaded, dict):
         raise ValueError("profile 顶层结构应为 YAML 映射（dict），实际 {}：{}".format(
             type(loaded).__name__, path))
+    if strict:
+        for key, expected in (("standalone", bool), ("extends", str),
+                              ("journal_screen", dict), ("pdf_ingest", dict)):
+            if key in loaded and not isinstance(loaded[key], expected):
+                raise ValueError("{} 中 {} 须为 {}".format(path, key, expected.__name__))
     return loaded
 
 
-def _resolve_named_profile(name: str, _visited: Tuple[str, ...] = ()) -> Dict[str, Any]:
+def _resolve_named_profile(name: str, _visited: Tuple[str, ...] = (), *, strict: bool = False) -> Dict[str, Any]:
     clean = _validate_profile_name(name)
     if clean in _visited:
         raise ValueError("profile 继承存在循环: {}".format(" -> ".join((*_visited, clean))))
     if clean == DEFAULT_PROFILE_NAME:
-        base = copy.deepcopy(_load_cached(str(PROFILE_FILE)))
+        if strict:
+            raw = _read_yaml_dict(PROFILE_FILE, strict=True)
+            base = _deep_merge_defaults(raw, _DEFAULT_PROFILE, strict=True)
+        else:
+            base = copy.deepcopy(_load_cached(str(PROFILE_FILE)))
         base.setdefault("name", DEFAULT_PROFILE_NAME)
         return base
 
     path = PROFILES_DIR / "{}.yaml".format(clean)
     if not path.exists():
         raise FileNotFoundError("找不到命名 profile 文件: {}".format(path))
-    override = _read_yaml_dict(path)
+    override = _read_yaml_dict(path, strict=strict)
 
     if override.get("standalone") is True:
         merged = _deep_merge(_standalone_skeleton(), _strip_nones(override))
@@ -490,7 +505,7 @@ def _resolve_named_profile(name: str, _visited: Tuple[str, ...] = ()) -> Dict[st
         return merged
 
     parent_name = str(override.get("extends") or DEFAULT_PROFILE_NAME).strip() or DEFAULT_PROFILE_NAME
-    base = _resolve_named_profile(parent_name, _visited=(*_visited, clean))
+    base = _resolve_named_profile(parent_name, _visited=(*_visited, clean), strict=strict)
     # 确保非 standalone 继承时即使 parent 为 default 也可安全继承扩展默认
     merged = _deep_merge(base, override)
     merged["standalone"] = bool(override.get("standalone", base.get("standalone", False)))
@@ -540,7 +555,7 @@ def list_profiles() -> List[Dict[str, Any]]:
             pname = p.stem
             try:
                 raw = _read_yaml_dict(p)
-                standalone = bool(raw.get("standalone", False))
+                standalone = bool(get_profile(name=pname).get("standalone"))
                 desc = str(raw.get("description") or "").strip()
                 err = ""
             except Exception as e:
@@ -563,10 +578,9 @@ def validate_profile(profile_or_name: Union[str, Dict[str, Any], None] = None) -
     try:
         if isinstance(profile_or_name, dict):
             prof = profile_or_name
-        elif isinstance(profile_or_name, str) and profile_or_name.strip():
-            prof = get_profile(name=profile_or_name.strip())
         else:
-            prof = get_profile()
+            name = (profile_or_name or "").strip() or get_active_profile_name()
+            prof = _resolve_named_profile(name, strict=True)
     except Exception as e:
         return ["无法加载 profile: {}".format(e)]
 
@@ -622,8 +636,7 @@ def validate_profile(profile_or_name: Union[str, Dict[str, Any], None] = None) -
 def set_active_profile(name: str) -> Path:
     """校验并切换 `config/active_profile`。"""
     clean = _validate_profile_name(name)
-    prof = get_profile(name=clean)
-    errs = validate_profile(prof)
+    errs = validate_profile(clean)
     if errs:
         raise ValueError("profile {!r} 校验失败: {}".format(clean, "; ".join(errs)))
     ACTIVE_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)

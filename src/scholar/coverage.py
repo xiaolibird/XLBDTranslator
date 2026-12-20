@@ -2,7 +2,7 @@
 """证据充分性 + 覆盖范围说明（WO-4 / WO-4b 标定，WO-5 接线与渲染）。
 
 设计见 docs/decisions/trust_hardening_design_2026-10-13.md 第 6 节。本模块除
-`load_certification`（读一个小 JSON）与 `qa_dynamic_verdict`（读向量库矩阵）外都是
+`coverage_stats`（读筛选评测记录）与 `qa_dynamic_verdict`（读向量库矩阵）外都是
 **纯函数**（不联网、不调 LLM）。WO-5 在文件末尾追加了「页面接线」一节：判定结果
 `Sufficiency`、覆盖说明块、存根页小节、单一来源徽标与 frontmatter 条目——topics.py 与
 qa.py 各只经这里取文案，**逻辑不在两边各写一份**。前面的纯函数分两块：
@@ -20,15 +20,11 @@ from dataclasses import dataclass, field
 from statistics import NormalDist
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .notes_index import RETRACTED_FLAG as _RETRACTED_FLAG, is_missing_citekey, iter_keepers
 from .thresholds import (
     EVIDENCE_DYNAMIC_EXPECTED_CHANCE, EVIDENCE_DYNAMIC_FLOOR, EVIDENCE_SUFFICIENCY_MIN_SIM,
     QA_ANSWER_MIN_SOURCES, QA_MIN_INDEPENDENT_SOURCES, TOPIC_MIN_INDEPENDENT_SOURCES,
 )
-
-# 撤稿标记，与 notes_index.RETRACTED_FLAG 同值；这里不 import 它，避免纯函数模块
-# 拖进索引构建的整条依赖链（接线由测试断言保证不漂移）。
-_RETRACTED_FLAG = "RETRACTED"
-
 
 # ---------------------------------------------------------------------------
 # 独立来源计数
@@ -49,6 +45,8 @@ def keeper_map(index: Mapping[str, Any]) -> Dict[str, Optional[str]]:
       以 keeper 的撤稿状态为准，重复条目随 keeper。
     """
     papers = [p for p in (index.get("papers") or []) if isinstance(p, dict) and p.get("citekey")]
+    out: Dict[str, Optional[str]] = {p["citekey"]: None for p in papers if is_missing_citekey(p)}
+    papers = [p for p in papers if not is_missing_citekey(p)]
     by_slot: Dict[str, dict] = {}
     for p in papers:
         if not p.get("duplicate_of") and p.get("dedup_key"):
@@ -57,7 +55,6 @@ def keeper_map(index: Mapping[str, Any]) -> Dict[str, Optional[str]]:
     def _retracted(p: dict) -> bool:
         return _RETRACTED_FLAG in (p.get("flags") or [])
 
-    out: Dict[str, Optional[str]] = {}
     # 先放重复条目，再放 keeper：同 citekey 时 keeper 覆盖
     for p in papers:
         dup = p.get("duplicate_of")
@@ -78,7 +75,7 @@ def _source_of(citekey: str, keeper_of: Mapping[str, Optional[str]]) -> Optional
     """citekey -> 独立来源标识；撤稿返回 None（不计）。不在索引里的 citekey 按自身计。"""
     if citekey in keeper_of:
         return keeper_of[citekey]
-    return citekey
+    return None if not citekey or is_missing_citekey({"citekey": citekey}) else citekey
 
 
 def count_independent(evidences: Iterable[Any], keeper_of: Mapping[str, Optional[str]],
@@ -423,8 +420,10 @@ class CoverageStats:
     month_range: Tuple[str, str]
     series_counts: Dict[str, int]
     filter_fingerprint: Optional[str]
-    filter_certified: Optional[bool]        # None = 无认证记录可查
-    filter_certified_at: Optional[str]
+    filter_evaluated: Optional[bool]
+    book_count: int
+    whole_books: int
+    chapters: int
     index_generated_at: str
 
 
@@ -435,47 +434,32 @@ def _n_highlights(p: Mapping[str, Any]) -> int:
     return int(h) if isinstance(h, (int, float)) and not isinstance(h, bool) else 0
 
 
-def _is_keeper(p: Any) -> bool:
-    return isinstance(p, dict) and bool(p.get("citekey")) and not p.get("duplicate_of")
-
-
-def _is_retracted(p: Mapping[str, Any]) -> bool:
-    return _RETRACTED_FLAG in (p.get("flags") or [])
-
-
-def load_certification(path: Any, current_fingerprint: Optional[str]
-                       ) -> Tuple[Optional[bool], Optional[str]]:
-    """读筛选召回认证记录（WO-8 的 certification.json；此前它不存在）。
-    -> (是否有当前指纹的通过认证, 认证日期)。文件缺失/不可读/结构不对/指纹未知 -> (None, None)，
-    绝不抛异常——覆盖说明显示「尚未经召回认证」，不是报错。"""
-    if path is None or not current_fingerprint:
-        return None, None
-    try:
-        import json
-        from pathlib import Path
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        certs = data.get("certifications")
-        if not isinstance(certs, list):
-            return None, None
-        for c in certs:
-            if (isinstance(c, dict) and c.get("passed") is True
-                    and c.get("prompt_fingerprint") == current_fingerprint):
-                return True, str(c.get("certified_at") or "") or None
-        return False, None
-    except Exception:       # noqa: BLE001 — 文件缺失/损坏一律降级为「无记录」
-        return None, None
-
-
-def coverage_stats(index: Mapping[str, Any], *, certification_path: Any = None,
+def coverage_stats(index: Mapping[str, Any], *, filter_eval_dir=None,
                    current_filter_fingerprint: Optional[str] = None) -> CoverageStats:
-    keepers = [p for p in (index.get("papers") or []) if _is_keeper(p) and not _is_retracted(p)]
+    keepers = list(iter_keepers(index, include_retracted=False))
     pool = [p for p in keepers if _n_highlights(p) > 0]
     months = sorted(str(p.get("month"))[:7] for p in keepers if p.get("month"))
     series: Dict[str, int] = {}
+    books = set()
+    chapters = 0
     for p in keepers:
         k = str(p.get("series") or "auto")
+        if p.get("entry_type") in ("book", "chapter"):
+            k = "book"
         series[k] = series.get(k, 0) + 1
-    cert, cert_at = load_certification(certification_path, current_filter_fingerprint)
+        if k == "book":
+            chapter = p.get("entry_type") == "chapter" or p.get("chapter_number") is not None
+            chapters += chapter
+            parent = (p.get("isbn") or p.get("container_title")) if chapter else None
+            books.add(p.get("book_key") or parent or p["citekey"])
+    evaluated = None
+    if current_filter_fingerprint:
+        from .filter_eval import eval_dir, fingerprint_coverage
+        from .paths import repo_path
+        directory = filter_eval_dir or eval_dir(repo_path("output/scholar_notes"))
+        coverage = fingerprint_coverage(directory, current_filter_fingerprint)
+        if coverage["runs_dir_exists"]:
+            evaluated = coverage["has_record"]
     return CoverageStats(
         library_keepers=len(keepers),
         library_include=sum(1 for p in keepers if p.get("decision") == "INCLUDE"),
@@ -486,7 +470,8 @@ def coverage_stats(index: Mapping[str, Any], *, certification_path: Any = None,
         month_range=(months[0], months[-1]) if months else ("", ""),
         series_counts=series,
         filter_fingerprint=current_filter_fingerprint,
-        filter_certified=cert, filter_certified_at=cert_at,
+        filter_evaluated=evaluated,
+        book_count=len(books), whole_books=series.get("book", 0) - chapters, chapters=chapters,
         index_generated_at=str(index.get("generated_at") or ""))
 
 
@@ -502,14 +487,13 @@ class CoverageContext:
     audit_model: Optional[str] = None
 
 
-def build_context(index: Mapping[str, Any], *, certification_path: Any = None,
+def build_context(index: Mapping[str, Any], *, certification_path: Any = None, filter_eval_dir=None,
                   current_filter_fingerprint: Optional[str] = None) -> CoverageContext:
     km = keeper_map(index)
     abstract_only = frozenset(
-        p["citekey"] for p in (index.get("papers") or [])
-        if _is_keeper(p) and not p.get("has_full_text_reading"))
+        p["citekey"] for p in iter_keepers(index, include_retracted=False) if not p.get("has_full_text_reading"))
     return CoverageContext(
-        stats=coverage_stats(index, certification_path=certification_path,
+        stats=coverage_stats(index, filter_eval_dir=filter_eval_dir,
                              current_filter_fingerprint=current_filter_fingerprint),
         keeper_of=km, abstract_only=abstract_only)
 
@@ -579,13 +563,14 @@ def render_coverage_block(ctx: CoverageContext, profile: PageEvidenceProfile, *,
     `kind` 只影响强制生成那一句里的页面称呼。"""
     st = ctx.stats
     sc = st.series_counts
-    n_auto, n_manual, n_book = sc.get("auto", 0), sc.get("manual", 0), sc.get("book", 0)
+    n_auto, n_manual = sc.get("auto", 0), sc.get("manual", 0)
     lo, hi = st.month_range
     L = ["> {}（截至 {}）".format(COVERAGE_HEADER, st.index_generated_at or "未知"),
-         "> - 本库是按研究画像筛选的方法学札记库（{} 篇：INCLUDE {} / MAYBE {}；"
-         "来源：Google Scholar 提醒与 arXiv/PubMed 抓取 {} 篇、手动精读 {} 篇、书籍 {} 本{}）。"
+         "> - 本库是按研究画像筛选的方法学札记库（{} 条记录：INCLUDE {} / MAYBE {}；"
+         "来源：Google Scholar 提醒与 arXiv/PubMed 抓取 {} 篇、手动精读 {} 篇、书籍 {} 本（整本 {} 条、章节 {} 条）{}）。"
          "画像之外的主题**系统性缺席**。".format(
-             st.library_keepers, st.library_include, st.library_maybe, n_auto, n_manual, n_book,
+             st.library_keepers, st.library_include, st.library_maybe, n_auto, n_manual,
+             st.book_count, st.whole_books, st.chapters,
              "；月份 {} ~ {}".format(lo, hi) if lo else ""),
          "> - 只能从有句级精读的 {} 篇里取证；另有 {} 篇库内文献只有题录或摘要，不会出现在证据表里。"
          "库内共 {} 篇没有读到全文（付费墙、抓取失败或仅题录；索引里没有区分付费墙的字段，故不单列）。".format(
@@ -594,13 +579,9 @@ def render_coverage_block(ctx: CoverageContext, profile: PageEvidenceProfile, *,
              profile.n_independent, profile.abstract_level_papers),
          "> - **库里没有 ≠ 文献里没有**。要确认「领域里有没有人做过」，请用 `scholar-search` 外部检索；"
          "追引用链须 Semantic Scholar 与 OpenAlex 双路（OpenAlex 单路实测会漏约三分之一）。"]
-    if st.filter_certified is True:
-        L.append("> - 筛选配置 {}：已通过召回认证{}。".format(
-            st.filter_fingerprint or "", "（{}）".format(st.filter_certified_at)
-            if st.filter_certified_at else ""))
-    else:
-        L.append("> - 筛选配置{}：尚未经召回认证，被筛掉的论文是否漏判未经人工金标准核对。".format(
-            " " + st.filter_fingerprint if st.filter_fingerprint else ""))
+    if st.filter_fingerprint:
+        state = {None: "无可用评测目录", False: "未找到完整评测记录", True: "已有完整评测记录"}
+        L.append("> - 筛选配置 {} {}。".format(st.filter_fingerprint, state[st.filter_evaluated]))
     if ctx.status == EVIDENCE_STATUS_FORCED:
         L.append("> - 本页在证据不足时被强制生成（`--force-synthesize`）："
                  "结论所依据的独立来源少于闸门要求，请当作线索而非定论。")
@@ -651,7 +632,7 @@ def frontmatter_items(ctx: CoverageContext, profile: PageEvidenceProfile, *,
         "abstract_level_papers": profile.abstract_level_papers,
         "single_source_claims": profile.single_source_claims,
         "evidence_status": ctx.status,
-        "filter_certified": ctx.stats.filter_certified,
+        "filter_evaluated": ctx.stats.filter_evaluated,
         "synth_provider": ctx.synth.get("synth_provider"),
         "synth_model": ctx.synth.get("synth_model"),
         "synth_model_verified": bool(ctx.synth.get("synth_model_verified", False)),

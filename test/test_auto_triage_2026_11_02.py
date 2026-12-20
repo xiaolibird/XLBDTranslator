@@ -122,13 +122,14 @@ def test_apply_marks_agent_source_and_keeps_undecided_pending(tmp_path):
         return _verdict_json({"p1": "keep", "p2": "drop"})
     tr = AT.triage_items(C.pending_items(nd), None, call=call, batch_size=1)
     assert [i["paper_id"] for _, i, _ in tr.undecided] == ["p3"]
-    n = AT.apply(nd, tr, now=NOW)
+    committed = AT.apply(nd, tr, now=NOW)
     q = C.load_queue(qp)
     st = {i["paper_id"]: i["state"] for i in q["items"]}
     assert st == {"p1": "keep", "p2": "drop", "p3": "pending"}      # 失败的不丢弃，保持待确认
     assert all(i["decision_source"] == "auto_agent" for i in q["items"] if i["state"] != "pending")
     labels = [json.loads(line) for line in C.labels_path(nd).read_text(encoding="utf-8").splitlines()]
-    assert n == len(labels) == 2 and {row["user_decision_source"] for row in labels} == {"auto_agent"}
+    assert committed == {row["dedup_key"] for row in labels}
+    assert len(labels) == 2 and {row["user_decision_source"] for row in labels} == {"auto_agent"}
 
 
 def test_machine_labels_excluded_from_eval_and_drift(tmp_path):

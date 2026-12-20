@@ -35,7 +35,7 @@ from src.utils.logger import get_logger                       # noqa: E402
 logger = get_logger("profile_drift")
 
 
-def default_embed_fn(config: str):
+def default_embed_client(config: str):
     """本地 Ollama bge-m3 嵌入；构造失败返回 None（调用方降级为不做语义聚类）。"""
     try:
         from src.scholar.embeddings import EmbeddingClient, resolve_embedding_base_url
@@ -45,7 +45,7 @@ def default_embed_fn(config: str):
     except Exception as e:
         logger.warning("embedding 客户端不可用，跳过语义聚类：{}".format(e))
         return None
-    return lambda texts: client.embed(list(texts))
+    return client
 
 
 def main(argv=None, *, embed_fn=None, notify=None, now=None) -> int:
@@ -75,13 +75,18 @@ def main(argv=None, *, embed_fn=None, notify=None, now=None) -> int:
     now = now or datetime.now()
     notes = repo_path(args.notes_dir)
     weeks = args.weeks or TH.DRIFT_LOOKBACK_WEEKS
-    labels = C.load_stream_labels(notes)
+    labels = C.load_stream_labels(notes, as_of=now)
     if not labels:
         print("没有入库确认标签（{}），无从判断漂移。".format(C.labels_path(notes)))
         return 0
-    if embed_fn is None and not args.no_semantic:
-        embed_fn = default_embed_fn(args.config)
-    a = PD.analyze(labels, now=now, lookback_weeks=weeks, embed_fn=None if args.no_semantic else embed_fn)
+    client = default_embed_client(args.config) if embed_fn is None and not args.no_semantic else None
+    try:
+        if client is not None:
+            embed_fn = client.embed
+        a = PD.analyze(labels, now=now, lookback_weeks=weeks, embed_fn=None if args.no_semantic else embed_fn)
+    finally:
+        if client is not None:
+            client.close()
     print("窗口 {} → {}：标签 {} 条｜补勾 {}｜取消 {}｜成簇 {} 个｜语义聚类 {}".format(
         a.window_start.date(), a.window_end.date(), a.n_labels, a.n_added, a.n_removed,
         len(a.clusters), a.semantic_status))

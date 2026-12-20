@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import confirm as C
 from ..utils.logger import get_logger
@@ -281,7 +281,7 @@ def triage_items(rows: Sequence[Tuple[Path, Dict[str, Any]]], llm, *, model: Opt
     return tr
 
 
-def apply(notes_dir, tr: Triage, *, now: Optional[datetime] = None) -> int:
+def apply(notes_dir, tr: Triage, *, now: Optional[datetime] = None) -> Set[str]:
     """落盘决策：keep/drop 经 record_decisions（先标签后状态），来源统一标 auto_agent。未判的不动。"""
     dec, sources = [], {}
     for qp, it, _ in tr.keep:

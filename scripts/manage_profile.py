@@ -99,8 +99,10 @@ def cmd_create(args) -> int:
     if args.base:
         base_prof = copy.deepcopy(RP.get_profile(name=args.base))
         base_prof["name"] = clean
-        base_prof["standalone"] = bool(args.standalone)
-        if not args.standalone and args.base != RP.DEFAULT_PROFILE_NAME:
+        base_prof["standalone"] = args.standalone or bool(base_prof.get("standalone"))
+        if base_prof["standalone"]:
+            base_prof.pop("extends", None)
+        elif args.base != RP.DEFAULT_PROFILE_NAME:
             base_prof["extends"] = args.base
         if args.description:
             base_prof["description"] = args.description

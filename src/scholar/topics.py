@@ -1318,6 +1318,7 @@ def build_topic(spec: TopicSpec, *, store, embed_client, llm, index: dict,
                 model: Optional[str] = None, dry_run: bool = False,
                 force_synthesize: bool = False,
                 certification_path=None,
+                filter_eval_dir=None,
                 filter_fingerprint: Optional[str] = None) -> TopicResult:
     """一个 topic 的完整链路：冲突预检 → 召回 → 证据充分性闸门 → 合成 → 校验 → 合并 → 落盘。
 
@@ -1327,7 +1328,7 @@ def build_topic(spec: TopicSpec, *, store, embed_client, llm, index: dict,
     倒退保护：已有的非存根页以前达标（n_independent_sources，旧页退而用 n_papers）、
     这次却不足，多半是向量库/阈值故障而不是真实状态，不覆盖、返回 failed。
     `force_synthesize` 跳过闸门照常合成并标 evidence_status="forced"。
-    `certification_path`/`filter_fingerprint` 只用于覆盖说明里的「筛选配置是否通过召回认证」。
+    `filter_eval_dir`/`filter_fingerprint` 只用于覆盖说明里的筛选配置评测状态。
     """
     path = topics_dir / "{}.md".format(spec.slug)
     # 冲突**预检**（与 merge_topic_page 的三条判据逐字对齐）：哨兵缺失/批注区缺失/
@@ -1351,6 +1352,7 @@ def build_topic(spec: TopicSpec, *, store, embed_client, llm, index: dict,
     n_papers = len({e.citekey for e in evidences})
 
     ctx = cov.build_context(index, certification_path=certification_path,
+                            filter_eval_dir=filter_eval_dir,
                             current_filter_fingerprint=filter_fingerprint)
     suff = cov.fixed_sufficiency(evidences, ctx.keeper_of)
     ctx.sufficiency = suff

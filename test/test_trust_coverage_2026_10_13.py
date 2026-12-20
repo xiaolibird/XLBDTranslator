@@ -79,33 +79,33 @@ def test_coverage_stats_counts_are_live_from_index():
     assert st.no_fulltext_papers == 2                                      # a3、a4
     assert st.series_counts == {"auto": 4, "manual": 1, "book": 1}
     assert st.month_range == ("2024-01", "2026-09")
-    assert st.filter_certified is None            # 无认证文件 -> 无记录，不报错
+    assert st.filter_evaluated is None            # 无指纹 -> 不读取评测记录
 
 
-def test_certification_missing_or_garbled_does_not_raise(tmp_path):
-    assert C.load_certification(tmp_path / "nope.json", "filter-v3@x") == (None, None)
-    bad = tmp_path / "c.json"
-    bad.write_text("{not json", encoding="utf-8")
-    assert C.load_certification(bad, "filter-v3@x") == (None, None)
-    ok = tmp_path / "ok.json"
-    ok.write_text(json.dumps({"certifications": [
-        {"prompt_fingerprint": "filter-v3@x", "passed": True, "certified_at": "2026-10-20"}]}),
-        encoding="utf-8")
-    assert C.load_certification(ok, "filter-v3@x") == (True, "2026-10-20")
-    assert C.load_certification(ok, "filter-v3@other") == (False, None)
-
-
-def test_certification_text_in_coverage_block(tmp_path):
+def test_filter_evaluated_text_in_coverage_block(tmp_path):
     prof = C.PageEvidenceProfile(3, 3, 0, 0)
-    txt = "\n".join(C.render_coverage_block(_ctx(), prof, kind="topic"))
-    assert "尚未经召回认证" in txt            # certification.json 不存在也只是这句话
-    ok = tmp_path / "ok.json"
-    ok.write_text(json.dumps({"certifications": [
-        {"prompt_fingerprint": "filter-v3@x", "passed": True, "certified_at": "2026-10-20"}]}),
-        encoding="utf-8")
-    ctx = _ctx(certification_path=ok, current_filter_fingerprint="filter-v3@x")
-    txt = "\n".join(C.render_coverage_block(ctx, prof, kind="topic"))
-    assert "已通过召回认证（2026-10-20）" in txt
+    ctx_no_dir = _ctx(filter_eval_dir=tmp_path, current_filter_fingerprint="filter-v3@x")
+    assert ctx_no_dir.stats.filter_evaluated is None
+    txt = "\n".join(C.render_coverage_block(ctx_no_dir, prof, kind="topic"))
+    assert "筛选配置 filter-v3@x 无可用评测目录" in txt
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "run_ok.json").write_text(json.dumps({
+        "run_id": "run_ok",
+        "status": "complete",
+        "config": {"prompt_fingerprint": "filter-v3@x", "smoke": False},
+    }), encoding="utf-8")
+
+    ctx_hit = _ctx(filter_eval_dir=tmp_path, current_filter_fingerprint="filter-v3@x")
+    assert ctx_hit.stats.filter_evaluated is True
+    txt_hit = "\n".join(C.render_coverage_block(ctx_hit, prof, kind="topic"))
+    assert "筛选配置 filter-v3@x 已有完整评测记录" in txt_hit
+
+    ctx_miss = _ctx(filter_eval_dir=tmp_path, current_filter_fingerprint="filter-v3@other")
+    assert ctx_miss.stats.filter_evaluated is False
+    txt_miss = "\n".join(C.render_coverage_block(ctx_miss, prof, kind="topic"))
+    assert "筛选配置 filter-v3@other 未找到完整评测记录" in txt_miss
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +148,9 @@ def _qa_dict(refs_per_claim):
             "caveats": [], "gaps": ["某缺口"], "inline_refs": []}
 
 
-def test_mirror_coverage_block_identical_in_topic_and_qa_and_badges():
+def test_mirror_coverage_block_identical_in_topic_and_qa_and_badges(tmp_path):
     evs = [_ev("E1", "a1"), _ev("E2", "a2"), _ev("E3", "a3")]
-    ctx = _ctx()
+    ctx = _ctx(filter_eval_dir=tmp_path, current_filter_fingerprint="filter-v3@x")
     refs = [["E1"], ["E1", "E2"]]          # 第一条单一来源，第二条两个来源
     spec = T.TopicSpec(slug="t", title="标题", question="问题？", queries=["q"])
     tmd = T.render_generated_block(spec, _topic_synthesis(refs), evs, coverage=ctx)
@@ -162,7 +162,7 @@ def test_mirror_coverage_block_identical_in_topic_and_qa_and_badges():
     assert "有句级精读的 5 篇" in blk and "只有题录或摘要" in blk
     assert "独立来源" in blk and "只基于摘要" in blk
     assert "库里没有 ≠ 文献里没有" in blk
-    assert "召回认证" in blk
+    assert "筛选配置 filter-v3@x" in blk
     # 单一来源徽标：两侧都只落在“只有一个独立来源”的那条论断上，位置同为行末
     for md in (tmd, qmd):
         badge_lines = [ln for ln in md.split("\n") if C.SINGLE_SOURCE_BADGE in ln]

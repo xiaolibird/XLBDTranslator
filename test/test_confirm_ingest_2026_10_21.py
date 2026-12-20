@@ -371,8 +371,8 @@ def test_record_decisions_is_idempotent_and_validates(env):
     make_digest(env.dig, n_inc=1, n_maybe=0, n_low=0, n_high=0)
     C.sync_queue(env.notes, env.dig, now=NOW)
     qp, it = C.pending_items(env.notes)[0]
-    assert C.record_decisions(env.notes, [(qp, it["dedup_key"], "keep")], now=NOW) == 1
-    assert C.record_decisions(env.notes, [(qp, it["dedup_key"], "drop")], now=NOW) == 0     # 已定，不改
+    assert C.record_decisions(env.notes, [(qp, it["dedup_key"], "keep")], now=NOW) == {it["dedup_key"]}
+    assert C.record_decisions(env.notes, [(qp, it["dedup_key"], "drop")], now=NOW) == set()     # 已定，不改
     with pytest.raises(ValueError):
         C.record_decisions(env.notes, [(qp, it["dedup_key"], "maybe")])
     assert len(C.load_stream_labels(env.notes)) == 1

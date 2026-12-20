@@ -38,7 +38,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from . import thresholds as TH
 from ._citekey_utils import dedup_key_fields
@@ -52,6 +52,7 @@ STATE_FILE = "_state.json"
 LABELS_FILE = "stream_labels.jsonl"
 SUMMARY_FILE = "summary_{}.md"
 LOCK_FILE = ".confirm.lock"
+INGEST_LOCK_FILE = ".weekly_ingest.lock"
 
 CATEGORIES = ("include", "maybe", "lowconf_exclude", "audit")
 CATEGORY_LABEL = {"include": "纳入", "maybe": "待定", "lowconf_exclude": "低置信排除", "audit": "抽查排除"}
@@ -96,6 +97,22 @@ def _queue_lock(notes_dir):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def acquire_ingest_lock(notes_dir: Path):
+    """写盘入口的单实例锁（周一 launchd 周入库与 confirm_ingest 触发的入库可能撞车）。
+
+    非阻塞：拿不到返回 None。返回的文件对象须在整个写盘期间保持打开；锁文件常驻不删。
+    """
+    d = pending_dir(notes_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    fh = open(d / INGEST_LOCK_FILE, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
 def _dump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=True)
 
@@ -103,7 +120,14 @@ def _dump(obj) -> str:
 # ---------------------------------------------------------------- 队列读写
 
 def load_queue(path) -> Dict[str, Any]:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    q = json.loads(Path(path).read_text(encoding="utf-8"))
+    if (not isinstance(q, dict) or not q.get("run_date") or not isinstance(q.get("items"), list)
+            or not isinstance(q.get("runs", {}), dict)
+            or any(not isinstance(it, dict) or not it.get("dedup_key")
+                   or it.get("state") not in ("pending", "keep", "drop")
+                   or (it["state"] == "pending" and not it.get("category")) for it in q["items"])):
+        raise ValueError("队列结构异常")
+    return q
 
 
 def list_queues(notes_dir) -> List[Tuple[Path, Dict[str, Any]]]:
@@ -216,7 +240,7 @@ def items_for_run(run_id: str, digest_json: Path, sidecar: Optional[Path],
             n_skipped += 1
             continue
         taken.add(k)
-        items.append(_item(run_id, "digest", "maybe", pid, meta, fd, s.get("original_abstract"), k, 1.0, 0))
+        items.append(_item(run_id, "undecided", "maybe", pid, meta, fd, s.get("original_abstract"), k, 1.0, 0))
 
     low, high = [], []
     if sidecar and Path(sidecar).exists():
@@ -283,21 +307,26 @@ def sync_queue(notes_dir, digest_dir, since: Optional[date] = None, until: Optio
             run_id = path.stem
             if run_id in registered_runs:
                 continue
-            if not (digest_dir / "{}_stats.json".format(run_id)).exists():
+            stats = digest_dir / "{}_stats.json".format(run_id)
+            if not stats.exists():
                 logger.info("  跳过 {}：stats.json 尚未生成（run 未完成？）".format(run_id))
                 continue
             sidecar = digest_dir / "_archive" / "excluded" / "{}_excluded.json".format(run_id)
             try:
+                if json.loads(stats.read_text(encoding="utf-8")).get("run_kind") == "date_range":
+                    continue
+                qp = queue_path(notes_dir, d.isoformat())
+                if qp not in queues and qp.exists():
+                    raise ValueError("队列 {} 无法读取，保留原文件".format(qp.name))
                 items, sampling = items_for_run(run_id, path, sidecar, skip)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
                 logger.warning("  ⚠️ 读取 {} 失败，跳过本 run：{}".format(run_id, e))
                 rep.runs_failed.append(run_id)
                 continue
             skip |= {i["dedup_key"] for i in items}
-            qp = queue_path(notes_dir, d.isoformat())
             q = queues.get(qp) or {"schema": SCHEMA, "run_date": d.isoformat(),
                                    "created_at": now.isoformat(timespec="seconds"), "runs": {}, "items": []}
-            q["runs"][run_id] = sampling
+            q.setdefault("runs", {})[run_id] = sampling
             q["items"].extend(items)
             _atomic_write(qp, _dump(q))
             queues[qp] = q
@@ -344,16 +373,43 @@ def label_row(item: Dict[str, Any], decision: str, run_date: str, now: datetime,
     }
 
 
+def _commit_queues(notes_dir, updates, lines):
+    """持队列锁提交标签和队列。全部队列准备好才追加，写入失败时恢复原文件。"""
+    lp = labels_path(notes_dir)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    staged, originals, replaced = {}, {}, []
+    try:
+        for qp, q in updates.items():
+            originals[qp] = qp.read_bytes()
+            tmp = qp.with_suffix(".json.new")
+            staged[qp] = tmp
+            tmp.write_text(_dump(q), encoding="utf-8")
+        with lp.open("ab", buffering=0) as f:
+            offset = f.tell()
+            try:
+                for row in lines:
+                    data = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+                    if f.write(data) != len(data):
+                        raise OSError("确认标签未完整写入")
+                for qp, tmp in staged.items():
+                    tmp.replace(qp)
+                    replaced.append(qp)
+            except BaseException:
+                f.truncate(offset)
+                for qp in reversed(replaced):
+                    _atomic_write(qp, originals[qp].decode("utf-8"))
+                raise
+    finally:
+        for tmp in staged.values():
+            tmp.unlink(missing_ok=True)
+
+
 def record_decisions(notes_dir, decisions: Sequence[Tuple[Path, str, str]], *,
                      now: Optional[datetime] = None, sources: Optional[Dict[str, str]] = None,
-                     times: Optional[Dict[str, datetime]] = None) -> int:
-    """落盘一批确认：[(队列路径, dedup_key, 'keep'|'drop')]。
+                     times: Optional[Dict[str, datetime]] = None) -> Set[str]:
+    """提交仍在等待确认的条目，返回本次实际落盘的 dedup_key 集合。
 
-    顺序：先追加 stream_labels（重复行可容忍，读取时按 dedup_key 取最晚），再改队列状态。
-    反过来的话，崩在两步之间会永久丢一条标签；这个顺序最坏只多一行重复。
-    只处理仍是 pending 的条目（重复调用幂等）。返回实际落盘条数。
-    sources：dedup_key → user/default_accepted（缺省 user）；times：dedup_key → 该条所在页的确认时刻
-    （缺省 now）。now 同时作为 committed_at。
+    times 记录各页确认时刻，now 为整批提交时刻。
     """
     now = now or datetime.now()
     sources, times = sources or {}, times or {}
@@ -363,99 +419,121 @@ def record_decisions(notes_dir, decisions: Sequence[Tuple[Path, str, str]], *,
             raise ValueError("user_decision 只能是 keep/drop：{!r}".format(dec))
         by_q.setdefault(Path(qp), {})[k] = dec
     with _queue_lock(notes_dir):
-        lines, updates = [], []
+        lines, updates = [], {}
         for qp, kd in by_q.items():
             q = load_queue(qp)
             for it in q["items"]:
                 if it["dedup_key"] in kd and it.get("state") == "pending":
                     k = it["dedup_key"]
-                    lines.append(label_row(it, kd[k], q.get("run_date", ""), times.get(k, now),
-                                           source=sources.get(k, SOURCE_USER), committed_at=now))
-                    updates.append((q, it, kd[k], qp))
-        if not lines:
-            return 0
-        lp = labels_path(notes_dir)
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        with open(lp, "a", encoding="utf-8") as f:
-            for r in lines:
-                f.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
-        touched: Dict[Path, Dict[str, Any]] = {}
-        for q, it, dec, qp in updates:
-            it["state"] = dec
-            it["confirmed_at"] = times.get(it["dedup_key"], now).isoformat(timespec="seconds")
-            it["decision_source"] = sources.get(it["dedup_key"], SOURCE_USER)
-            touched[qp] = q
-        for qp, q in touched.items():
-            _atomic_write(qp, _dump(q))
-        return len(lines)
+                    row = label_row(it, kd[k], q["run_date"], times.get(k, now),
+                                    source=sources.get(k, SOURCE_USER), committed_at=now)
+                    lines.append(row)
+                    it["state"] = kd[k]
+                    it["confirmed_at"] = row["confirmed_at"]
+                    it["decision_source"] = row["user_decision_source"]
+                    updates[qp] = q
+        if lines:
+            _commit_queues(notes_dir, updates, lines)
+        return {r["dedup_key"] for r in lines}
 
 
-def load_stream_labels(notes_dir, *, since: Optional[datetime] = None,
-                       until: Optional[datetime] = None, include_retracted: bool = False) -> List[Dict[str, Any]]:
-    """读 stream_labels.jsonl：坏行跳过；同一 dedup_key 取 confirmed_at 最晚的一行（同刻取后写的）；
-    最晚一行是撤销行（--reopen）则该键整体失效，除非 include_retracted；可按确认时间过滤。
-
-    default_accepted 行在此**保留**（lint/审计要看）；评测与漂移各自按开关排除。"""
+def load_stream_labels(notes_dir, *, since: Optional[datetime] = None, until: Optional[datetime] = None,
+                       as_of: Optional[Union[str, datetime]] = None,
+                       include_retracted: bool = False) -> List[Dict[str, Any]]:
+    """先按 as_of 截取事件，再取每个键的最新状态，最后按确认时间过滤窗口。"""
     p = labels_path(notes_dir)
     if not p.exists():
         return []
-    by_key: Dict[str, Dict[str, Any]] = {}
+    if isinstance(as_of, str):
+        cutoff = datetime.fromisoformat(as_of)
+        if len(as_of) == 10:
+            cutoff = datetime.combine(cutoff.date(), datetime.max.time())
+    else:
+        cutoff = as_of
+    upper = cutoff.timestamp() if cutoff else None
+    by_key = {}
     for ln in p.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
             continue
         try:
             r = json.loads(ln)
-            r["dedup_key"], r["confirmed_at"]
+            key = r["dedup_key"]
+            t = datetime.fromisoformat(r["confirmed_at"]).timestamp()
         except (ValueError, KeyError, TypeError):
             continue
-        o = by_key.get(r["dedup_key"])
-        if o is None or r["confirmed_at"] >= o["confirmed_at"]:
-            by_key[r["dedup_key"]] = r
+        if upper is not None and t > upper:
+            continue
+        if key not in by_key or t >= by_key[key][0]:
+            by_key[key] = (t, r)
     out = []
-    for r in by_key.values():
+    for t, r in sorted(by_key.values(), key=lambda pair: (pair[0], pair[1]["dedup_key"])):
         if r.get("user_decision") == DECISION_RETRACTED and not include_retracted:
             continue
-        try:
-            t = datetime.fromisoformat(r["confirmed_at"])
-        except ValueError:
-            continue
-        if (since and t < since) or (until and t > until):
+        if (since and t < since.timestamp()) or (until and t > until.timestamp()):
             continue
         out.append(r)
-    return sorted(out, key=lambda r: (r["confirmed_at"], r["dedup_key"]))
+    return out
+
+
+def identity_keys(item):
+    """索引和队列的可比身份，保留原键及增强元数据后仍可匹配的完整标题。"""
+    keys = {item["dedup_key"]} if item.get("dedup_key") else set()
+    for field in ("doi", "arxiv_id", "title"):
+        if item.get(field):
+            key = key_of({field: item[field]}, "")
+            if key != "id:unknown":
+                keys.add(key)
+    return keys
+
+
+def library_keys(notes_dir):
+    from .notes_index import INDEX_JSON, load_index_file
+    path = Path(notes_dir) / INDEX_JSON
+    if not path.exists():
+        return set()
+    index, error = load_index_file(path)
+    if error:
+        raise RuntimeError(error)
+    return {key for entry in index["papers"] for key in identity_keys(entry)}
 
 
 def reopen_run(notes_dir, run_date: str, *, now: Optional[datetime] = None) -> Tuple[str, int]:
     """撤销某 run 日期的确认：未入库 → 队列已确认条目复位 pending，并追加撤销行；已入库 → 拒绝。
 
-    返回 (status, n)：status = ok / not_found / ingested（n = 受影响条数；ingested 时 n=已入库条数）。
-    顺序同 record_decisions：先追加撤销行，再改队列（崩在中间最坏是多一行撤销，队列仍是已确认，可重跑）。
+    返回 (status, n)，入库进行中或索引无法读取时保留原确认。
     """
     now = now or datetime.now()
     qp = queue_path(notes_dir, run_date)
     if not qp.exists():
         return "not_found", 0
-    with _queue_lock(notes_dir):
-        q = load_queue(qp)
-        n_ing = sum(1 for it in q["items"] if it.get("ingested_at"))
-        if n_ing:
-            return "ingested", n_ing
-        todo = [it for it in q["items"] if it.get("state") in ("keep", "drop")]
-        if not todo:
-            return "ok", 0
-        lp = labels_path(notes_dir)
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        with open(lp, "a", encoding="utf-8") as f:
+    lock = acquire_ingest_lock(notes_dir)
+    if lock is None:
+        return "busy", 0
+    with lock:
+        try:
+            seen = library_keys(notes_dir)
+        except RuntimeError as e:
+            logger.error(str(e))
+            return "index_error", 0
+        with _queue_lock(notes_dir):
+            q = load_queue(qp)
+            n_ing = sum(1 for it in q["items"] if it.get("ingested_at") or
+                        (it.get("state") == "keep" and identity_keys(it) & seen))
+            if n_ing:
+                return "ingested", n_ing
+            todo = [it for it in q["items"] if it.get("state") in ("keep", "drop")]
+            if not todo:
+                return "ok", 0
+            lines = []
             for it in todo:
                 row = label_row(it, DECISION_RETRACTED, run_date, now, source=SOURCE_USER)
                 row["override"] = False
                 row["retracted_decision"] = it["state"]
-                f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-        for it in todo:
-            it["state"], it["confirmed_at"] = "pending", None
-            it.pop("decision_source", None)
-            it.pop("ingest_attempts", None)
-        _atomic_write(qp, _dump(q))
+                lines.append(row)
+                it["state"], it["confirmed_at"] = "pending", None
+                it.pop("decision_source", None)
+                it.pop("ingest_attempts", None)
+            _commit_queues(notes_dir, {qp: q}, lines)
     return "ok", len(todo)
 
 
@@ -519,16 +597,19 @@ def _load_draft(notes_dir) -> Dict[str, bool]:
         return {}
 
 
-def _save_draft(notes_dir, sel: Dict[str, bool], now: datetime) -> None:
-    _atomic_write(pending_dir(notes_dir) / DRAFT_FILE,
-                  _dump({"saved_at": now.isoformat(timespec="seconds"), "selection": sel}))
-
-
-def _clear_draft(notes_dir) -> None:
-    try:
-        (pending_dir(notes_dir) / DRAFT_FILE).unlink()
-    except OSError:
-        pass
+def _save_draft(notes_dir, sel: Dict[str, bool], now: datetime, *, clear: bool = False) -> None:
+    with _queue_lock(notes_dir):
+        path = pending_dir(notes_dir) / DRAFT_FILE
+        draft = _load_draft(notes_dir)
+        if clear:
+            for key in sel:
+                draft.pop(key, None)
+        else:
+            draft.update(sel)
+        if draft:
+            _atomic_write(path, _dump({"saved_at": now.isoformat(timespec="seconds"), "selection": draft}))
+        else:
+            path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -639,7 +720,7 @@ def run_session(notes_dir, dialogs, *, now: Optional[datetime] = None,
             for lb, (_, it) in by_label.items():
                 sel[it["dedup_key"]] = lb in chosen
                 page_time[it["dedup_key"]] = t
-            _save_draft(notes_dir, sel, t)
+            _save_draft(notes_dir, {it["dedup_key"]: sel[it["dedup_key"]] for _, it in page}, t)
         st = selection_stats(rows, sel)
         a = dialogs.ask(commit_message(st), [BTN_BACK, BTN_COMMIT], BTN_BACK, title="Scholar 入库确认：提交前核对",
                         giving_up_s=ask_timeout_s, timeout_s=ask_timeout_s + 60)
@@ -651,21 +732,19 @@ def run_session(notes_dir, dialogs, *, now: Optional[datetime] = None,
 
     t_commit = clock()
     dec, sources = [], {}
-    keep_dates: Set[str] = set()
-    q_run_dates: Dict[Path, str] = {}
     for qp, it in rows:
         k = it["dedup_key"]
         dec.append((qp, k, "keep" if sel[k] else "drop"))
         changed = sel[k] != bool(it.get("default_checked"))
         sources[k] = SOURCE_USER if changed else SOURCE_DEFAULT
-        if sel[k]:
-            qp_path = Path(qp)
-            if qp_path not in q_run_dates:
-                q_run_dates[qp_path] = load_queue(qp_path).get("run_date", "")
-            keep_dates.add(q_run_dates[qp_path])
-    record_decisions(notes_dir, dec, now=t_commit, sources=sources, times=page_time)
-    _clear_draft(notes_dir)
-    st = selection_stats(rows, sel)
+    committed = record_decisions(notes_dir, dec, now=t_commit, sources=sources, times=page_time)
+    _save_draft(notes_dir, sel, t_commit, clear=True)
+    accepted = [(qp, it) for qp, it in rows if it["dedup_key"] in committed]
+    if len(accepted) < len(rows):
+        res.reason = "提交冲突，{} 条已由其他会话处理".format(len(rows) - len(accepted))
+    keep_paths = {qp for qp, it in accepted if sel[it["dedup_key"]]}
+    keep_dates = {load_queue(qp).get("run_date") for qp in keep_paths}
+    st = selection_stats(accepted, sel)
     res.n_keep, res.n_drop, res.n_added, res.n_removed = st["keep"], st["drop"], st["added"], st["removed"]
     res.keep_run_dates = sorted(d for d in keep_dates if d)
     res.n_still_pending = 0
@@ -695,10 +774,10 @@ def prompted_today(notes_dir, today: date) -> bool:
 # ---------------------------------------------------------------- 入库后标记 / ingest 闸门
 
 def mark_ingested(notes_dir, run_date: str, now: Optional[datetime] = None, *,
-                  exclude_keys: Optional[Set[str]] = None) -> int:
+                  exclude_keys: Optional[Set[str]] = None, include_keys: Optional[Set[str]] = None) -> int:
     """某 run 日期所在队列里 state=keep 且未入库的条目打 ingested_at。返回条数。
 
-    exclude_keys：这些 dedup_key 不标记（部分入库时，未进库的条目留给下次重试）。
+    include_keys 限定本批实际入库的键。exclude_keys 中的键不标记（部分入库时，未进库的条目留给下次重试）。
     """
     now = now or datetime.now()
     qp = queue_path(notes_dir, run_date)
@@ -710,6 +789,7 @@ def mark_ingested(notes_dir, run_date: str, now: Optional[datetime] = None, *,
         n = 0
         for it in q["items"]:
             if (it.get("state") == "keep" and not it.get("ingested_at")
+                    and (include_keys is None or it["dedup_key"] in include_keys)
                     and it["dedup_key"] not in exclude):
                 it["ingested_at"] = now.isoformat(timespec="seconds")
                 n += 1
@@ -786,16 +866,18 @@ class GateResult:
 
 def gate_segments(segs: Sequence[Any], notes_dir, digest_dir, since: Optional[date], until: Optional[date], *,
                   seen: Optional[Set[str]] = None, sync: bool = True) -> GateResult:
-    """ingest 的入库闸门：digest 里的 segs 只放行 state=keep 的；原判 EXCLUDE 被勾上的由 sidecar 重建补入。
+    """入库闸门只放行已确认保留的论文，未决和排除条目分别从原批次和排除清单重建。
 
     先 sync_queue：保证即使只有 ingest 这条 job 在跑（确认 job 没装），本周条目也会进队列——
     此时全是 pending → 放行 0 篇 → 无人值守的 ingest 自然变成「只通知、不入库」。
     """
-    from .ingest import dedup_key
+    from .ingest import apply_manual_override, dedup_key
+    from .schema import PaperSegment
     if sync:        # --list / --dry-run 是零写盘入口，调用方传 sync=False（只读现有队列）
         sync_queue(notes_dir, digest_dir, since, until, seen=seen)
-    keep_dig: Set[str] = set()
-    keep_exc: List[Dict[str, Any]] = []
+    included = {dedup_key(s.metadata): s for s in segs}
+    undecided = {}
+    out = []
     res = GateResult(segs=[])
     for _, q in list_queues(notes_dir):
         try:
@@ -808,22 +890,36 @@ def gate_segments(segs: Sequence[Any], notes_dir, digest_dir, since: Optional[da
             st = it.get("state")
             if st == "keep":
                 res.n_confirmed += 1
-                (keep_dig.add(it["dedup_key"]) if it["source"] == "digest" else keep_exc.append(it))
+                key = it["dedup_key"]
+                if it["source"] == "excluded":
+                    seg = segment_from_excluded(it, digest_dir, 900000 + res.n_confirmed)
+                    if seg is None:
+                        res.n_rebuild_failed += 1
+                        continue
+                    res.n_override += 1
+                elif it["source"] == "digest" and key in included:
+                    seg = included[key]
+                else:
+                    # 旧队列的未决条目也标为 digest。按原批次和论文 ID 取回完整摘要与裁决。
+                    rid = it["run_id"]
+                    try:
+                        if rid not in undecided:
+                            data = json.loads((Path(digest_dir) / (rid + ".json")).read_text(encoding="utf-8"))
+                            undecided[rid] = {s["paper_id"]: s for s in data.get("undecided_segments", [])
+                                              if isinstance(s, dict) and s.get("paper_id")}
+                        rec = undecided[rid][it["paper_id"]]
+                        seg = PaperSegment.model_validate(dict(rec, segment_id=900000 + res.n_confirmed))
+                        apply_manual_override(seg)
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+                        logger.warning("无法从 {} 重建 {}：{}".format(rid, it["paper_id"], e))
+                        res.n_rebuild_failed += 1
+                        continue
+                out.append(seg)
             elif st == "pending":
                 res.n_pending += 1
                 res.pending_titles.append(it.get("title") or "")
             elif st == "drop":
                 res.n_dropped += 1
-    out = [s for s in segs if dedup_key(s.metadata) in keep_dig]
-    sid = 900000
-    for it in keep_exc:
-        sid += 1
-        seg = segment_from_excluded(it, digest_dir, sid)
-        if seg is None:
-            res.n_rebuild_failed += 1
-            continue
-        out.append(seg)
-        res.n_override += 1
     out.sort(key=lambda s: -(s.priority_score or 0))
     res.segs = out
     return res

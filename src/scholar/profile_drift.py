@@ -87,14 +87,13 @@ def analyze(labels: Sequence[Dict[str, Any]], *, now: datetime,
             lookback_weeks: int = TH.DRIFT_LOOKBACK_WEEKS, min_cluster: int = TH.DRIFT_MIN_CLUSTER,
             min_share: float = TH.DRIFT_MIN_SHARE, min_sim: float = TH.DRIFT_CLUSTER_MIN_SIM,
             embed_fn: Optional[EmbedFn] = None, include_default_accepted: bool = False) -> DriftAnalysis:
-    # default_accepted（汇总核对里没动、照单全收默认）不是用户的主动判断，默认不计入漂移
-    if not include_default_accepted:
-        # auto_agent：LLM 代勾，不是用户的偏好信号；混进来画像漂移会被 LLM 自己的口径牵着走
-        labels = [r for r in labels if r.get("user_decision_source") not in ("default_accepted", "auto_agent")]
     now_cmp = _naive_dt(now)
     lo = now_cmp - timedelta(weeks=lookback_weeks)
     win = []
     for r in labels:
+        source = r.get("user_decision_source")
+        if source == "auto_agent" or (source == "default_accepted" and not include_default_accepted):
+            continue
         try:
             t = _naive_dt(datetime.fromisoformat(r["confirmed_at"]))
         except (KeyError, ValueError, TypeError):
@@ -117,7 +116,7 @@ def analyze(labels: Sequence[Dict[str, Any]], *, now: datetime,
 
     by_bucket: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in removed:
-        for b in (r.get("filter_bucket") or ["?"]):
+        for b in dict.fromkeys(r.get("filter_bucket") or ["?"]):
             by_bucket[b].append(r)
     for k, rows in sorted(by_bucket.items()):
         if ok(len(rows), len(removed)):

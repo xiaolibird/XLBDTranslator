@@ -24,7 +24,7 @@
   * 旧行为（不确认直接入库）：对 ingest_notes.py 用 --no-confirm（或环境变量 SCHOLAR_NO_CONFIRM=1）；
     回填（backfill_notes.py / monthly）与 manual 系列（read_pdf.py）本来就不经过本流程。
 
-退出码：0 正常（含「无待确认」「已挂起」）/ 2 参数或路径错误。入库子进程失败不改本脚本退出码，
+退出码：0 正常（含「无待确认」「已挂起」）/ 1 同步失败或拒绝重开 / 2 参数或路径错误。入库子进程失败不改本脚本退出码，
 只通知（未进库的条目留着，次日自动重试，最多 3 次）。入库子进程退出码 4 = 已确认的论文都已在库，
 直接标记已入库，不计失败。
 """
@@ -49,9 +49,8 @@ NOTIFY_TITLE = "Scholar 入库确认"
 
 def _seen_keys(notes_dir):
     """库内已有键：已在库的论文不再入队去问。索引损坏时 fail-soft（只会多问几篇，ingest 自己会去重）。"""
-    from src.scholar.notes_index import INDEX_JSON, load_seen_keys
     try:
-        return load_seen_keys(Path(notes_dir) / INDEX_JSON)
+        return C.library_keys(notes_dir)
     except RuntimeError as e:
         logger.warning("  ⚠️ 读不出文献索引，入队不排除已在库论文：{}".format(e))
         return set()
@@ -91,22 +90,20 @@ def ingest_confirmed(notes_dir, run_dates, *, notify, runner=None, now=None,
         weeks.setdefault(week_monday(date.fromisoformat(ds)), []).append(ds)
     out = {}
     for monday, dates in sorted(weeks.items()):
+        waiting = {ds: [it for it in C.load_queue(C.queue_path(notes_dir, ds))["items"]
+                        if it.get("state") == "keep" and not it.get("ingested_at")]
+                   for ds in dates if C.queue_path(notes_dir, ds).exists()}
         rc = run_ingest_for_week(
             monday, runner, config=config, notes_dir=notes_dir,
             digest_dir=digest_dir, top_n=top_n,
         )
         out[monday.isoformat()] = rc
-        if rc in (0, 3, 4):
-            for ds in dates:
-                C.mark_ingested(notes_dir, ds, now)
-        else:
-            in_library = _seen_keys(notes_dir)
-            for ds in dates:
-                qp = C.queue_path(notes_dir, ds)
-                if qp.exists():
-                    absent = {it["dedup_key"] for it in C.load_queue(qp).get("items", [])
-                              if it["dedup_key"] not in in_library}
-                    C.mark_ingested(notes_dir, ds, now, exclude_keys=absent)
+        success = rc in (0, 3, 4)
+        in_library = set() if success else _seen_keys(notes_dir)
+        for ds, items in waiting.items():
+            done = {it["dedup_key"] for it in items if success or C.identity_keys(it) & in_library}
+            C.mark_ingested(notes_dir, ds, now, include_keys=done)
+        if not success:
             capped = sum(C.bump_ingest_attempts(notes_dir, ds) for ds in dates)
             if capped:
                 notify(NOTIFY_TITLE, "{} 周的已确认论文入库 {} 次仍未成功；"
@@ -151,6 +148,10 @@ def main(argv=None, *, dialogs=None, runner=None, today=None, now=None) -> int:
         if status == "not_found":
             print("找不到 {} 的待确认队列".format(args.reopen), file=sys.stderr)
             return 2
+        if status in ("busy", "index_error"):
+            reason = "入库正在进行" if status == "busy" else "文献索引无法读取"
+            print("拒绝重开 {}，{}。".format(args.reopen, reason), file=sys.stderr)
+            return 1
         if status == "ingested":
             print("拒绝：{} 已有 {} 篇入库，不能重开。请走正常的删除/补录流程。".format(args.reopen, n),
                   file=sys.stderr)
@@ -176,6 +177,8 @@ def main(argv=None, *, dialogs=None, runner=None, today=None, now=None) -> int:
         return 0
 
     rep = C.sync_queue(notes_dir, digest_dir, since, until, seen=_seen_keys(notes_dir), now=now)
+    if rep.runs_failed:
+        print("digest 批次同步失败：{}".format(", ".join(rep.runs_failed)), file=sys.stderr)
     if rep.runs_new:
         logger.info("新入队 {} 个 digest run，共 {} 篇待确认".format(rep.runs_new, rep.items_added))
 
@@ -214,7 +217,7 @@ def main(argv=None, *, dialogs=None, runner=None, today=None, now=None) -> int:
     elif retry_dates:
         print("已确认待入库的 run 日期：{}（--no-ingest：请手动跑 ingest_notes.py --week …）".format(
             sorted(retry_dates)))
-    return 0
+    return 1 if rep.runs_failed else 0
 
 
 if __name__ == "__main__":

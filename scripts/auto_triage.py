@@ -10,7 +10,7 @@
 
 口径与失败语义见 src/scholar/auto_triage.py。覆盖某天的决定：
   python scripts/confirm_ingest.py --reopen YYYY-MM-DD   （已入库则拒绝），再手动走原弹窗。
-退出码：0 正常（含无待处理）/ 1 LLM 整体不可用或周一批次缺失 / 2 参数或路径错误。
+退出码：0 正常（含无待处理）/ 1 LLM 整体不可用、同步失败或周一批次缺失 / 2 参数或路径错误。
 """
 import argparse
 import sys
@@ -84,8 +84,9 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
 
     # 健康判定放在 sync 之后：digest 恰好在 10:00 边界完成时，以同步后的最新状态为准，
     # 不先发一条无法撤回的误报。sync 读取失败也不能再被“没有待确认条目”吞掉。
-    if not args.date and not args.dry_run:
-        health_alert = AT.weekly_digest_alert(digest_dir, now)
+    if not args.dry_run:
+        if not args.date:
+            health_alert = AT.weekly_digest_alert(digest_dir, now)
         if rep and rep.runs_failed:
             msg = "digest 批次同步失败（{}），请修复 JSON/排除清单后重跑。".format(
                 ", ".join(rep.runs_failed))
@@ -114,6 +115,7 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
     top_n = getattr(settings.processing, "closeread_top_n", 5)
 
     tr = AT.Triage()
+    conflict = ""
     if rows:
         own_llm = llm is None
         if own_llm:
@@ -131,9 +133,23 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
         finally:
             if own_llm and llm is not None:
                 llm.close()
+        llm_unavailable = bool(tr.undecided and not (tr.keep or tr.drop_llm))
         if not args.dry_run:
-            AT.apply(notes_dir, tr, now=now)
-            keep_dates = {C.load_queue(qp).get("run_date", "") for qp, _, _ in tr.keep} - {""}
+            committed = AT.apply(notes_dir, tr, now=now)
+            skipped = 0
+            if tr.undecided:
+                pending = {it["dedup_key"] for _, it in C.pending_items(notes_dir, only)}
+                remaining = [row for row in tr.undecided if row[1]["dedup_key"] in pending]
+                skipped = len(tr.undecided) - len(remaining)
+                tr.undecided = remaining
+            for group in (tr.keep, tr.drop_llm, tr.drop_dup, tr.drop_cat):
+                actual = [row for row in group if row[1]["dedup_key"] in committed]
+                skipped += len(group) - len(actual)
+                group[:] = actual
+            if skipped:
+                conflict = "提交冲突，{} 条已由其他会话处理".format(skipped)
+                print(conflict, file=sys.stderr)
+            keep_dates = {C.load_queue(qp)["run_date"] for qp in {p for p, _, _ in tr.keep}}
             retry_dates |= keep_dates
     else:
         print("没有待确认条目。")
@@ -144,22 +160,28 @@ def main(argv=None, *, llm=None, notify=None, runner=None, today=None, now=None,
             notes_dir, retry_dates, notify=notify, runner=runner, now=now,
             config=args.config, digest_dir=args.digest_dir, top_n=top_n,
         )
-        ingest_note = "；".join("{} 周 退出码 {}（0/3=成功或全已在库）".format(w, rc) for w, rc in res.items())
+        ingest_note = "；".join("{} 周 退出码 {}（0/3=成功，4=全已在库）".format(w, rc) for w, rc in res.items())
         print("入库子任务：{}".format(ingest_note))
     elif retry_dates and args.no_ingest:
         ingest_note = "已跳过（--no-ingest）；待入库 run：{}".format(sorted(retry_dates))
 
     if rows:
-        report = AT.render_report(tr, today=today.isoformat(), ingest_note=ingest_note)
+        stamp = "{} · {}".format(now.strftime("%H:%M:%S"), args.date or "全部日期")
+        report = AT.render_report(tr, today="{} {}".format(today.isoformat(), stamp), ingest_note=ingest_note)
         out = notes_dir / C.PENDING_DIRNAME / "auto_triage_{}{}.md".format(
             today.isoformat(), "_dryrun" if args.dry_run else "")
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(report, encoding="utf-8")
+        if conflict:
+            report += "\n\n" + conflict
+        with out.open("a", encoding="utf-8") as f:
+            if f.tell():
+                f.write("\n\n---\n\n")
+            f.write(report)
         print(report)
         print("报告：{}".format(out))
         if not args.dry_run:
             notify(NOTIFY_TITLE, "{}（报告 {}）".format(AT.notify_text(tr), out.name))
-        if tr.undecided and not (tr.keep or tr.drop_llm):
+        if llm_unavailable:
             return 1                                              # LLM 整体不可用
     return 1 if health_alert else 0
 
