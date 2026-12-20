@@ -34,12 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
 
-from src.scholar.paths import repo_path                                    # noqa: E402
-from src.scholar.settings import ScholarSettings                           # noqa: E402
+from src.scholar.settings import load_scholar_settings                    # noqa: E402
 from src.scholar.embeddings import EmbeddingClient, resolve_embedding_base_url  # noqa: E402
-from src.scholar.embed_store import (                                      # noqa: E402
-    DB_NAME, VectorStore, VectorStoreError, load_abstracts,
-)
+from src.scholar.embed_store import DB_NAME, VectorStore                    # noqa: E402
 
 THRESHOLDS = [round(0.50 + 0.01 * i, 2) for i in range(21)]   # 0.50..0.70
 PER_TOPIC_TOP = 6      # 每个概念页取贡献证据最多的前 N 篇组正例对
@@ -66,25 +63,16 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
-    notes_dir = repo_path(settings.processing.notes_dir)
+    settings = load_scholar_settings(args.config, patch_gemini=False)
+    notes_dir = settings.processing.notes_dir
     store = VectorStore.load(notes_dir / DB_NAME)
-    try:
-        abstracts = load_abstracts(notes_dir)
-    except VectorStoreError as e:
-        # 「存在但坏」新契约（load_abstracts 对损坏 sidecar raise 而非返回空）：
-        # 标定脚本只读不同步，不会删向量，但坏 sidecar 说明库的厚薄状态不可信，
-        # 标出的分布没意义——给可操作提示退出，别让 traceback 收场。
-        print("abstracts.json 存在但读不出，先修复再标定：{}".format(e), file=sys.stderr)
-        return 2
-    if not abstracts:
-        print("abstracts.json 缺失/为空——喂厚前标定无意义，先跑 backfill_abstracts.py", file=sys.stderr)
-        return 2
 
     paper_rec = {r["citekey"]: (i, r) for i, r in enumerate(store.records)
                  if r["level"] == "paper"}
     ab_rec = {r["citekey"]: r for r in store.records if r["level"] == "abstract"}
+    if not ab_rec:
+        print("向量库中没有摘要，请回填摘要并重建向量库后再标定", file=sys.stderr)
+        return 2
     # 与 workflow._library_neighbors 一致：paper+abstract 双 chunk 掩码
     mask = np.array([r["level"] in ("paper", "abstract") for r in store.records])
 

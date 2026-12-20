@@ -48,8 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar import notes_index  # noqa: E402
-from src.scholar.paths import repo_path                      # noqa: E402
-from src.scholar.settings import ScholarSettings             # noqa: E402
+from src.scholar.settings import load_scholar_settings      # noqa: E402
 from src.scholar.notes_index import is_retracted             # noqa: E402
 from src.scholar._citekey_utils import dedup_key_fields      # noqa: E402
 from src.scholar.embed_store import ABSTRACTS_NAME, INDEX_NAME  # noqa: E402
@@ -314,9 +313,8 @@ def main() -> int:
     ap.add_argument("--config", default="config/scholar.env")
     args = ap.parse_args()
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
-    notes_dir = repo_path(settings.processing.notes_dir)
+    settings = load_scholar_settings(args.config, patch_gemini=False)
+    notes_dir = settings.processing.notes_dir
     index_path = notes_dir / INDEX_NAME
     out_path = notes_dir / ABSTRACTS_NAME
     mailto = settings.processing.zotero_email or settings.processing.external_email or ""

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 
 from src.scholar.paths import repo_path                                    # noqa: E402
-from src.scholar.settings import ScholarSettings                           # noqa: E402
+from src.scholar.settings import load_scholar_settings                    # noqa: E402
 from src.scholar.embeddings import EmbeddingClient, resolve_embedding_base_url  # noqa: E402
 from src.scholar.embed_store import DB_NAME, VectorStore                   # noqa: E402
 from src.scholar.topics import load_topic_specs, DEFAULT_CONFIG, DEFAULT_MIN_SIM  # noqa: E402
@@ -36,9 +36,8 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
-    notes_dir = repo_path(settings.processing.notes_dir)
+    settings = load_scholar_settings(args.config, patch_gemini=False)
+    notes_dir = settings.processing.notes_dir
     store = VectorStore.load(notes_dir / DB_NAME)
     client = EmbeddingClient(base_url=resolve_embedding_base_url(settings.llm),
                              model=settings.llm.embedding_model)

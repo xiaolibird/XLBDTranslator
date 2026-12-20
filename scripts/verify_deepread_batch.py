@@ -16,7 +16,9 @@
 退出码：0 全通过 / 1 有问题（详情打印在上面）
 """
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -153,15 +155,16 @@ def main() -> int:
         if stale:
             raise StopIteration
         from src.scholar.embed_store import DB_NAME, chunks_from_index, load_abstracts
+        db_path = nd / DB_NAME
+        if not db_path.is_file():
+            raise FileNotFoundError("向量库不存在：{}".format(db_path))
         try:
             ab = load_abstracts(nd)
         except Exception:
             ab = None
         exp = {c.id for c in chunks_from_index(idx, ab)}
-        import sqlite3
-        con = sqlite3.connect(nd / DB_NAME)
-        have = {r[0] for r in con.execute("select id from chunks")}
-        con.close()
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            have = {r[0] for r in con.execute("select id from chunks")}
         miss, orphan = exp - have, have - exp
         print("   期望 {} / 库内 {} | 待嵌 {} 待删 {}".format(
             len(exp), len(have), len(miss), len(orphan)))
@@ -180,8 +183,8 @@ def main() -> int:
             print("   - {}".format(p))
         return 1
     if stale:
-        print("✅ 越界与身份键两项通过；产出量与向量库待索引刷新后复验。")
-        return 0
+        print("⚠️ 越界与身份键两项通过；产出量与向量库待索引刷新后复验。")
+        return 1
     print("✅ 全部通过：无越界、身份键稳定、产出只增不减、向量库已同步")
     return 0
 

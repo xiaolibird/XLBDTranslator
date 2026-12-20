@@ -2130,10 +2130,8 @@ def announce_rekey_side_effects(notes_dir: Path,
     try:
         from .embed_store import sync_store_best_effort
         if settings is None:
-            from .paths import repo_path
-            from .schema import ScholarSettings
-            cfg = repo_path("config/scholar.env")
-            settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
+            from .settings import load_scholar_settings
+            settings = load_scholar_settings(patch_gemini=False)
         # 必须拿**改键之后**的索引去同步：磁盘上那份 literature_index.json 此刻还是旧键，
         # 拿它 diff 等于什么都不改。刷完顺手落盘，调用方紧接着的那次重建会自然变成空跑。
         index_file = notes_dir / INDEX_JSON

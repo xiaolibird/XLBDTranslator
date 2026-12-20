@@ -110,7 +110,6 @@ def cmd_ingest(args):
     notes_dir = Path(proc.notes_dir)
     email = proc.zotero_email or proc.external_email or ""
     model = settings.llm.closeread_model or settings.llm.model
-    llm = LLMClient(settings.llm)
     month = args.month or _cur_month()
 
     pdfs = _expand_pdfs(args.pdf, recursive=args.recursive)
@@ -129,6 +128,7 @@ def cmd_ingest(args):
         proc.research_interests, getattr(args, "context", "") or "")
 
     outs, failed = [], []
+    llm = LLMClient(settings.llm)
     try:
         for pdf_path in pdfs:
             try:
@@ -191,7 +191,7 @@ def cmd_ingest(args):
     _print_attention(outs, failed,
                      title_ignored=(args.title or "") if len(pdfs) > 1 else "")
     print("=" * 66)
-    return 0 if outs else 1
+    return 1 if failed or not outs else 0
 
 
 def _read_plan(n_pages, size: int = 20) -> str:
@@ -643,6 +643,10 @@ def _verify_final_numbers(seg, data: dict, name: str) -> int:
     return n
 
 
+def _is_valid_verified_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _collect_month_segments(mdir: Path, suffix: str):
     """扫当月 bundle → `(segments, skipped, broken, consumed)`。
 
@@ -693,23 +697,17 @@ def _collect_month_segments(mdir: Path, suffix: str):
         # **整月**重建——同月里 agent 自报 status=final 却没写 cross_check_report 的
         # bundle 会随合规 bundle 搭车写进 md/docx/索引/向量库（regen 更是零门禁直达）。
         # 脚本草稿的系统性偏差正是靠亲读核验挡的，故无报告一律拒绝纳入。
-        # 只查「报告存在」、不硬卡 verified_count>=1：存量已核验 bundle 的报告是
-        # 异构 schema（verified_count 为 None / 用 verified 键，实测 7 份），卡计数
-        # 会把真核验过的旧篇挤出当月重建——严格计数门禁留给 cmd_finalize 管新增。
-        if not data.get("cross_check_report"):
+        # 存量报告可能只有 verified 键或 verified_count 为 None；有明确计数时与 finalize 同口径。
+        report = data.get("cross_check_report")
+        if not report:
             logger.warning("  ⛔ {} 无 cross_check_report（status=final 系 agent 自报，"
                            "未经亲读核验），不纳入本月重建；补核验报告后重跑 finalize"
                            .format(bf.name))
             skipped.append(bf.name)
             continue
-        # 显式自报「一项都没核验」的 bundle：自己 finalize 会被 cmd_finalize 的
-        # verified_count>=1 拒掉，却能靠同月兄弟触发的整月重建搭车入库。只拒显式的 0，
-        # None/缺键的 legacy 异构报告照旧放行（上一段已论证）。
-        _vc = (data.get("cross_check_report") or {}).get("verified_count") \
-            if isinstance(data.get("cross_check_report"), dict) else None
-        if isinstance(_vc, int) and _vc < 1:
-            logger.warning("  ⛔ {} 的 cross_check_report 自报 verified_count=0（一项都没核验），"
-                           "不纳入本月重建".format(bf.name))
+        vc = report.get("verified_count") if isinstance(report, dict) else None
+        if vc is not None and not _is_valid_verified_count(vc):
+            logger.warning("  ⛔ {} 的 verified_count={!r} 无效，不纳入本月重建".format(bf.name, vc))
             skipped.append(bf.name)
             continue
         try:
@@ -891,7 +889,7 @@ def _rebuild_month(notes_dir: Path, month: str, settings,
                 return out
             res = write_notes(
                 segments, citekeys, out_dir=notes_dir, pdf_paths=_bundle_pdf_paths(mdir),
-                embed_fn=_passage_embed_fn(settings),
+                embed_fn=embed_fn,
                 docx_shots=_is_topic_bucket(month),
                 instruction=proc.notes_instruction,
                 digest_title="科研札记 · {}（手动深度精读）".format(month),
@@ -961,10 +959,14 @@ def _rebuild_month(notes_dir: Path, month: str, settings,
                      .format(_REBUILD_LOCK_TIMEOUT))
         return {"month": month, "papers": 0, "refused": True, "reason": "locked",
                 "skipped_drafts": [], "broken_bundles": []}
+    embed_fn = None
     try:
+        embed_fn = _passage_embed_fn(settings)
         out = _locked_rebuild()
     finally:
         lock.release()
+        if embed_fn is not None:
+            embed_fn.close()
     if lock.degraded:
         # fail-open 了：重查只看**当月** bundle 目录，挡不住跨月的全局索引对撞——
         # 锁唯一独有的那份保护本轮是缺席的，回执必须说出来，别让人以为串行保证还在。
@@ -1095,7 +1097,7 @@ def cmd_finalize(args):
         return 1
     ccr = ccr or {}
     vc = ccr.get("verified_count")
-    if not isinstance(vc, int) or isinstance(vc, bool) or vc < 1:   # bool 是 int 子类，True 会冒充 1
+    if not _is_valid_verified_count(vc):
         logger.error("❌ bundle 缺有效 cross_check_report（需 verified_count>=1，当前: {!r}）：\n"
                      "   亲读 PDF 交叉核验是归档硬前提，不可省。请 agent 完成核验并写回\n"
                      "   cross_check_report（含 verified_count/corrected/added）后再 finalize: {}"

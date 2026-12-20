@@ -256,7 +256,7 @@ def run_distribution(args) -> int:
         f["role"] = role(c)
     by = lambda *rs: [c for c, f in zip(cases, feats) if f["role"] in rs]
     core = by("pos", "niche", "neg", "triv")      # 进选择规则 / 留一
-    pos_all, niche = by("pos", "niche"), by("niche")
+    pos_all = by("pos", "niche")
 
     print("# 分布判据标定（WO-4b）")
     print("向量库 {} 条（加载 {:.2f}s）；单问题：构 mask {:.0f}ms + 全库相似度扫描 {:.0f}ms（中位；矩阵乘 + 取 max，不含 embedding 请求）".format(

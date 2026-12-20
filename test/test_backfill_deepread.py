@@ -440,7 +440,7 @@ def test_cmd_run_attaches_shots_per_paper_not_at_batch_end():
     src = inspect.getsource(bd.cmd_run)
     ledger_i = src.index("_save_ledger_or_shout(notes_dir, led, expand, ck, bdir)")
     shots_i = src.index("_attach_shots_best_effort(")
-    assert ledger_i < shots_i < src.index("save_ledger(notes_dir, led, expand)\n    except"), \
+    assert ledger_i < shots_i < src.index("save_ledger(notes_dir, led, expand)\n        except"), \
         "补截图必须在逐篇成功分支里、账本落盘之后（它读账本里的 pdf），不能挪到批尾"
     assert src.count("_attach_shots_best_effort(") == 1
 
@@ -901,3 +901,60 @@ def test_cmd_run_rejects_deep_fallback_single_call_overwrite(tmp_path, monkeypat
     assert led["failed"]["scHigh"]["reason"] == "deep_fallback:汇总超时"
     assert led["failed"]["scHigh"]["had_fulltext"] is True
     assert "scHigh" not in bd.deterministic_failures(led)
+
+
+@pytest.mark.parametrize("outcomes", [
+    ["empty", "abstract", "ok", "fallback", "empty", "ok"],
+    ["empty"] * 3, ["abstract"] * 3, ["fallback"] * 3,
+])
+def test_dry_run_preserves_ledger_and_counts_successes(tmp_path, monkeypatch, capsys, outcomes):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from src.scholar import closereading, llm_client
+    from src.scholar.settings import ScholarSettings
+
+    ledger = {"done": {}, "failed": {}}
+    monkeypatch.setattr(bd, "load_ledger", lambda *args: ledger)
+    monkeypatch.setattr(llm_client, "LLMClient", Mock())
+    caches = []
+
+    def read(segments, *args, scratch_dir, **kwargs):
+        outcome = outcomes[len(caches)]
+        caches.append(scratch_dir)
+        if outcome == "empty":
+            return 0
+        cr = _cr([("结论", [("新结论", "可引用证据")])], from_full_text=outcome != "abstract")
+        cr.reading_depth = "single-call" if outcome == "fallback" else "chunked"
+        segments[0].close_reading = cr
+        return 1
+
+    monkeypatch.setattr(closereading, "close_read_segments", read)
+    args = SimpleNamespace(apply=False, decision="", tier="", citekey=[], redo=False, limit=0)
+    settings = ScholarSettings(_env_file=None)
+    settings.processing.closeread_deep = True
+    index = {"papers": [{"citekey": f"a{i}", "title": f"Paper {i}",
+                         "has_full_text_reading": True, "reading_depth": bd.TARGET_DEPTH}
+                        for i in range(len(outcomes))]}
+    assert bd.cmd_run(args, settings, tmp_path, index) == 1
+    assert ledger == {"done": {}, "failed": {}}
+    assert not list(tmp_path.iterdir())
+    assert len(caches) == len(outcomes) and all(p.is_absolute() and not p.exists() for p in caches)
+    output = capsys.readouterr()
+    if "ok" in outcomes:
+        assert "成功 2 / 失败 4" in output.out
+    else:
+        assert "连续 3 篇" in output.err
+
+
+def test_atomic_write_failure_keeps_original_and_removes_temp(tmp_path, monkeypatch):
+    path = tmp_path / "note.md"
+    path.write_text("旧文", encoding="utf-8")
+
+    def fail_sync(fd):
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(bd.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="磁盘已满"):
+        bd._atomic_write_text(path, "新文")
+    assert path.read_text(encoding="utf-8") == "旧文"
+    assert list(tmp_path.iterdir()) == [path]

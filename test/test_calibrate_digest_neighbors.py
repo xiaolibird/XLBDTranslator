@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
-"""calibrate_digest_neighbors 对损坏 abstracts.json 的处置回归。
-
-锁一件事（2026-08-21 批第 3 轮）：load_abstracts 对「存在但坏」的 sidecar 改为
-raise VectorStoreError 后，本脚本必须捕获并给可操作信息退出 2，不能裸 traceback
-收场；同时锁旧契约的「缺失/为空」分支仍走原有退出 2 提示。
-"""
+"""近邻标定从向量库的摘要记录构造查询。"""
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,40 +25,30 @@ def _load_script():
 MOD = _load_script()
 
 
-class _FakeStore:
-    records = []
-
-
 @pytest.fixture
 def wired(tmp_path, monkeypatch):
-    """把脚本接到 tmp notes_dir：config 不存在走默认 settings，向量库 load 打桩。"""
-    notes_dir = tmp_path / "notes"
-    notes_dir.mkdir()
-
-    def fake_repo_path(p):
-        if str(p).endswith("scholar.env"):
-            return tmp_path / "no-such.env"       # 不存在 -> 默认 ScholarSettings
-        return notes_dir
-
-    monkeypatch.setattr(MOD, "repo_path", fake_repo_path)
-    monkeypatch.setattr(MOD.VectorStore, "load", staticmethod(lambda _p: _FakeStore()))
+    settings = SimpleNamespace(processing=SimpleNamespace(notes_dir=tmp_path),
+                               llm=SimpleNamespace(embedding_model="stub"))
+    monkeypatch.setattr(MOD, "load_scholar_settings", Mock(return_value=settings))
+    store = Mock(records=[{"citekey": ck, "level": "paper", "text": ck} for ck in "abc"])
+    monkeypatch.setattr(MOD.VectorStore, "load", Mock(return_value=store))
     monkeypatch.setattr(sys, "argv", ["calibrate_digest_neighbors.py"])
-    return notes_dir
+    return store
 
 
-def test_corrupt_abstracts_exits_2_not_traceback(wired, capsys):
-    """存在但坏：捕获 VectorStoreError，退出 2 + 可操作提示，不裸 traceback。"""
-    (wired / ABSTRACTS_NAME).write_text("{ 截半的烂JSON", encoding="utf-8")
-    rc = MOD.main()          # 修复前这里直接 raise VectorStoreError
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "存在但读不出" in err
-    assert "修复" in err     # 提示指向修复 sidecar，而非无声吞掉
+def test_missing_abstract_chunks_exit_2(wired, capsys):
+    assert MOD.main() == 2
+    assert "向量库中没有摘要" in capsys.readouterr().err
 
 
-def test_missing_abstracts_keeps_old_exit_2(wired, capsys):
-    """缺失：load_abstracts 返回空 dict，仍走原「先跑 backfill」提示退出 2。"""
-    rc = MOD.main()
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "backfill_abstracts" in err
+def test_abstract_chunks_supply_queries_without_sidecar(wired, tmp_path, monkeypatch):
+    (tmp_path / ABSTRACTS_NAME).write_text("{", encoding="utf-8")
+    wired.records.extend({"citekey": ck, "level": "abstract", "text": f"{ck}\nsummary\nabstract {ck}"}
+                         for ck in "abc")
+    wired.search.return_value = [(0, 0.9), (1, 0.8), (2, 0.5)]
+    monkeypatch.setattr(MOD, "_topic_paper_sets", lambda _: {"one": {"a": 2, "b": 1}, "two": {"c": 1}})
+    client = Mock()
+    client.embed.return_value = [[1.0]]
+    monkeypatch.setattr(MOD, "EmbeddingClient", Mock(return_value=client))
+    assert MOD.main() == 0
+    client.embed.assert_any_call(["a\nabstract a"])

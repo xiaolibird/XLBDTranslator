@@ -8,6 +8,7 @@ Google Gemini 模型能力检查脚本。
 API Key 读取顺序：环境变量 GEMINI_API_KEY -> config/config.env 的 API__GEMINI_API_KEY。
 """
 import os
+import sys
 from pathlib import Path
 
 from google import genai
@@ -18,7 +19,7 @@ def load_api_key() -> str | None:
     key = os.getenv("GEMINI_API_KEY")
     if key:
         return key
-    env_path = Path("config/config.env")
+    env_path = Path(__file__).resolve().parents[1] / "config/config.env"
     if env_path.exists():
         with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -33,7 +34,7 @@ if not API_KEY:
     print("❌ 错误: 未找到 API 密钥。")
     print('   请在 config/config.env 中设置 API__GEMINI_API_KEY="您的API密钥"，')
     print("   或设置环境变量 GEMINI_API_KEY。")
-    exit(1)
+    sys.exit(1)
 
 client = genai.Client(api_key=API_KEY)
 
@@ -90,6 +91,6 @@ try:
 except Exception as e:
     error_message = f"\n❌ 查询模型时发生错误: {e}\n   请检查您的 API Key 是否正确，以及网络连接是否正常。"
     print(error_message)
-    markdown_output_lines.append(error_message)
+    sys.exit(1)
 
 print("\n".join(markdown_output_lines))

@@ -5,7 +5,7 @@
 #   scripts/render_notes.sh [路径] [格式] [参考文献] [CSL样式]
 #     路径     : 单篇 .md 或札记目录（默认 output/scholar_notes）
 #     格式     : docx | pdf | latex | tex（默认 docx；pdf 需装 xelatex）
-#     参考文献 : .bib / .json（默认用札记目录里的 references.json；
+#     参考文献 : .bib / .json（默认优先用札记目录里的 all_references.json，再用 references.json；
 #                长期用可指向 Zotero Better BibTeX 自动导出的 library.bib）
 #     CSL样式  : 可选，.csl 文件（默认用 pandoc 内置 chicago-author-date）
 #
@@ -41,12 +41,14 @@ else
 fi
 [[ ${#FILES[@]} -gt 0 ]] || { echo "❌ 没找到 .md 文件: $INPUT"; exit 1; }
 
-# 默认参考文献：札记目录的 references.json（模块自动生成，自包含）
+# 默认优先使用全库书目。
 if [[ -z "$BIB" ]]; then
-  if [[ -f "$NOTES_DIR/references.json" ]]; then
+  if [[ -f "$NOTES_DIR/all_references.json" ]]; then
+    BIB="$NOTES_DIR/all_references.json"
+  elif [[ -f "$NOTES_DIR/references.json" ]]; then
     BIB="$NOTES_DIR/references.json"
   else
-    echo "❌ 未指定参考文献，且 $NOTES_DIR/references.json 不存在"; exit 1
+    echo "❌ 未指定参考文献，且 $NOTES_DIR 下没有 all_references.json 或 references.json"; exit 1
   fi
 fi
 [[ -f "$BIB" ]] || { echo "❌ 参考文献文件不存在: $BIB"; exit 1; }
@@ -64,10 +66,12 @@ ok=0; fail=0
 for f in "${FILES[@]}"; do
   base="$(basename "${f%.md}")"
   out="$OUT_DIR/$base.$EXT"
-  if pandoc "$f" "${PANDOC_ARGS[@]}" -o "$out" 2>/dev/null; then
+  if err=$(pandoc "$f" "${PANDOC_ARGS[@]}" -o "$out" 2>&1 >/dev/null); then
     ok=$((ok+1))
   else
-    fail=$((fail+1)); echo "  ⚠️ 渲染失败: $f"
+    fail=$((fail+1))
+    printf '  ⚠️ 渲染失败: %s\n%s\n' "$f" "$err" >&2
   fi
 done
 echo "完成: 成功 $ok / 失败 $fail → $OUT_DIR/"
+[[ $fail -eq 0 ]] || exit 1

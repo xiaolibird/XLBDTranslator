@@ -56,7 +56,7 @@ if ! ls "${INV_DIR}"/missing_ids_*.json >/dev/null 2>&1; then
     exit 1
 fi
 
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 if [[ -z "${PYTHON_BIN}" ]]; then
     echo "❌ 未找到 python3，请设置 PYTHON_BIN 环境变量" >&2
     exit 1

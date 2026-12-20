@@ -34,7 +34,7 @@ md 精读节的格式契约与 `notes._paper_section` 的渲染、`notes_index` 
     PYTHONPATH=. python scripts/backfill_deepread.py run --limit 10 --apply
     PYTHONPATH=. python scripts/backfill_deepread.py restore <备份目录>              # 回滚
 
-**不带 `--apply` 就是干跑**：照常花 LLM 重读并打印新旧对比，但一个字节都不写盘。
+**不带 `--apply` 就是干跑**：照常花 LLM 重读并打印新旧对比，下载的 PDF 仅临时使用，不改札记、缓存或账本。
 
 `output/` 全部在 .gitignore 内（`git ls-files output/scholar_notes` 为空），**回滚不能靠
 git**，所以每次写盘前把 md + sidecar 原件复制到
@@ -50,8 +50,10 @@ import os
 import re
 import shutil
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -292,21 +294,19 @@ def save_ledger(notes_dir: Path, led: dict, expand: bool = False) -> None:
     led["schema_version"] = LEDGER_SCHEMA_VERSION
     led["generated_at"] = datetime.now().strftime("%Y%m%dT%H%M%S")
     dst = _ledger_path(notes_dir, expand)
-    # tmp **必须带 pid**：固定名时两个进程共用同一路径，B 的 "w" 会截断 A 写到一半的内容、
-    # 再 replace 成正式账本，而 A 的 fd 仍指着那个 inode 继续在高偏移写 → 账本变成带 NUL 空洞的
-    # 垃圾、A 整批进度静默蒸发、下次 load 直接「拒绝继续」（压测 A6 实测 5.4MB 不可解析文件）。
-    tmp = dst.with_name("{}.tmp-{}".format(dst.name, os.getpid()))
-    # allow_nan=False：Infinity/NaN 原样写出的不是合法 JSON，账本会变成只有 Python 能读
-    body = json.dumps(led, ensure_ascii=False, indent=1, allow_nan=False)
+    _atomic_write_text(dst, json.dumps(led, ensure_ascii=False, indent=1, allow_nan=False))
+
+
+def _atomic_write_text(path: Path, body: str) -> None:
+    """同目录按进程隔离临时文件，依次同步内容与替换后的目录项。"""
+    tmp = path.with_name("{}.tmp-{}".format(path.name, os.getpid()))
     try:
-        # fsync tmp + fsync 父目录：只 write+replace 挡得住进程被杀，挡不住断电——
-        # 那时 rename 可能先落盘而数据块没落，账本会变成截断文件（压测 A4）。
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(body)
             f.flush()
             os.fsync(f.fileno())
-        tmp.replace(dst)
-        dfd = os.open(str(dst.parent), os.O_RDONLY)
+        tmp.replace(path)
+        dfd = os.open(str(path.parent), os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
@@ -704,9 +704,7 @@ def update_sidecar(path: Path, citekey: str, cr) -> str:
             raise RuntimeError(
                 "sidecar 含 highlights 但同步失败（{}）：不能只改 md——notes_index 会"
                 "直接沿用 sidecar 的旧 highlights，导致 md 与库不一致。".format(e))
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_text(path, json.dumps(d, ensure_ascii=False, indent=1))
     return note
 
 
@@ -903,6 +901,8 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
     shot_cache: dict = {}   # 同批复用截图用的向量函数          # 本轮改写过精读节的 md → citekey，收尾补原文截图
     streak = 0          # 连续失败计数——限流/欠费是通路级故障，见下方熔断
 
+    resume_hint = ("已完成的都在账本里，修好后重跑本命令会自动续上。"
+                   if args.apply else "干跑未写入账本。")
     for n, entry in enumerate(targets, start=1):
         ck = entry["citekey"]
         print("\n[{}/{}] {} …".format(n, len(targets), ck), flush=True)
@@ -925,20 +925,22 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
                     settings.llm.closeread_model or settings.llm.model, diag=cr_diag)
                 done = 1 if seg.close_reading else 0
             else:
-                done = close_read_segments(
-                    [seg], proc.research_interests, llm, top_n=1,
-                    email=proc.zotero_email or proc.external_email or "",
-                    model=(settings.llm.closeread_model or settings.llm.model),
-                    scratch_dir=Path("output/scholar_pdfs"),
-                    deep=proc.closeread_deep, max_chars=proc.closeread_max_chars,
-                    max_chunks=proc.closeread_max_chunks,
-                    tail_max_chars=getattr(proc, "closeread_tail_max_chars", 0),
-                    tail_max_chunks=getattr(proc, "closeread_tail_max_chunks", 4),
-                    extra_routes=getattr(proc, "fulltext_extra_routes", False),
-                    route_delay=getattr(proc, "fulltext_route_delay", 0.0),
-                    extra_max_per_batch=getattr(proc, "fulltext_extra_max_per_batch", 80),
-                    host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3),
-                    diag=_batch_diag)
+                scratch = nullcontext("output/scholar_pdfs") if args.apply else TemporaryDirectory()
+                with scratch as pdf_cache:
+                    done = close_read_segments(
+                        [seg], proc.research_interests, llm, top_n=1,
+                        email=proc.zotero_email or proc.external_email or "",
+                        model=(settings.llm.closeread_model or settings.llm.model),
+                        scratch_dir=Path(pdf_cache),
+                        deep=proc.closeread_deep, max_chars=proc.closeread_max_chars,
+                        max_chunks=proc.closeread_max_chunks,
+                        tail_max_chars=getattr(proc, "closeread_tail_max_chars", 0),
+                        tail_max_chunks=getattr(proc, "closeread_tail_max_chunks", 4),
+                        extra_routes=getattr(proc, "fulltext_extra_routes", False),
+                        route_delay=getattr(proc, "fulltext_route_delay", 0.0),
+                        extra_max_per_batch=getattr(proc, "fulltext_extra_max_per_batch", 80),
+                        host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3),
+                        diag=_batch_diag)
                 cr_diag.update(_batch_diag.get(seg.paper_id) or {})
         except Exception as e:                        # noqa: BLE001
             logger.warning("  重读异常：{}".format(e))
@@ -959,8 +961,9 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         if not done or not cr or not cr.sections or new_n == 0:
             print("   ❌ 重读未产出，跳过（不写盘）", flush=True)
             reason, llm_dead = classify_failure(cr_diag, err)
-            led["failed"][ck] = {"at": stamp, "reason": reason,
-                                 "had_fulltext": bool(cr_diag.get("from_full_text"))}
+            if args.apply:
+                led["failed"][ck] = {"at": stamp, "reason": reason,
+                                     "had_fulltext": bool(cr_diag.get("from_full_text"))}
             if llm_dead:
                 print("   ⛔ 模型侧不可用（额度/限流/鉴权），**不是抓不到全文**：{}"
                       .format((cr_diag.get("llm_error") or str(err))[:120]), flush=True)
@@ -983,9 +986,10 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
             # 只放宽阈值不取消（172 篇 INCLUDE+high 里 41 篇 DOI/arXiv 皆无，实测基线）。
             stop_at = _EXPAND_FAIL_STREAK_STOP if expand else _FAIL_STREAK_STOP
             if streak >= stop_at and not getattr(args, "only_failed", False):
-                save_ledger(notes_dir, led, expand)
+                if args.apply:
+                    save_ledger(notes_dir, led, expand)
                 print("\n⛔ 连续 {} 篇失败，判定通路级故障（限流/欠费/服务不可用），中止。\n"
-                      "   已完成的都在账本里，修好后重跑本命令会自动续上。".format(streak),
+                      "   {}".format(streak, resume_hint),
                       file=sys.stderr)
                 return 1
             continue
@@ -1006,8 +1010,9 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
                    if entry.get("has_full_text_reading")
                    else "本批不收摘要级（要收请加 --accept-abstract）")
             print("   ❌ 只拿到摘要级（非全文），{}".format(why), flush=True)
-            led["failed"][ck] = {"at": stamp, "reason": "abstract_only",
-                                 "had_fulltext": bool(cr_diag.get("from_full_text"))}
+            if args.apply:
+                led["failed"][ck] = {"at": stamp, "reason": "abstract_only",
+                                     "had_fulltext": bool(cr_diag.get("from_full_text"))}
             fail += 1
             # 这条**也要过熔断**：拒收发生在 LLM 已经读完之后，每篇都真花了额度。
             # 补深度批的目标集本就都是全文精读篇目，连着退化成摘要级 = 全文通路整体坏了，
@@ -1017,9 +1022,10 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
                 streak += 1
                 if streak >= (_EXPAND_FAIL_STREAK_STOP if expand else _FAIL_STREAK_STOP) \
                         and not getattr(args, "only_failed", False):
-                    save_ledger(notes_dir, led, expand)
+                    if args.apply:
+                        save_ledger(notes_dir, led, expand)
                     print("\n⛔ 连续 {} 篇只拿到摘要级，判定全文通路整体故障，中止。\n"
-                          "   已完成的都在账本里，修好后重跑本命令会自动续上。".format(streak),
+                          "   {}".format(streak, resume_hint),
                           file=sys.stderr)
                     return 1
             continue
@@ -1029,17 +1035,19 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         ):
             fb_reason = cr_diag.get("deep_fallback_reason") or "single-call"
             print("   ❌ 分块深读失败回退单跳（{}），拒绝覆盖写盘".format(fb_reason), flush=True)
-            led["failed"][ck] = {
-                "at": stamp,
-                "reason": "{}:{}".format(DEEP_FALLBACK_REASON, str(fb_reason)[:120]),
-                "had_fulltext": bool(cr_diag.get("from_full_text", True)),
-            }
+            if args.apply:
+                led["failed"][ck] = {
+                    "at": stamp,
+                    "reason": "{}:{}".format(DEEP_FALLBACK_REASON, str(fb_reason)[:120]),
+                    "had_fulltext": bool(cr_diag.get("from_full_text", True)),
+                }
             fail += 1
             streak += 1
             if streak >= _FAIL_STREAK_STOP and not getattr(args, "only_failed", False):
-                save_ledger(notes_dir, led, expand)
+                if args.apply:
+                    save_ledger(notes_dir, led, expand)
                 print("\n⛔ 连续 {} 篇失败，判定通路级故障（限流/欠费/服务不可用），中止。\n"
-                      "   已完成的都在账本里，修好后重跑本命令会自动续上。".format(streak),
+                      "   {}".format(streak, resume_hint),
                       file=sys.stderr)
                 return 1
             continue
@@ -1047,7 +1055,8 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         # 写进去等于用坏数据覆盖好数据。宁可留旧的，让它下次再来。
         if new_n < old_n:
             print("   ❌ 新产出 {} 条 < 既有 {} 条，判定退化，不写盘".format(new_n, old_n), flush=True)
-            led["failed"][ck] = {"at": stamp, "reason": "fewer:{}<{}".format(new_n, old_n)}
+            if args.apply:
+                led["failed"][ck] = {"at": stamp, "reason": "fewer:{}<{}".format(new_n, old_n)}
             fail += 1
             streak += 1     # 退化多半也是抓全文失败退化成摘要级，同样按通路故障计
             continue
@@ -1063,6 +1072,8 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
             ", ".join("{}({})".format(s.heading, len(s.sentences)) for s in cr.sections)))
 
         if not args.apply:
+            ok += 1
+            streak = 0
             continue
 
         md_path = notes_dir / (entry.get("note_file") or "")
@@ -1077,13 +1088,7 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
             text = md_path.read_text(encoding="utf-8")
             new_text, o_lines, n_lines = replace_closeread(
                 text, ck, entry.get("note_line"), _render_closeread(cr))
-            # tmp 带 pid：固定名时两个进程会共用同一路径、互相截断（同 save_ledger 那条）
-            tmp = md_path.with_name("{}.tmp-{}".format(md_path.name, os.getpid()))
-            with open(tmp, "w", encoding="utf-8") as _f:
-                _f.write(new_text)
-                _f.flush()
-                os.fsync(_f.fileno())
-            tmp.replace(md_path)
+            _atomic_write_text(md_path, new_text)
             note = update_sidecar(sc_path, ck, cr)
         except Exception as e:                        # noqa: BLE001
             print("   ❌ 写盘失败：{}\n      备份在 {}，可用 restore 还原".format(e, bdir), flush=True)
@@ -1104,12 +1109,13 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         _save_ledger_or_shout(notes_dir, led, expand, ck, bdir)
         _attach_shots_best_effort(notes_dir, settings, led, {entry.get("note_file"): {ck}}, shot_cache)
 
-    try:
-        save_ledger(notes_dir, led, expand)
-    except Exception as e:                                # noqa: BLE001
-        logger.error("⛔ 收尾写账本失败（{}）：本轮成功 {} 篇的进度可能没落盘，"
-                     "下一轮会重跑它们。请修好磁盘/权限后重跑。", e, ok)
-        return 1
+    if args.apply:
+        try:
+            save_ledger(notes_dir, led, expand)
+        except Exception as e:                                # noqa: BLE001
+            logger.error("⛔ 收尾写账本失败（{}）：本轮成功 {} 篇的进度可能没落盘，"
+                         "下一轮会重跑它们。请修好磁盘/权限后重跑。", e, ok)
+            return 1
     print("\n完成：成功 {} / 失败 {}{}".format(
         ok, fail, "" if args.apply else "（干跑，未写盘）"))
     if ok and args.apply:

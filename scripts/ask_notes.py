@@ -71,7 +71,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar.paths import repo_path                                   # noqa: E402
-from src.scholar.schema import ScholarSettings                            # noqa: E402
+from src.scholar.settings import ScholarSettings, load_scholar_settings   # noqa: E402
 from src.scholar.embeddings import (                                      # noqa: E402
     EmbeddingClient, EmbeddingError, resolve_embedding_base_url,
 )
@@ -319,10 +319,11 @@ def _run_one(question: str, slug: str, *, qa_dir: Path, index: dict, titles: Dic
     print("   证据 {} 条 / {} 篇（相似度 {:.2f}~{:.2f}）".format(
         len(evidences), n_papers, evidences[-1].score, evidences[0].score))
 
-    # 当前筛选指纹接到覆盖说明（此前没传，认证行永远显示「尚未经召回认证」）
+    # 当前筛选指纹与评测目录接到覆盖说明，避免回退读取仓库默认目录
+    from src.scholar.filter_eval import eval_dir
     from src.scholar.workflow import filter_prompt_version
     _fp = filter_prompt_version(settings) if settings is not None else None
-    ctx = COV.build_context(index, certification_path=repo_path("config/filter_eval/certification.json"),
+    ctx = COV.build_context(index, filter_eval_dir=eval_dir(qa_dir.parent.parent),
                             current_filter_fingerprint=_fp)
     suff = COV.qa_dynamic_verdict(spec, store, embed_client, ctx.keeper_of)
     ctx.sufficiency = suff
@@ -720,9 +721,8 @@ def main() -> int:
     if not args.topics_config:
         args.topics_config = str(get_topics_file())
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
-    notes_dir = repo_path(settings.processing.notes_dir)
+    settings = load_scholar_settings(args.config, patch_gemini=False)
+    notes_dir = settings.processing.notes_dir
     qa_dir = Q.qa_dir_for(notes_dir)
     index_path = notes_dir / INDEX_NAME
 

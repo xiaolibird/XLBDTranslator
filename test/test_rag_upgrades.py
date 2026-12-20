@@ -622,7 +622,7 @@ def test_build_topics_audit_reports_residual_refs(tmp_path, monkeypatch, capsys)
         def from_env_file(cls, path):
             return cls()
 
-    monkeypatch.setattr(bt, "ScholarSettings", FakeScholarSettings)
+    monkeypatch.setattr(bt, "load_scholar_settings", lambda *a, **kw: FakeScholarSettings())
     monkeypatch.setattr(bt, "repo_path", lambda p: Path(p))
     monkeypatch.setattr(sys, "argv", [
         "build_topics.py", "--topics-config", str(cfg), "--audit",

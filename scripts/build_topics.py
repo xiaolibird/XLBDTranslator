@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import json                                                               # noqa: E402
 
 from src.scholar.paths import repo_path                                   # noqa: E402
-from src.scholar.schema import ScholarSettings                            # noqa: E402
+from src.scholar.settings import load_scholar_settings                    # noqa: E402
 from src.scholar.embeddings import (                                      # noqa: E402
     EmbeddingClient, EmbeddingError, resolve_embedding_base_url,
 )
@@ -193,13 +193,12 @@ def main() -> int:
             print("  {:<28} {}  [{} · 上限 {} 条]".format(s.slug, s.title, scope, s.max_evidence))
         return 0
 
-    cfg = repo_path(args.config)
-    settings = ScholarSettings.from_env_file(cfg) if cfg.exists() else ScholarSettings()
+    settings = load_scholar_settings(args.config, patch_gemini=False)
     # 覆盖说明里「筛选配置是否通过召回认证」要拿当前指纹比对认证记录
     # （coverage.load_certification 无指纹直接判未认证），此前没接线、永远显示「尚未认证」
     from src.scholar.workflow import filter_prompt_version
     filter_fp = filter_prompt_version(settings)
-    notes_dir = repo_path(settings.processing.notes_dir)
+    notes_dir = settings.processing.notes_dir
     index_path = notes_dir / INDEX_NAME
     db_path = notes_dir / DB_NAME
     topics_dir = notes_dir / T.TOPICS_DIRNAME
@@ -428,6 +427,7 @@ def main() -> int:
                     " ".join("--topic {}".format(s) for s in remaining)))
                 break
             print("▶ {}（{}）".format(spec.slug, spec.title))
+            from src.scholar.filter_eval import eval_dir
             try:
                 r = T.build_topic(
                     spec, store=store, embed_client=embed_client, llm=llm, index=index,
@@ -436,7 +436,7 @@ def main() -> int:
                     bucket_bonus=args.bucket_bonus,
                     model=args.model, dry_run=args.dry_run,
                     force_synthesize=args.force_synthesize,
-                    certification_path=repo_path("config/filter_eval/certification.json"),
+                    filter_eval_dir=eval_dir(notes_dir),
                     filter_fingerprint=filter_fp,
                 )
             except T.TopicError as e:
@@ -446,21 +446,16 @@ def main() -> int:
                 r = T.TopicResult(slug=spec.slug, status="failed",
                                   error="{}: {}".format(type(e).__name__, e))
             results.append(r)
-            # Y2：跨触发失败冷却记忆——无论本次是全量构建、--topic 显式指定还是 P2
-            # 路由触发，失败都登记、成功都清除，这样"是否在冷却"的判断不依赖谁触发
-            # 了这次合成。dry-run 下 status 恒为 skipped（build_topic 在调 LLM 前就
-            # 提前返回），自然不会走到这两支，不需要额外的 not args.dry_run 判断。
-            if r.status == "failed":
-                T.record_topic_failure(topics_dir, spec.slug)
-            elif r.status in ("new", "merged"):
-                T.record_topic_success(topics_dir, spec.slug)
-            # conflict 对连败计数保持**中性**：预检短路后它根本没打 LLM，既不证明
-            # provider 恢复（不能清零——否则交替出现的 conflict 会把真实的链耗尽
-            # 连败打断），也不是 provider 故障（不能累加）。
+            # 只有实际构建才更新跨批次冷却记录。
+            if not args.dry_run:
+                if r.status == "failed":
+                    T.record_topic_failure(topics_dir, spec.slug)
+                elif r.status in ("new", "merged"):
+                    T.record_topic_success(topics_dir, spec.slug)
+            # 未调用 LLM 的页面无法证明服务已恢复，保留连败次数。
             if r.status == "failed":
                 streak += 1
-            elif r.status not in ("conflict", "insufficient"):
-                # 存根页同样没打 LLM：对连败计数中性（既不证明 provider 恢复，也不是故障）
+            elif r.status not in ("conflict", "insufficient", "skipped"):
                 streak = 0
             print("  " + _fmt(r))
 

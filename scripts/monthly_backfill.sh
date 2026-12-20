@@ -56,3 +56,4 @@ for idx in $(seq "$start" "$end"); do
   fi
 done
 echo "完成: 成功 $ok / 失败 $fail  → 每月札记见 output/scholar_notes/digest_YYYY-MM.{md,docx}"
+[[ $fail -eq 0 ]] || exit 1
