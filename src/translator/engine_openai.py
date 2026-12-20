@@ -717,11 +717,12 @@ class OpenAICompatibleTranslator(BaseTranslator):
             if hit is not None or miss is not None:
                 logger.debug(f"💾 DeepSeek 前缀缓存: hit={hit} miss={miss} tokens")
             content = parsed['choices'][0]['message']['content']
-            if not isinstance(content, str):
-                return json.dumps(content, ensure_ascii=False)
-            return content.strip()
         except Exception as e:
             raise APIError(f"OpenAI-compatible response parse failed: {e}")
+
+        if content is None or (isinstance(content, str) and not content.strip()):
+            raise APIError("OpenAI-compatible response returned empty content")
+        return content.strip() if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
     def _strip_code_fences(self, text: str) -> str:
         # 先按整串包裹匹配（贪婪，内容含内嵌 ``` 也安全）；不中再宽松搜索首个

@@ -12,6 +12,7 @@ from ..utils.logger import logger
 from datetime import datetime
 from ..utils.file import create_output_directory, get_file_hash
 from ..translator import GeminiTranslator, OpenAICompatibleTranslator, CheckpointManager
+from ..translator.fallback import classify_fatal
 from ..parser.loader import load_document_structure as parse_document
 from ..parser.helpers import is_likely_chinese
 from ..renderer.markdown import MarkdownRenderer
@@ -77,9 +78,8 @@ def _emergency_save_handler(signum, frame):
         # translate_books.py 的中断分支/汇总）有机会执行。此前 SIG_DFL+kill
         # 直接终结进程，那些分支永不可达。
         raise KeyboardInterrupt("用户中断（已紧急保存）")
-    # SIGTERM：恢复默认行为并正常终止
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
+    # SIGTERM 保留终止退出码，让 execute 的 finally 释放资源。
+    raise SystemExit(128 + signum)
 
 
 class TranslationWorkflow:
@@ -103,8 +103,6 @@ class TranslationWorkflow:
             settings: 全局设置对象，包含所有配置信息
             progress_callback: 进度回调函数 (stage, progress, message)
         """
-        global _current_workflow
-        
         self.settings = settings
         self.file_path = settings.files.document_path
         self.file_hash = get_file_hash(self.file_path)
@@ -131,16 +129,7 @@ class TranslationWorkflow:
         # 文档标题（原文和译文）
         self.doc_title: str = Path(self.file_path.name).stem  # 文件名（去后缀）
         self.translated_doc_title: str = ""  # 翻译后的文档标题
-        
-        # 注册信号处理器（用于紧急保存）
-        _current_workflow = self
-        try:
-            signal.signal(signal.SIGTERM, _emergency_save_handler)
-            signal.signal(signal.SIGINT, _emergency_save_handler)
-            logger.debug("✅ 已注册紧急保存信号处理器 (SIGTERM/SIGINT)")
-        except Exception as e:
-            logger.warning(f"⚠️ 无法注册信号处理器: {e}")
-    
+
     def _emergency_save(self) -> None:
         """紧急保存当前状态（用于信号处理）"""
         logger.warning("🆘 执行紧急保存...")
@@ -213,12 +202,20 @@ class TranslationWorkflow:
 
     def execute(self) -> None:
         """执行完整的翻译工作流"""
-        logger.info(f"🚀 开始处理文档: {self.file_path.name}")
-        mode_name = getattr(self.settings.processing.translation_mode_entity, 'name', 'Default') if self.settings.processing.translation_mode_entity else 'Default'
-        logger.info(f"   - 翻译模式: {mode_name}")
-        logger.info(f"   - 项目标识 (Hash): {self.project_name}")
-        
+        global _current_workflow
+        previous_handlers = {}
+        main_thread = threading.current_thread() is threading.main_thread()
         try:
+            if main_thread:
+                _current_workflow = self
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    previous_handlers[sig] = signal.signal(sig, _emergency_save_handler)
+
+            logger.info(f"🚀 开始处理文档: {self.file_path.name}")
+            mode_name = getattr(self.settings.processing.translation_mode_entity, 'name', 'Default')
+            logger.info(f"   - 翻译模式: {mode_name}")
+            logger.info(f"   - 项目标识 (Hash): {self.project_name}")
+
             # 0. 参数优化：根据translator provider调整batch_size
             self._optimize_batch_size_for_provider()
 
@@ -261,20 +258,16 @@ class TranslationWorkflow:
             try:
                 self._post_translate_titles()
             except Exception as e:
-                from ..translator.fallback import classify_fatal
                 if classify_fatal(e) == 'hard':
                     raise
                 logger.warning(
                     f"⚠️ 标题翻译阶段失败（非致命，已降级为标题保留原文，继续渲染）: {e}"
                 )
 
-            # 8. 清理资源
-            self._cleanup_resources()
-
-            # 9. 渲染最终文档
+            # 8. 渲染最终文档
             self._render_output()
 
-            # 10. 收尾汇总：产物清单 + 按质检结果如实收尾（不再无条件庆祝）
+            # 9. 收尾汇总：产物清单 + 按质检结果如实收尾（不再无条件庆祝）
             logger.info("=" * 60)
             failed_n = getattr(self, 'still_failed_count', 0)
             if failed_n:
@@ -291,6 +284,14 @@ class TranslationWorkflow:
         except Exception as e:
             logger.error(f"❌ 翻译工作流执行失败: {e}")
             raise
+        finally:
+            try:
+                self._cleanup_resources()
+            finally:
+                if main_thread:
+                    _current_workflow = None
+                    for sig, handler in previous_handlers.items():
+                        signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
     
     def _load_document(self) -> None:
         """
@@ -565,18 +566,13 @@ class TranslationWorkflow:
         glossary_merged_path = self.project_dir / "glossary_merged.json"
         glossary_path = self.project_dir / "glossary.json"
         
-        # 优先使用合并的术语表
-        if glossary_merged_path.exists():
-            glossary_path = glossary_merged_path
-        
-        # 尝试加载已有术语表
-        glossary_loaded = False
-        if glossary_path.exists():
+        # 优先读取合并的术语表，重新提取的结果单独保存。
+        cached_path = glossary_merged_path if glossary_merged_path.exists() else glossary_path
+        if cached_path.exists():
             try:
-                with open(glossary_path, 'r', encoding='utf-8') as gf:
+                with open(cached_path, 'r', encoding='utf-8') as gf:
                     self.glossary = json.load(gf)
-                logger.info(f"📚 从缓存加载已有术语表 ({len(self.glossary)} 条) -> {glossary_path}")
-                glossary_loaded = True
+                logger.info(f"📚 从缓存加载已有术语表 ({len(self.glossary)} 条) -> {cached_path}")
                 
                 # 如果配置为跳过预翻译，直接返回
                 if self.settings.processing.skip_pretranslate_if_glossary_exists:
@@ -613,15 +609,58 @@ class TranslationWorkflow:
             logger.info("📦 使用传统术语表提取模式（预翻译完成后一次性提取）")
             self._generate_glossary_traditional(pre_count, glossary_path)
     
+    def _pretranslate_batch(self, batch: SegmentList) -> None:
+        """仅翻译未完成的片段，保留可供术语提取的已有译文。"""
+        pending = [seg for seg in batch if not seg.is_translated]
+        if not pending:
+            return
+
+        context = self._get_context_from_memory(pending[0], self.settings.processing.max_context_length)
+        try:
+            results = self.translator.translate_batch(pending, context=context)
+        except Exception as e:
+            if classify_fatal(e) == 'hard':
+                raise
+            logger.warning(f"⚠️ 预翻译批次失败，继续处理后续片段: {e}")
+            for seg in pending:
+                if not seg.is_translated:
+                    seg.translated_text = f"[Failed: {e}]"
+                    if self.checkpoint:
+                        self.checkpoint.mark_segment_failed(seg.segment_id, str(e))
+            return
+
+        for seg, text in zip(pending, results):
+            seg.translated_text = text
+            if self.checkpoint and seg.is_translated:
+                self.checkpoint.mark_segment_completed(seg.segment_id)
+            if isinstance(text, str) and text.startswith("[Failed: Blocked"):
+                try:
+                    self._record_blocked_segments([seg], reason=text)
+                except Exception:
+                    logger.debug("Failed to record blocked segment")
+
+    def _save_glossary(self, glossary_path: Path, *, final: bool) -> None:
+        """阶段结果仅写入临时术语表，正常收尾后原子替换正式文件。"""
+        if not self.glossary:
+            return
+        partial_path = glossary_path.with_name("glossary.partial.json")
+        try:
+            with partial_path.open("w", encoding="utf-8") as gf:
+                json.dump(self.glossary, gf, ensure_ascii=False, indent=2)
+            if final:
+                os.replace(partial_path, glossary_path)
+                logger.info(f"💾 术语表已保存到: {glossary_path}")
+        except OSError as e:
+            logger.warning(f"⚠️ 保存术语表失败: {e}")
+
     def _generate_glossary_progressive(self, pre_count: int, glossary_path) -> None:
         """渐进式术语表生成：每个 batch 翻译后立即提取并合并"""
         pre_segments = self.all_segments[:pre_count]
         pending_pre = [seg for seg in pre_segments if not seg.is_translated]
         
-        if not pending_pre:
-            logger.info("⚪ 所有预翻译片段已完成，跳过")
+        if not pre_segments:
             return
-        
+
         logger.info(f"🧪 渐进式预翻译与术语表提取")
         logger.info(f"   - 计划预翻译: {pre_count} 个片段")
         logger.info(f"   - 待处理: {len(pending_pre)} 个片段")
@@ -638,38 +677,18 @@ class TranslationWorkflow:
         max_terms = self.settings.processing.glossary_max_terms
         stop_threshold = self.settings.processing.glossary_stop_threshold
         
-        for i in range(0, len(pending_pre), batch_size):
-            batch = pending_pre[i:i+batch_size]
+        # 断点中的预译段仍参与提取，避免续跑时丢失前几批的术语。
+        total_batches = (len(pre_segments) + batch_size - 1) // batch_size
+        for i in range(0, len(pre_segments), batch_size):
+            batch = pre_segments[i:i+batch_size]
             batch_num = i // batch_size + 1
-            total_batches = (len(pending_pre) + batch_size - 1) // batch_size
-            
             logger.info(f"🔄 处理 Batch {batch_num}/{total_batches} ({len(batch)} 个片段)...")
-            
-            # 1. 翻译当前 batch
-            context = ""
-            if batch:
-                context = self._get_context_from_memory(
-                    batch[0],
-                    self.settings.processing.max_context_length
-                )
-            
-            batch_results = self.translator.translate_batch(batch, context=context)
-            for seg, t in zip(batch, batch_results):
-                seg.translated_text = t
-                # 预翻译阶段也标记完成状态（如果启用了 checkpoint）
-                if self.checkpoint and t and not contains_failed_marker(t):
-                    self.checkpoint.mark_segment_completed(seg.segment_id)
-                # 记录被阻断的段落以便人工复核
-                if isinstance(t, str) and t.startswith("[Failed: Blocked"):
-                    try:
-                        self._record_blocked_segments([seg], reason=t)
-                    except Exception:
-                        logger.debug("Failed to record blocked segment")
-            
-            # 2. 从当前 batch 提取术语表
-            if hasattr(self.translator, 'extract_glossary'):
+
+            self._pretranslate_batch(batch)
+            translated = [seg for seg in batch if seg.is_translated]
+            if translated and hasattr(self.translator, 'extract_glossary'):
                 try:
-                    batch_glossary = self.translator.extract_glossary(batch)
+                    batch_glossary = self.translator.extract_glossary(translated)
                     
                     # 合并到总术语表，统计新增数量
                     before_count = len(self.glossary)
@@ -707,6 +726,8 @@ class TranslationWorkflow:
                                 consecutive_low_batches = 0  # 重置计数
                     
                 except Exception as e:
+                    if classify_fatal(e) == 'hard':
+                        raise
                     logger.warning(f"⚠️ Batch {batch_num} 术语提取失败: {e}")
 
             # 4. 保存阶段性结果——按主循环同款 checkpoint_interval 取模节流：
@@ -717,28 +738,16 @@ class TranslationWorkflow:
                 self._save_structure_map(self.all_segments)
                 if self.checkpoint:
                     self.checkpoint.save_checkpoint()
-                if self.glossary:
-                    try:
-                        with open(glossary_path, 'w', encoding='utf-8') as gf:
-                            json.dump(self.glossary, gf, ensure_ascii=False, indent=2)
-                    except Exception as e:
-                        logger.warning(f"⚠️ 保存阶段性术语表失败: {e}")
+                self._save_glossary(glossary_path, final=False)
 
         # 循环外补一次最终保存：覆盖非整 interval 的尾批与 max_terms/饱和
         # 两个 break 提前退出路径，保证断点完整
         self._save_structure_map(self.all_segments)
         if self.checkpoint:
             self.checkpoint.save_checkpoint()
-        if self.glossary:
-            try:
-                with open(glossary_path, 'w', encoding='utf-8') as gf:
-                    json.dump(self.glossary, gf, ensure_ascii=False, indent=2)
-            except Exception as e:
-                logger.warning(f"⚠️ 保存最终术语表失败: {e}")
+        self._save_glossary(glossary_path, final=True)
 
-        # 最终统计
         if self.glossary:
-            logger.info(f"💾 术语表已保存到: {glossary_path}")
             logger.info(f"🔥 渐进式提取完成，共 {len(self.glossary)} 条术语")
             # 显示前 5 条术语作为示例
             for idx, (k, v) in enumerate(list(self.glossary.items())[:5], 1):
@@ -757,30 +766,10 @@ class TranslationWorkflow:
             logger.info(f"🧪 预翻译前 {pre_count} 个片段以构建术语表...")
             logger.info(f"   - 使用基础缓存（无 mode、无 glossary）")
             
-            # 为预翻译片段提供上下文（同步方式，使用原文作为上下文）
-            translations = []
             batch_size = self.settings.processing.batch_size
             for i in range(0, len(pending_pre), batch_size):
-                batch = pending_pre[i:i+batch_size]
-                context = ""
-                if batch:
-                    context = self._get_context_from_memory(
-                        batch[0],
-                        self.settings.processing.max_context_length
-                    )
-                batch_results = self.translator.translate_batch(batch, context=context)
-                translations.extend(batch_results)
-            
-            for seg, t in zip(pending_pre, translations):
-                seg.translated_text = t
-                # 传统预翻译阶段也标记完成状态（如果启用了 checkpoint）
-                if self.checkpoint and t and not contains_failed_marker(t):
-                    self.checkpoint.mark_segment_completed(seg.segment_id)
-                if isinstance(t, str) and t.startswith("[Failed: Blocked"):
-                    try:
-                        self._record_blocked_segments([seg], reason=t)
-                    except Exception:
-                        logger.debug("Failed to record blocked segment")
+                self._pretranslate_batch(pending_pre[i:i+batch_size])
+
             self._save_structure_map(self.all_segments)
             if self.checkpoint:
                 self.checkpoint.save_checkpoint()
@@ -788,26 +777,19 @@ class TranslationWorkflow:
         # 提取术语表（若翻译器实现了该方法）
         if hasattr(self.translator, 'extract_glossary'):
             try:
-                self.glossary = self.translator.extract_glossary(pre_segments)
+                translated = [seg for seg in pre_segments if seg.is_translated]
+                self.glossary = self.translator.extract_glossary(translated) if translated else {}
             except Exception as e:
+                if classify_fatal(e) == 'hard':
+                    raise
                 logger.warning(f"⚠️ 提取术语表失败: {e}")
                 self.glossary = {}
         else:
             logger.info("ℹ️ 翻译器不支持术语表提取，跳过此步骤")
             self.glossary = {}
         
-        # 持久化术语表
-        if self.glossary:
-            try:
-                with open(glossary_path, 'w', encoding='utf-8') as gf:
-                    json.dump(self.glossary, gf, ensure_ascii=False, indent=2)
-                logger.info(f"💾 术语表已保存到: {glossary_path}")
-                logger.info(f"🔥 已生成术语表，包含 {len(self.glossary)} 条术语")
-            except Exception as e:
-                logger.warning(f"⚠️ 保存术语表失败: {e}")
-        else:
-            logger.info("⚪ 未生成有效术语表")
-    
+        self._save_glossary(glossary_path, final=True)
+
     def _initialize_checkpoint(self) -> None:
         """初始化断点续传管理器"""
         self.checkpoint = CheckpointManager(self.settings)
@@ -1129,7 +1111,6 @@ class TranslationWorkflow:
                 # [Failed:]，execute 仍照常质检+渲染出一本几乎全失败的成品、
                 # 退出码正常。本批已标记失败并落盘（保住进度）后立即 break，
                 # 交给循环收尾统一 raise，让 execute 感知 provider 已不可用。
-                from src.translator.fallback import classify_fatal
                 if classify_fatal(e) == 'hard' or consecutive_failures >= CONSECUTIVE_FAILURE_THRESHOLD:
                     fatal_exc = e
                     break
@@ -1324,15 +1305,7 @@ class TranslationWorkflow:
         lock = threading.Lock()
         stats = {"success": 0, "processed": 0, "completed_batches": 0, "consecutive_zero_success": 0}
 
-        # 连续 0 成功熔断阈值：与同步路径 _run_sync_batches 的
-        # CONSECUTIVE_FAILURE_THRESHOLD 同款语义，兜底 engine 不抛异常、只把
-        # 结果降级成 "[Failed: ...]" 字符串正常 return 的持续性故障（如结构化
-        # 输出缺失 id 兜底键、Gemini 重试耗尽后返回占位字符串）——这类故障
-        # classify_fatal 拿不到异常对象，下面的 fatal_holder 硬性致命错误
-        # 短路永不命中，224 批全会照常发真实请求、每批还带内部重试，直到
-        # _quality_check 才发现整本书都是 [Failed:]。批次并发执行、完成顺序
-        # 不严格按派发顺序，这里的“连续”是按完成顺序统计的近似值，与同步路径
-        # 严格串行的语义略有差异，但足以在持续性故障下及时止损。
+        # 按批次完成顺序累计连续失败，异常和整批失败标记共享计数。
         CONSECUTIVE_FAILURE_THRESHOLD = 3
 
         # provider 致命错误（欠费/认证/模型下线）的全书级短路点：
@@ -1422,13 +1395,6 @@ class TranslationWorkflow:
 
                         stats["completed_batches"] += 1
 
-                        # 连续 0 成功熔断：engine 把整批降级成 [Failed:] 字符串
-                        # 正常 return，不会走下面的 except 分支，只能在这里统计。
-                        # batch_success==0 才计入连续失败（不清零），只要本批
-                        # 有成功即清零；达阈值时补一个代表性 APIError 写入
-                        # fatal_holder，复用上面 1281 行现成的短路分支——后续
-                        # 尚未拿到 semaphore 的批次会被拦掉，不必再对已知报废
-                        # 的 provider 发真实请求。
                         if batch_success == 0:
                             stats["consecutive_zero_success"] += 1
                             if (
@@ -1437,7 +1403,7 @@ class TranslationWorkflow:
                             ):
                                 fatal_holder["exc"] = APIError(
                                     f"连续 {stats['consecutive_zero_success']} 批翻译 0 成功"
-                                    "（engine 未抛异常，[Failed:] 字符串降级），熔断终止"
+                                    "，熔断终止"
                                 )
                         else:
                             stats["consecutive_zero_success"] = 0
@@ -1457,18 +1423,15 @@ class TranslationWorkflow:
                 except Exception as e:
                     logger.error(f"❌ 批次 {batch_idx} 失败: {e}")
 
-                    # 硬性致命错误（classify_fatal=='hard'：402 欠费/401 认证/404 模型下线）
-                    # 记入 fatal_holder：本批仍按现逻辑标记失败并保存（保住已有进度），
-                    # 但收尾时必须整体短路，不能让后续批次继续空转烧配额。
-                    from src.translator.fallback import classify_fatal
-                    is_hard_fatal = classify_fatal(e) == 'hard'
-                    if is_hard_fatal:
-                        fatal_holder["exc"] = e
-
-                    # 标记失败（线程安全）。与同步路径同款守卫：只把尚未成功的段
-                    # 标记失败，不覆写本批已算出的译文（否则视觉批一段 429 会把
-                    # 同批其余已付费译文销毁并落盘）
                     with lock:
+                        stats["consecutive_zero_success"] += 1
+                        if not fatal_holder["exc"] and (
+                            classify_fatal(e) == 'hard'
+                            or stats["consecutive_zero_success"] >= CONSECUTIVE_FAILURE_THRESHOLD
+                        ):
+                            fatal_holder["exc"] = e
+
+                        # 保留本批已经成功的译文。
                         for seg in batch:
                             if not seg.translated_text or contains_failed_marker(seg.translated_text):
                                 seg.translated_text = f"[Failed: {str(e)}]"
@@ -1486,7 +1449,7 @@ class TranslationWorkflow:
                         # 上面的短路分支拦掉，可能再也不会有机会走到常规的
                         # 按间隔落盘，必须保证这一刻的进度先落地。
                         interval = max(1, getattr(self.settings.processing, 'checkpoint_interval', 1))
-                        if is_hard_fatal or stats["completed_batches"] % interval == 0:
+                        if fatal_holder["exc"] or stats["completed_batches"] % interval == 0:
                             try:
                                 self._save_structure_map(self.all_segments)
                                 self.checkpoint.save_checkpoint()

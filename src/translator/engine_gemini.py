@@ -292,8 +292,12 @@ class GeminiTranslator(BaseTranslator):
     def _configure_api(self):
         """配置 Gemini API"""
         try:
-            # Gemini Developer API
-            self._client = genai.Client(api_key=self.settings.api.gemini_api_key)
+            options = {}
+            if hasattr(types, "HttpOptions"):
+                options["http_options"] = types.HttpOptions(
+                    timeout=int(self.settings.processing.request_timeout * 1000)
+                )
+            self._client = genai.Client(api_key=self.settings.api.gemini_api_key, **options)
         except Exception as e:
             raise APIAuthenticationError(
                 "Failed to configure Gemini API. Check your API key.",

@@ -17,6 +17,9 @@ from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# 空译文不入表，空串专用于整段译文已放在首块的后续叶子。
+_CLEAR_LEAF_MARKER = ""
+
 
 class EPUBRenderer:
     """
@@ -425,6 +428,14 @@ class EPUBRenderer:
             {normalized_original_text: translated_text}
         """
         translation_map: Dict[str, str] = {}
+        mismatches = 0
+
+        def _put_real(key: str, value: str) -> bool:
+            if not key:
+                return False
+            if key not in translation_map or translation_map[key] == _CLEAR_LEAF_MARKER:
+                translation_map[key] = value
+            return translation_map.get(key) == value
 
         for seg in segments:
             # 跳过图片类型
@@ -440,46 +451,31 @@ class EPUBRenderer:
             # 策略1: 先尝试完整匹配（优先级最高）
             # 这样可以保留完整的译文，避免段落拆分导致的丢失
             normalized_full = self._normalize_text(original)
-            if normalized_full and normalized_full not in translation_map:
-                translation_map[normalized_full] = translated
+            _put_real(normalized_full, translated)
 
             # 策略2: 将长文本拆分为段落进行匹配（作为备选）
             # 因为 parser 按段落 yield，而 segment 可能合并了多个段落
             original_paragraphs = [
                 p.strip() for p in original.split("\n\n") if p.strip()
             ]
-            translated_paragraphs = (
-                [p.strip() for p in translated.split("\n\n") if p.strip()]
-                if translated
-                else []
-            )
+            translated_paragraphs = [
+                p.strip() for p in translated.split("\n\n") if p.strip()
+            ]
+            if len(original_paragraphs) != len(translated_paragraphs):
+                mismatches += 1
+                if original_paragraphs:
+                    head_key = self._normalize_text(original_paragraphs[0])
+                    if _put_real(head_key, translated):
+                        for source in original_paragraphs[1:]:
+                            key = self._normalize_text(source)
+                            if key:
+                                translation_map.setdefault(key, _CLEAR_LEAF_MARKER)
+            else:
+                for source, target in zip(original_paragraphs, translated_paragraphs):
+                    _put_real(self._normalize_text(source), target)
 
-            # 逐段落建立映射，处理段落数不一致的情况
-            max_paras = max(len(original_paragraphs), len(translated_paragraphs))
-
-            for i in range(max_paras):
-                orig_para = (
-                    original_paragraphs[i] if i < len(original_paragraphs) else ""
-                )
-                trans_para = (
-                    translated_paragraphs[i] if i < len(translated_paragraphs) else ""
-                )
-
-                if orig_para and trans_para:
-                    normalized = self._normalize_text(orig_para)
-                    if normalized and normalized not in translation_map:
-                        translation_map[normalized] = trans_para
-                elif not orig_para and trans_para:
-                    # 译文段落多于原文段落的情况（可能是翻译扩展）
-                    # 将多余的译文附加到最后一个原文段落的译文中
-                    if original_paragraphs:
-                        last_orig_normalized = self._normalize_text(
-                            original_paragraphs[-1]
-                        )
-                        if last_orig_normalized in translation_map:
-                            # 追加到已有译文
-                            translation_map[last_orig_normalized] += "\n\n" + trans_para
-
+        if mismatches:
+            self.logger.warning(f"有 {mismatches} 个片段的原译文段数不一致，完整译文放在首段")
         return translation_map
 
     def _replace_text_in_html(
@@ -601,6 +597,10 @@ class EPUBRenderer:
         # 查找翻译
         translated_text = translation_map.get(normalized_text)
 
+        if translated_text == _CLEAR_LEAF_MARKER:
+            tag.clear()
+            return True
+
         if not translated_text:
             # 尝试模糊匹配（处理小差异）
             translated_text = self._fuzzy_match(normalized_text, translation_map)
@@ -649,7 +649,7 @@ class EPUBRenderer:
         if cache_key not in cache:
             index = []
             for orig, trans in translation_map.items():
-                if len(orig) >= 10:
+                if len(orig) >= 10 and trans != _CLEAR_LEAF_MARKER:
                     index.append((orig, trans, self._sim_profile(orig)))
             cache[cache_key] = index
         index = cache[cache_key]

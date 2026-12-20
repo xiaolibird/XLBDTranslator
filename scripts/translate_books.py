@@ -24,7 +24,6 @@
 import argparse
 import sys
 import time
-import traceback
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -47,7 +46,10 @@ def collect_books(paths: list[str]) -> list[Path]:
         p = Path(raw).expanduser()
         if p.is_dir():
             candidates = sorted(
-                f for f in p.rglob('*') if f.suffix.lower() in SUPPORTED_SUFFIXES
+                f for f in p.rglob('*')
+                if f.suffix.lower() in SUPPORTED_SUFFIXES
+                and not f.stem.endswith(('_Translated', '_Translated_mobile'))
+                and f.is_file()
             )
         elif p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES:
             candidates = [p]
@@ -118,8 +120,12 @@ def main() -> int:
         try:
             settings = build_settings(args, book)
             setup_logging(settings)
-            TranslationWorkflow(settings).execute()
-            results.append((book, 'ok', time.monotonic() - start, ''))
+            workflow = TranslationWorkflow(settings)
+            workflow.execute()
+            failed = workflow.still_failed_count
+            status = 'partial' if failed else 'ok'
+            detail = f'仍有 {failed} 段翻译失败' if failed else ''
+            results.append((book, status, time.monotonic() - start, detail))
         except KeyboardInterrupt:
             results.append((book, 'interrupted', time.monotonic() - start, '用户中断'))
             print("\n⚠️  用户中断，停止队列（已完成部分见汇总；重跑同一命令可断点续传）")
@@ -130,14 +136,14 @@ def main() -> int:
             logger.opt(exception=True).error("💥 本书翻译失败，继续下一本: {}", str(e))
 
     print(f"\n{'=' * 70}\n📊 批量翻译汇总\n{'=' * 70}")
-    icon = {'ok': '✅', 'failed': '❌', 'interrupted': '⏸️'}
+    icon = {'ok': '✅', 'partial': '⚠️', 'failed': '❌', 'interrupted': '⏸️'}
     for book, status, seconds, detail in results:
         line = f"{icon[status]} {book.name}  ({seconds / 60:.1f} 分钟)"
         if detail:
             line += f"  —— {detail[:160]}"
         print(line)
     n_ok = sum(1 for r in results if r[1] == 'ok')
-    print(f"\n完成 {n_ok}/{len(books)} 本" + ("" if n_ok == len(books) else "；失败/未跑的书重跑同一命令即可续传"))
+    print(f"\n完成 {n_ok}/{len(books)} 本" + ("" if n_ok == len(books) else "；未完成的书重跑同一命令即可续传"))
     return 0 if n_ok == len(books) else 1
 
 
