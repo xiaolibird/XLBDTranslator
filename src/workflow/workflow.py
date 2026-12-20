@@ -13,7 +13,7 @@ from datetime import datetime
 from ..utils.file import create_output_directory, get_file_hash
 from ..translator import GeminiTranslator, OpenAICompatibleTranslator, CheckpointManager
 from ..translator.fallback import classify_fatal
-from ..parser.loader import load_document_structure as parse_document
+from ..parser.loader import DocumentLoader
 from ..parser.helpers import is_likely_chinese
 from ..renderer.markdown import MarkdownRenderer
 
@@ -114,6 +114,7 @@ class TranslationWorkflow:
             self.project_name
         )
         self.structure_path = self.project_dir / "structure_map.json"
+        self.loader = DocumentLoader(settings)
         
         # 核心组件（延迟初始化）
         self.all_segments: Optional[SegmentList] = None
@@ -225,11 +226,9 @@ class TranslationWorkflow:
 
             # 2. 加载文档结构
             self._load_document()
-            segment_count = len(self.all_segments) if self.all_segments else 0
 
             # 3. 生成术语表（通过预翻译，强制同步模式）
             self._generate_glossary()
-            glossary_size = len(self.glossary) if self.glossary else 0
             
             # 4. 术语表编辑交互（如果启用）
             if self.settings.processing.enable_glossary_edit and self.glossary:
@@ -294,60 +293,11 @@ class TranslationWorkflow:
                         signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
     
     def _load_document(self) -> None:
-        """
-        Load 阶段：加载文档结构到内存
-
-        优先级：
-        1. 从 structure_map.json 加载（包含翻译状态）
-        2. 解析原始文档生成新结构
-        """
-        logger.info("📖 加载文档结构...")
-        
-        # 1. 尝试从 structure_map.json 加载
-        if self.structure_path.exists() and self.settings.processing.enable_cache:
-            try:
-                with open(self.structure_path, 'r', encoding='utf-8') as f:
-                    raw_data = json.load(f)
-                    segments = [ContentSegment(**item) for item in raw_data]
-                    logger.info(f"📦 从结构文件加载 {len(segments)} 个片段")
-                    self.all_segments = segments
-                    self._build_segment_index()  # 构建快速索引
-                    logger.info(f"✅ 已加载 {len(self.all_segments)} 个内容片段")
-                    return
-            except Exception as e:
-                # 重解析会把所有 translated_text 归空并覆盖本文件——先把坏文件
-                # 改名保留现场，人工仍有机会从中找回已付费的译文。
-                corrupt_path = self.structure_path.with_name(
-                    f"{self.structure_path.name}.corrupt-{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                )
-                try:
-                    os.replace(self.structure_path, corrupt_path)
-                    logger.error(
-                        f"❌ structure_map.json 损坏（{e}），将重新解析原文档——"
-                        f"已有译文可能丢失！坏文件已保留至 {corrupt_path}，可人工找回"
-                    )
-                except OSError as mv_err:
-                    logger.error(
-                        f"❌ structure_map.json 损坏（{e}）且保留现场失败（{mv_err}），"
-                        f"将重新解析原文档——已有译文可能丢失！"
-                    )
-        
-        # 2. 重新解析文档
-        logger.info("⚙️ 解析文档结构...")
-        segments = parse_document(self.file_path, self.structure_path, self.settings)
-        
-        if segments:
-            logger.info(f"✅ 解析完成，生成 {len(segments)} 个片段")
-            # parse_document 内部的 pipeline 已把同一份数据写到 structure_path，
-            # 此处不再第三次全量落盘
-            self.all_segments = segments
-            self._build_segment_index()  # 构建快速索引
-        else:
-            logger.error("❌ 文档解析失败")
-            raise TranslationError("文档解析失败，未生成任何内容片段")
-        
+        """加载文档结构和已有译文，建立段落索引。"""
+        self.all_segments = self.loader.load_document(self.file_path, self.structure_path)
+        self._build_segment_index()
         logger.info(f"✅ 已加载 {len(self.all_segments)} 个内容片段")
-    
+
     def _initialize_translator(self) -> None:
         """初始化翻译器和缓存管理器"""
         provider = (getattr(self.settings.api, 'translator_provider', 'gemini') or 'gemini').lower()
@@ -371,7 +321,12 @@ class TranslationWorkflow:
             ]
         if fallback_chain:
             self.cache_manager = None
-            self.translator = FallbackTranslator(self.settings, [provider] + fallback_chain)
+            self.translator = FallbackTranslator(
+                self.settings,
+                [provider] + fallback_chain,
+                project_id=self.project_name,
+                project_dir=self.project_dir,
+            )
             logger.info(f"✅ 回退翻译器已初始化: {provider} → {' → '.join(fallback_chain)}")
             return
 
@@ -379,19 +334,28 @@ class TranslationWorkflow:
             # 创建缓存管理器（如果启用 Gemini Context Caching）
             if self.settings.processing.enable_gemini_caching:
                 from ..translator.support import CachePersistenceManager
-                self.cache_manager = CachePersistenceManager(self.settings)
+                self.cache_manager = CachePersistenceManager(
+                    self.settings, project_id=self.project_name, project_dir=self.project_dir
+                )
                 logger.info("✅ Gemini 缓存管理器已初始化")
 
-            # GeminiTranslator currently does not accept cache_manager in constructor;
-            # keep cache_manager on the workflow and pass where needed inside translator.
-            self.translator = GeminiTranslator(self.settings)
+            self.translator = GeminiTranslator(
+                self.settings,
+                cache_manager=self.cache_manager,
+                project_id=self.project_name,
+                project_dir=self.project_dir,
+            )
             logger.info("✅ Gemini 翻译器已初始化")
             return
 
         if provider in OPENAI_COMPATIBLE_PROVIDERS:
             # OpenAI-compatible provider (DeepSeek)
             self.cache_manager = None
-            self.translator = OpenAICompatibleTranslator(self.settings)
+            self.translator = OpenAICompatibleTranslator(
+                self.settings,
+                project_id=self.project_name,
+                project_dir=self.project_dir,
+            )
             logger.info(f"✅ OpenAI-compatible 翻译器已初始化 (provider={provider})")
             return
 
@@ -399,7 +363,11 @@ class TranslationWorkflow:
             # Claude Agent (headless CLI)：走本机 claude 订阅，通常作为回退链兜底
             from ..translator import ClaudeAgentTranslator
             self.cache_manager = None
-            self.translator = ClaudeAgentTranslator(self.settings)
+            self.translator = ClaudeAgentTranslator(
+                self.settings,
+                project_id=self.project_name,
+                project_dir=self.project_dir,
+            )
             logger.info("✅ Claude Agent 翻译器已初始化 (headless CLI)")
             return
 
@@ -407,7 +375,12 @@ class TranslationWorkflow:
             # 本地 Ollama：独立 ollama_* 配置组（API__OLLAMA_BASE_URL/OLLAMA_MODEL），
             # 可与 deepseek 同链共存
             self.cache_manager = None
-            self.translator = OpenAICompatibleTranslator(self.settings, provider='ollama')
+            self.translator = OpenAICompatibleTranslator(
+                self.settings,
+                provider='ollama',
+                project_id=self.project_name,
+                project_dir=self.project_dir,
+            )
             logger.info("✅ Ollama 翻译器已初始化 (本地)")
             return
 
@@ -631,8 +604,8 @@ class TranslationWorkflow:
 
         for seg, text in zip(pending, results):
             seg.translated_text = text
-            if self.checkpoint and seg.is_translated:
-                self.checkpoint.mark_segment_completed(seg.segment_id)
+            if seg.is_translated:
+                self.loader.pretranslated_ids.add(seg.segment_id)
             if isinstance(text, str) and text.startswith("[Failed: Blocked"):
                 try:
                     self._record_blocked_segments([seg], reason=text)
@@ -792,7 +765,12 @@ class TranslationWorkflow:
 
     def _initialize_checkpoint(self) -> None:
         """初始化断点续传管理器"""
-        self.checkpoint = CheckpointManager(self.settings)
+        self.checkpoint = CheckpointManager(
+            self.settings, project_id=self.project_name, project_dir=self.project_dir
+        )
+        self.checkpoint.pretranslated_ids = self.loader.pretranslated_ids
+        if self.loader.reparsed:
+            self.checkpoint.reset_segment_progress()
         self.checkpoint.update_total_segments(len(self.all_segments))
         logger.info("✅ 断点续传管理器已初始化")
         logger.info(f"   📂 检查点文件: {self.checkpoint.checkpoint_file}")
@@ -805,41 +783,10 @@ class TranslationWorkflow:
         self.translator.begin_formal_translation(self.glossary)
         logger.info("📦 正式翻译阶段：mode + glossary 已注入 system prompt")
         
-        # 获取待翻译片段（所有片段，因为正式翻译需要重新翻译预翻译部分以保证一致性）
-        # 注意：预翻译的片段也需要重新翻译，因为：
-        # 1. 预翻译使用的是无 glossary 的缓存
-        # 2. 正式翻译有了完整术语表，可以获得更一致的翻译质量
-        
-        # 判断是否需要重新翻译预翻译部分
-        reprocess_pretranslated = getattr(self.settings.processing, 'reprocess_pretranslated', True)
-        
-        if reprocess_pretranslated:
-            # 标记预翻译部分为未翻译，以便重新处理。
-            # 关键守卫：已进 checkpoint completed 的段说明是正式阶段（带完整
-            # mode+glossary）翻出来的，不再清空——此前无条件清空导致每次重跑
-            # （包括上轮 100% 完成后的纯补渲染）都白烧前 ~10% 段落的 API 费用。
-            # 预翻译产物恰好不在 completed（预翻译时 checkpoint 尚未初始化），
-            # 因此该守卫不影响首轮"预翻译段用完整术语表重译"的原设计。
-            try:
-                ratio = getattr(self.settings.processing, 'glossary_preamble_ratio', 0.1)
-                pre_count = max(1, int(len(self.all_segments) * float(ratio)))
-            except Exception:
-                pre_count = max(1, int(len(self.all_segments) * 0.1))
-
-            cleared = 0
-            for seg in self.all_segments[:pre_count]:
-                if seg.is_translated and not self.checkpoint.is_segment_completed(seg.segment_id):
-                    seg.translated_text = ""  # 清除预翻译结果
-                    cleared += 1
-
-            if cleared:
-                logger.info(f"🔄 将重新翻译 {cleared} 个预翻译片段（使用完整术语表）")
-            else:
-                logger.info("✅ 预翻译片段均已由正式阶段翻译，无需重译")
-        
         pending_segments = self.checkpoint.get_pending_segments(self.all_segments)
         
         if not pending_segments:
+            self.checkpoint.save_checkpoint()
             logger.info("🎉 所有片段均已翻译完成！")
             return
         
@@ -919,32 +866,30 @@ class TranslationWorkflow:
         重要：只重译「硬失败/空译文」段落——它们本就没有可用译文，重译只赚不赔。
         术语违例段落**只报告不重译**：它们本有合格可读译文，字面包含判定有误报，
         清空重译一旦失败反而毁掉好译文、且成本可能翻倍（见评审 MEDIUM-4/5）。"""
-        if not getattr(self.settings.processing, 'enable_quality_check', True):
-            logger.info("⏭️ 质检回路已禁用 (enable_quality_check=False)")
-            return
-        if not self.all_segments:
-            return
-
-        logger.info("🔍 质检：扫描失败标记与术语违例段落...")
+        enabled = getattr(self.settings.processing, 'enable_quality_check', True)
+        logger.info("🔍 质检：扫描失败标记与术语违例段落..." if enabled else "仅统计残留失败段落")
         # 失败扫描不限 content_type：vision 模式下 image 段恰是最易产出 [Failed:] 的路径，
         # 跳过它们会让报告在成品嵌着失败页时仍打 ✅（可见性缺口，见评审 fallback-book-7）
         failed: SegmentList = []
         term_violations: List[tuple] = []  # (seg, [(en,zh),...])
         for seg in self.all_segments:
-            tt = seg.translated_text or ""
-            if not tt.strip() or contains_failed_marker(tt):
+            if not seg.is_translated:
                 failed.append(seg)
                 continue
-            if seg.content_type != "text":
+            if not enabled or seg.content_type != "text":
                 continue
             v = self._glossary_violations(seg)
             if v:
                 term_violations.append((seg, v))
 
-        # 重译队列仍只收 text：image 段失败只报告不重译（不引入新的视觉重译行为）
+        if not enabled:
+            self.still_failed_count = len(failed)
+            self._write_quality_report(failed, [], failed)
+            return
+
+        # 视觉段失败只报告，文本段最多重译一次。
         retry_queue = [seg for seg in failed if seg.content_type == "text"]
         image_failed_count = len(failed) - len(retry_queue)
-
         if retry_queue:
             logger.info(
                 "🔁 质检触发定向重译：{} 段硬失败/空译文（上限 1 轮）；另有 {} 段术语违例仅报告不重译".format(
@@ -978,10 +923,7 @@ class TranslationWorkflow:
             logger.info("✅ 质检未发现失败或术语违例段落")
 
         # 重译后仍失败的段落（全类型如实统计，image 失败段不再从报告里消失）
-        still_failed = [
-            seg for seg in self.all_segments
-            if contains_failed_marker(seg.translated_text or "")
-        ]
+        still_failed = [seg for seg in self.all_segments if not seg.is_translated]
         self.still_failed_count = len(still_failed)
         self._write_quality_report(failed, term_violations, still_failed)
 
@@ -1031,6 +973,20 @@ class TranslationWorkflow:
             logger.info(f"🗂️ 质检报告已写入: {out_path}")
         except Exception as e:
             logger.error(f"❌ 写质检报告失败: {e}")
+
+    def _apply_translation(self, seg: ContentSegment, text: str) -> bool:
+        """回填本次成功结果。请求失败时保留已有译文和重译资格。"""
+        if text and text.strip() and not contains_failed_marker(text):
+            seg.translated_text = text
+            self.checkpoint.mark_segment_completed(seg.segment_id)
+            return True
+        if not seg.is_translated:
+            error = text if text and text.strip() else "[Failed: Empty response]"
+            seg.translated_text = error
+            self.checkpoint.mark_segment_failed(seg.segment_id, error)
+            if error.startswith("[Failed: Blocked"):
+                self._record_blocked_segments([seg], reason=error)
+        return False
 
     def _run_sync_batches(
         self,
@@ -1095,7 +1051,7 @@ class TranslationWorkflow:
                 # translate_batch 抛异常前个别 seg 可能已在上轮跑成功并落过盘，
                 # 覆写会销毁已付费译文（与 _run_sync_translation 外层守卫同款）
                 for seg in batch:
-                    if not seg.translated_text or contains_failed_marker(seg.translated_text):
+                    if not seg.is_translated:
                         seg.translated_text = f"[Failed: {str(e)}]"
                         self.checkpoint.mark_segment_failed(seg.segment_id, str(e))
                     if on_progress:
@@ -1133,19 +1089,9 @@ class TranslationWorkflow:
                     f"与批大小 {len(batch)} 不一致，多出的段将被 zip 静默丢弃"
                 )
             for seg, trans in zip(batch, results):
-                if trans and not contains_failed_marker(trans):
-                    seg.translated_text = trans
-                    self.checkpoint.mark_segment_completed(seg.segment_id)
+                if self._apply_translation(seg, trans):
                     success_count += 1
                     batch_success_count += 1
-                else:
-                    seg.translated_text = trans if trans else "[Failed: Empty response]"
-                    self.checkpoint.mark_segment_failed(seg.segment_id, trans or "Empty response")
-                    if isinstance(trans, str) and trans.startswith("[Failed: Blocked"):
-                        try:
-                            self._record_blocked_segments([seg], reason=trans)
-                        except Exception:
-                            logger.debug("Failed to record blocked segment")
 
                 if on_progress:
                     on_progress()
@@ -1256,7 +1202,7 @@ class TranslationWorkflow:
             # 只把尚未成功的段标记失败，不覆写本轮已成功的译文
             # （否则中途抛异常会把已完成批次的译文销毁并落盘，下次运行全部重新付费翻译）
             for seg in pending_segments:
-                if not seg.translated_text or contains_failed_marker(seg.translated_text):
+                if not seg.is_translated:
                     seg.translated_text = f"[Failed: {str(e)}]"
                     self.checkpoint.mark_segment_failed(seg.segment_id, str(e))
             self._save_structure_map(self.all_segments)
@@ -1330,7 +1276,7 @@ class TranslationWorkflow:
                 if fatal_holder["exc"]:
                     with lock:
                         for seg in batch:
-                            if not seg.translated_text or contains_failed_marker(seg.translated_text):
+                            if not seg.is_translated:
                                 seg.translated_text = "[Failed: 致命错误熔断，本批未发起请求]"
                                 self.checkpoint.mark_segment_failed(
                                     seg.segment_id, "致命错误熔断，本批未发起请求"
@@ -1376,21 +1322,9 @@ class TranslationWorkflow:
                                 f"与批大小 {len(batch)} 不一致，多出的段将被 zip 静默丢弃"
                             )
                         for seg, trans in zip(batch, batch_results):
-                            # 与同步路径同源判定：手写 startswith/endswith 会漏检
-                            # "[...翻译被截断]"，把截断段记成功后 checkpoint 就不再重译
-                            if trans and not contains_failed_marker(trans):
-                                seg.translated_text = trans
-                                self.checkpoint.mark_segment_completed(seg.segment_id)
+                            if self._apply_translation(seg, trans):
                                 stats["success"] += 1
                                 batch_success += 1
-                            else:
-                                seg.translated_text = trans if trans else "[Failed: Empty response]"
-                                self.checkpoint.mark_segment_failed(seg.segment_id, trans or "Empty response")
-                                if isinstance(trans, str) and trans.startswith("[Failed: Blocked"):
-                                    try:
-                                        self._record_blocked_segments([seg], reason=trans)
-                                    except Exception:
-                                        logger.debug("Failed to record blocked segment")
                             stats["processed"] += 1
 
                         stats["completed_batches"] += 1
@@ -1433,7 +1367,7 @@ class TranslationWorkflow:
 
                         # 保留本批已经成功的译文。
                         for seg in batch:
-                            if not seg.translated_text or contains_failed_marker(seg.translated_text):
+                            if not seg.is_translated:
                                 seg.translated_text = f"[Failed: {str(e)}]"
                                 self.checkpoint.mark_segment_failed(seg.segment_id, str(e))
                             stats["processed"] += 1
@@ -1557,7 +1491,6 @@ class TranslationWorkflow:
     
     def _render_output(self) -> None:
         """Render: 生成最终文档（Markdown + PDF + EPUB）"""
-        from ..renderer.markdown import MarkdownRenderer
         
         logger.info("📄 开始渲染最终文档...")
         
@@ -1574,7 +1507,6 @@ class TranslationWorkflow:
         # 检测源文件类型
         source_suffix = self.file_path.suffix.lower()
         is_epub_source = source_suffix == '.epub'
-        is_pdf_source = source_suffix == '.pdf'
         
         # 1. 生成 Markdown
         md_renderer = MarkdownRenderer(self.settings)
@@ -1609,7 +1541,6 @@ class TranslationWorkflow:
                 logger.info("ℹ️  跳过 EPUB 生成（未安装 ebooklib）")
             except Exception as e:
                 logger.warning(f"⚠️  EPUB 生成失败: {e}")
-                import traceback
                 logger.debug(traceback.format_exc())
         else:
             # PDF/TXT 等其他源文件：使用 HTML → EPUB 转换
@@ -1666,7 +1597,6 @@ class TranslationWorkflow:
                 logger.info(f"ℹ️  跳过 EPUB 生成（缺少依赖: {e}）")
             except Exception as e:
                 logger.warning(f"⚠️  EPUB 生成失败: {e}")
-                import traceback
                 logger.debug(traceback.format_exc())
         
         # 3. 生成 PDF（可选，如果依赖可用）- 同时生成桌面版和移动版
@@ -1701,36 +1631,10 @@ class TranslationWorkflow:
         logger.info("✅ 文档渲染完成")
     
     def _save_structure_map(self, segments: SegmentList) -> None:
-        """
-        Save: 保存完整的文档结构状态到 JSON 文件
-        这是单一真理源的持久化
-        """
-        try:
-            self.structure_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # 序列化为字典列表
-            data = [seg.model_dump() for seg in segments]
-            
-            # tmp+replace 原子写（与 merge_final.py 一致）：structure_map 是全部译文的
-            # 唯一载体，写入中途被杀会留下截断 JSON、下次运行静默重解析丢弃译文。
-            # tmp 放同目录，保证 os.replace 不跨设备。
-            tmp_path = self.structure_path.with_suffix(self.structure_path.suffix + '.tmp')
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()  # 强制刷新缓冲区
-                os.fsync(f.fileno())  # 强制同步到磁盘
-            os.replace(tmp_path, self.structure_path)
-            
-            # 统计已翻译数量（用于进度显示）
-            translated_count = sum(1 for seg in segments if seg.is_translated)
-            logger.info(f"💾 Structure map 已保存到: {self.structure_path}")
-            logger.info(f"💾 翻译进度: {translated_count}/{len(segments)} 个片段已完成")
-            
-        except Exception as e:
-            logger.error(f"❌ 保存结构状态失败: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            raise
+        """保存结构、译文和预翻译状态。"""
+        self.loader.save_structure_map(self.structure_path, segments)
+        translated_count = sum(1 for seg in segments if seg.is_translated)
+        logger.info(f"💾 翻译进度: {translated_count}/{len(segments)} 个片段已完成")
 
     def _record_blocked_segments(self, segments: List[ContentSegment], reason: str | None = None) -> None:
         """

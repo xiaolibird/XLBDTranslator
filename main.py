@@ -335,8 +335,9 @@ def main():
         workflow.execute()
         logger.info("=" * 60)
         failed_n = getattr(workflow, 'still_failed_count', 0)
-        if failed_n:
+        if failed_n > 0:
             logger.warning(f"⚠️ 翻译任务完成，但有 {failed_n} 段失败（详见产物清单中的 quality_report.json）")
+            sys.exit(1)
         else:
             logger.info("🎉 翻译任务成功完成！")
         logger.info("=" * 60)
