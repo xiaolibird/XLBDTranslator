@@ -68,12 +68,15 @@ def _get_retry(client: httpx.Client, url: str, params: Optional[Dict[str, Any]] 
     return r  # 理论不可达（循环内必 return/raise），给类型检查一个出口
 
 
-def _generate_paper_id(title: str, authors: Optional[List[str]] = None) -> str:
-    """与 ScholarEmailParser.generate_paper_id 一致的 ID 生成（title + 前3作者的 md5）。"""
+def generate_paper_id(title: str, authors: Optional[List[str]] = None) -> str:
+    """按标题与前三位作者生成跨来源一致的论文 ID。"""
     content = (title or "").lower().strip()
     if authors:
         content += '|' + '|'.join(a.lower().strip() for a in authors[:3])
     return hashlib.md5(content.encode('utf-8')).hexdigest()
+
+
+_generate_paper_id = generate_paper_id
 
 
 class AcademicSearchClient:
@@ -1034,7 +1037,7 @@ def item_to_segment(item: Dict[str, Any], segment_id: int) -> PaperSegment:
     """把归一化 dict 映射为 PaperSegment（source_type 标注来源，便于优先级识别预印本）。"""
     authors = item.get("authors") or []
     metadata = PaperMetadata(
-        paper_id=_generate_paper_id(item.get("title", ""), authors),
+        paper_id=generate_paper_id(item.get("title", ""), authors),
         title=item.get("title", ""),
         authors=authors,
         publication_date=item.get("published"),

@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..utils.logger import get_logger
 from .grounding import build_pool, check_numbers
 from .vault import (
-    ROLE_LABEL,
     _SAFE_KEY,
     _YAML_WORDS,
     _y,
@@ -87,24 +86,6 @@ def flatten_linebreaks(s: str) -> str:
 
 def _flatten_optional_locator(v):
     return flatten_linebreaks(str(v)) if v else None
-
-
-def render_evidence_block(evidences: Sequence[Evidence]) -> str:
-    """喂给 LLM 的证据块。只给编号，不给 citekey。"""
-    lines = []
-    for e in evidences:
-        meta = []
-        if e.role:
-            meta.append(ROLE_LABEL.get(e.role, e.role))
-        if e.section:
-            meta.append(e.section)
-        if e.year:
-            meta.append(str(e.year))
-        head = "[{}]".format(e.ref)
-        if meta:
-            head += "（{}）".format(" · ".join(meta))
-        lines.append("{} {}".format(head, e.text.strip()))
-    return "\n".join(lines)
 
 
 def _clean_text(s: Any, report: ValidationReport) -> str:

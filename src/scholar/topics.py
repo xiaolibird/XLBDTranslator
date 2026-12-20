@@ -1011,11 +1011,12 @@ def _cite_str(refs: Sequence[str], ev_map: Dict[str, Evidence]) -> str:
         e = ev_map.get(r)
         if e is None:
             continue
-        token = (e.citekey, e.pages or "")
+        pages = getattr(e, "pages", None)
+        token = (e.citekey, pages or "")
         if token in seen:
             continue
         seen.add(token)
-        parts.append("[@{}, p. {}]".format(e.citekey, e.pages) if e.pages
+        parts.append("[@{}, p. {}]".format(e.citekey, pages) if pages
                      else "[@{}]".format(e.citekey))
     return " ".join(parts)
 
@@ -1181,23 +1182,23 @@ DEFAULT_GENERATOR = "scripts/build_topics.py"
 
 
 def assemble(fm: str, gen_block: str, user_zone: str, *,
-             generator: str = DEFAULT_GENERATOR) -> str:
+             generator: str = DEFAULT_GENERATOR, schema_version: int = TOPIC_SCHEMA_VERSION) -> str:
     """`generator` 只影响哨兵注释里那句「由 X 生成」的人话提示，不参与哈希、不影响
     解析（`vault.GEN_BEGIN_RE` 对脚本名那段是 `.*`）。参数化是因为 topics/ 下现在
     不止一种产物：概念页由 `build_topics.py` 写，知识层 lint 报告由 `lint_notes.py`
     写——哨兵里指错脚本，人按提示去重跑会跑到一个根本不生成这份文件的命令上。"""
     body = gen_block.rstrip("\n")
     return "{}\n\n{}\n{}\n{}\n\n{}\n".format(
-        fm, GEN_BEGIN.format(TOPIC_SCHEMA_VERSION, _gen_hash(body), generator), body,
+        fm, GEN_BEGIN.format(schema_version, _gen_hash(body), generator), body,
         GEN_END, user_zone.strip("\n"))
 
 
 def merge_topic_page(fm: str, gen_block: str, existing: Optional[str], *,
-                     generator: str = DEFAULT_GENERATOR
+                     generator: str = DEFAULT_GENERATOR, schema_version: int = TOPIC_SCHEMA_VERSION
                      ) -> Tuple[Optional[str], str]:
     """合并生成块与用户批注。conflict 时返回 None，调用方不得覆盖（同 vault 约定）。"""
     if existing is None:
-        return assemble(fm, gen_block, DEFAULT_USER_ZONE, generator=generator), "new"
+        return assemble(fm, gen_block, DEFAULT_USER_ZONE, generator=generator, schema_version=schema_version), "new"
     _fm, body = split_frontmatter(existing)
     if _fm is None:
         return None, "conflict"
@@ -1206,7 +1207,7 @@ def merge_topic_page(fm: str, gen_block: str, existing: Optional[str], *,
         return None, "conflict"
     if generated_block_tampered(body):
         return None, "conflict"
-    return assemble(fm, gen_block, user_zone, generator=generator), "merged"
+    return assemble(fm, gen_block, user_zone, generator=generator, schema_version=schema_version), "merged"
 
 
 def read_existing(path: Path) -> Tuple[Optional[str], Optional[Dict[str, Any]], str]:

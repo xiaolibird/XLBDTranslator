@@ -263,108 +263,45 @@ def resolve_oa_pdf(
         bmc_oa_status = (
             primary.oa_status if (primary is not None and primary.oa_status != "unknown") else "gold"
         )
-        if bmc_url and (not extra_routes or (not bmc_blocked and not (primary and primary.pdf_url))):
-            extra_bmc = dict(primary.extra or {}) if primary is not None else {}
-            sup_bmc = (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
-            if sup_bmc > 0:
-                extra_bmc["routes_suppressed"] = sup_bmc
-            bmc_cands = [bmc_url]
-            if primary and primary.pdf_url and primary.pdf_url != bmc_url:
-                bmc_cands.append(primary.pdf_url)
-            return OAResult(
-                oa_status=bmc_oa_status,
-                pdf_url=bmc_url,
-                landing_url=(primary.landing_url if primary else None),
-                source="springer-bmc",
-                extra=extra_bmc,
-                candidates=bmc_cands,
-            )
-
-        if primary is not None and not extra_routes:
-            if unpaywall_down and not primary.pdf_url:
-                primary.extra = dict(primary.extra or {}, routes_suppressed=1)
-            return primary
-
-        # 3) 额外四路
-        if extra_routes and c is not None:
+        # 3) 额外四路。已有候选也可能全部下载失败，仍需记录本篇被抑制的通道。
+        cands = []
+        direct_bmc = bmc_url and not bmc_blocked and not (primary and primary.pdf_url)
+        sup = 0
+        if extra_routes and c is not None and not direct_bmc:
             skipped_before = budget.skipped_routes if budget is not None else 0
             cands = extra_route_candidates(meta, c, email=email, delay=route_delay, budget=budget)
-            if cands:
-                if (primary and primary.pdf_url) or bmc_url:
-                    non_ab = [(s, u) for s, u in cands if not _is_antibot_pdf_url(u)]
-                    ab = [(s, u) for s, u in cands if _is_antibot_pdf_url(u)]
-                    ordered: List[Tuple[str, str]] = []
-                    seen_u = set()
-
-                    def _add(pair: Tuple[str, str]) -> None:
-                        if pair[1] and pair[1] not in seen_u:
-                            seen_u.add(pair[1])
-                            ordered.append(pair)
-
-                    if bmc_url and not bmc_blocked:
-                        _add(("springer-bmc", bmc_url))
-                    for item in non_ab:
-                        _add(item)
-                    if bmc_url and bmc_blocked:
-                        _add(("springer-bmc", bmc_url))
-                    for item in ab:
-                        _add(item)
-                    if primary and primary.pdf_url:
-                        _add((primary.source or "unpaywall", primary.pdf_url))
-                    base_extra = dict(primary.extra or {}) if primary is not None else {}
-                    base_extra["routes"] = [s for s, _ in ordered]
-                    sup_merged = (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
-                    if sup_merged > 0:
-                        base_extra["routes_suppressed"] = sup_merged
-                    res_status = (
-                        primary.oa_status
-                        if (primary and primary.oa_status not in ("closed", "unknown"))
-                        else ("green" if ordered[0][0] != "springer-bmc" else bmc_oa_status)
-                    )
-                    return OAResult(
-                        oa_status=res_status,
-                        pdf_url=ordered[0][1],
-                        landing_url=(primary.landing_url if primary else None),
-                        source=ordered[0][0],
-                        extra=base_extra,
-                        candidates=[u for _, u in ordered],
-                    )
-                src, url = cands[0]
-                return OAResult(oa_status=(primary.oa_status if primary and primary.oa_status
-                                           not in ("closed", "unknown") else "green"),
-                                pdf_url=url,
-                                landing_url=primary.landing_url if primary else None,
-                                source=src,
-                                extra={"routes": [s for s, _ in cands]},
-                                candidates=[u for _, u in cands])
-            # 没命中，但有路被熔断跳过或额度已用完：这次「没全文」可能是**暂时的**。把抑制次数
-            # 写进 extra，让 close_read_segment → backfill_deepread 与确定性 no_output 分开记账，
-            # 否则暂时性失败会沉淀成永久跳过（第 1 轮审计 R1-2.4，复发上一批 quota-failure 那一类）。
-            sup = 0
             if budget is not None:
                 sup = (budget.skipped_routes - skipped_before) + (1 if budget.exhausted else 0)
-            # 主路 Unpaywall 没答上，本身就算一次抑制——四路健康但确实没有 OA 时，
-            # sup 会是 0，若不加这一笔，「Unpaywall 挂了」就被记成确定性的「真没有」。
-            sup += (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
-            if bmc_url:
-                extra_bmc = dict(primary.extra or {}) if primary is not None else {}
-                if sup > 0:
-                    extra_bmc["routes_suppressed"] = sup
-                urls = [bmc_url]
-                if primary and primary.pdf_url and primary.pdf_url not in urls:
-                    urls.append(primary.pdf_url)
-                return OAResult(
-                    oa_status=bmc_oa_status,
-                    pdf_url=bmc_url,
-                    landing_url=(primary.landing_url if primary else None),
-                    source="springer-bmc",
-                    extra=extra_bmc,
-                    candidates=urls,
-                )
-            if sup > 0:
-                if primary is None:
-                    primary = OAResult(oa_status="unknown", source=None)
-                primary.extra = dict(primary.extra or {}, routes_suppressed=sup)
+        sup += (1 if unpaywall_down else 0) + (1 if bmc_blocked else 0)
+        if cands or bmc_url:
+            extra = dict(primary.extra or {}) if primary is not None else {}
+            extra["routes_suppressed"] = sup
+            if bmc_url or (primary and primary.pdf_url):
+                # 直链宿主熔断时先尝试其他可用来源，反爬链接留在末尾。
+                ordered = [(s, u) for s, u in cands if not _is_antibot_pdf_url(u)]
+                if bmc_url:
+                    ordered.insert(len(ordered) if bmc_blocked else 0, ("springer-bmc", bmc_url))
+                ordered.extend((s, u) for s, u in cands if _is_antibot_pdf_url(u))
+                if primary and primary.pdf_url:
+                    ordered.append((primary.source or "unpaywall", primary.pdf_url))
+                by_url = {}
+                for src, url in ordered:
+                    by_url.setdefault(url, src)
+                cands = [(src, url) for url, src in by_url.items()]
+            src, url = cands[0]
+            extra["routes"] = [s for s, _ in cands]
+            status = bmc_oa_status if src == "springer-bmc" else "green"
+            if primary and primary.oa_status not in ("closed", "unknown"):
+                status = primary.oa_status
+            return OAResult(
+                oa_status=status, pdf_url=url, source=src,
+                landing_url=primary.landing_url if primary else None,
+                extra=extra, candidates=[u for _, u in cands],
+            )
+        if sup:
+            if primary is None:
+                primary = OAResult(oa_status="unknown", source=None)
+            primary.extra = dict(primary.extra or {}, routes_suppressed=sup)
         if primary is not None:
             return primary
     finally:

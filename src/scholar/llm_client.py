@@ -230,9 +230,7 @@ class LLMClient:
         self._chain = chain
         self._chain_models = chain_models
         self._chain_idx = 0
-        # 粘性代际：真·provider 故障（欠费/限流/CLI 缺失）推进链时 +1。内容层拒答
-        # 的临时切换在收尾时靠它判断「期间有没有发生过真故障切换」——有就别把别的
-        # 线程刚做出的合理推进给撤回去。
+        # 仅共享 provider 故障推进粘性代际。
         self._sticky_gen = 0
         # 连续「重试耗尽只拿到半截正文」的次数。降级返回会绕过 call() 的切链
         # 逻辑，没有这个计数器，持续吐半截的 provider 就永远切不掉。
@@ -288,33 +286,33 @@ class LLMClient:
                     self._conn = self._create_from_chain()
         return self._conn
 
-    def _create_from_chain(self) -> dict:
-        """从当前链位起建连接；构造失败（缺凭据/缺 CLI）自动跳到下一个。"""
-        while self._chain_idx < len(self._chain):
-            name = self._chain[self._chain_idx]
+    def _create_from_chain(self, start_idx: Optional[int] = None) -> dict:
+        """从指定链位临时建连，省略链位时同步推进共享连接。"""
+        shared = start_idx is None
+        idx = self._chain_idx if shared else start_idx
+        while idx < len(self._chain):
+            name = self._chain[idx]
             try:
                 conn = self._create(name)
-                conn['name'] = name
-                conn['chain_idx'] = self._chain_idx   # 供 CallMeta 记录应答时的链位
-                # `provider:model` 写法指定的模型覆盖该家缺省（如 claude-agent:opus）
-                mdl = self._chain_models[self._chain_idx]
-                if mdl:
-                    conn['model'] = mdl
-                if self._chain_idx > 0:
-                    logger.warning("🛟 LLM 回退链：当前 provider = {}{} ({}/{})".format(
-                        name, "（{}）".format(mdl) if mdl else "",
-                        self._chain_idx + 1, len(self._chain)))
-                return conn
             except Exception as e:
                 logger.warning("⚠️ LLM provider '{}' 初始化失败，跳过: {}".format(name, e))
-                self._chain_idx += 1
+                idx += 1
+                if shared:
+                    self._chain_idx = idx
+                continue
+            conn['name'] = name
+            conn['chain_idx'] = idx
+            mdl = self._chain_models[idx]
+            if mdl:
+                conn['model'] = mdl
+            if idx > 0:
+                logger.warning("🛟 LLM 回退链：本次 provider = {}{} ({}/{})".format(
+                    name, "（{}）".format(mdl) if mdl else "", idx + 1, len(self._chain)))
+            return conn
         raise RuntimeError("所有 LLM provider 均不可用（回退链已耗尽: {}）".format(self._chain))
 
     def _advance_chain(self, failed_conn: dict, reason: str, sticky: bool = True) -> bool:
         """切到下一个 provider。返回「是否应该用新 conn 重试」（False=链已耗尽）。
-
-        sticky=False 用于内容层拒答：换下家接手本次调用，但不算「这家坏了」，
-        `call()` 收尾时会把链位拨回去（见 _restore_chain）。
 
         failed_conn 是调用方失败时实际使用的那份 conn（call() 里 self.conn 取到
         的那份）。多线程共享同一个 LLMClient 时，几个线程可能几乎同时对同一个
@@ -509,9 +507,7 @@ class LLMClient:
         致命错误（欠费/认证/CLI 缺失/重试耗尽）沿 fallback 链切换 provider，**且是粘性的**
         （那家是真的坏了，后续调用不该再撞一次）。
 
-        **内容层拒答例外**：换下家接手本次调用，但收尾时把链位拨回来——被过滤器挡住的
-        是「这一篇」而不是 provider。粘性处理的代价实测过：一篇论文触发 AUP 拒答，
-        整个 client 被永久推到本地 ollama，同一批后续 28 篇全部陪葬。
+        内容层拒答只为本次调用临时连接后续 provider，其他线程继续使用共享连接。
 
         CallMeta 记的是**实际应答者**（链位、provider 取自应答那份 conn），与请求值无关；
         每次调用独立产出，不依赖「最后一次调用」类实例状态，多线程不串线。
@@ -519,40 +515,47 @@ class LLMClient:
         gemini = 响应对象 `model_version`；claude-agent = 信封 `modelUsage` 中与请求模型同族
         的条目（无匹配取输入侧 token 最大者）。取不到一律 None。
         """
-        with self._conn_lock:
-            base_idx, base_gen = self._chain_idx, self._sticky_gen
-        soft = False
+        base_idx = self._chain_idx
         advanced = False
-        try:
-            while True:
-                conn = self.conn  # 懒建；构造失败会自动沿链推进
-                try:
-                    text = self._call_once(conn, prompt, model, max_tokens, temperature,
-                                           json_mode, max_retries)
-                    chain_idx = conn.get('chain_idx', self._chain_idx)
-                    tls = self._tls
-                    meta = CallMeta(
-                        provider=conn.get('name') or conn.get('provider') or '',
-                        requested_model=model,
-                        sent_model=getattr(tls, 'sent_model', None) or conn.get('model') or '',
-                        served_model=getattr(tls, 'served_model', None),
-                        chain_index=chain_idx,
-                        fell_back=advanced or chain_idx > base_idx,
-                        degraded_partial=bool(getattr(tls, 'degraded', False)),
-                        at=datetime.now().isoformat(timespec='seconds'),
-                    )
-                    return text, meta
-                except Exception as e:
-                    refusal = self._is_content_refusal(e)
-                    if not refusal and not self._is_switchable(e):
+        local_idx = None
+        while True:
+            temporary = local_idx is not None
+            conn = self._create_from_chain(local_idx) if temporary else self.conn
+            if temporary:
+                conn['_temporary'] = True
+            try:
+                text = self._call_once(conn, prompt, model, max_tokens, temperature,
+                                       json_mode, max_retries)
+                chain_idx = conn.get('chain_idx', self._chain_idx)
+                tls = self._tls
+                meta = CallMeta(
+                    provider=conn.get('name') or conn.get('provider') or '',
+                    requested_model=model,
+                    sent_model=getattr(tls, 'sent_model', None) or conn.get('model') or '',
+                    served_model=getattr(tls, 'served_model', None),
+                    chain_index=chain_idx,
+                    fell_back=advanced or chain_idx > base_idx,
+                    degraded_partial=bool(getattr(tls, 'degraded', False)),
+                    at=datetime.now().isoformat(timespec='seconds'),
+                )
+                return text, meta
+            except Exception as e:
+                refusal = self._is_content_refusal(e)
+                if not refusal and not self._is_switchable(e):
+                    raise
+                if refusal or temporary:
+                    # 临时连接即使故障，也只能继续沿本次调用的链路向后走。
+                    local_idx = conn.get('chain_idx', base_idx) + 1
+                    if local_idx >= len(self._chain):
                         raise
-                    soft = soft or refusal
-                    if not self._advance_chain(conn, str(e), sticky=not refusal):
-                        raise
-                    advanced = True
-        finally:
-            if soft:
-                self._restore_chain(base_idx, base_gen)
+                elif not self._advance_chain(conn, str(e), sticky=True):
+                    raise
+                advanced = True
+            finally:
+                if temporary:
+                    close = getattr(conn.get('client'), 'close', None)
+                    if callable(close):
+                        close()
 
     def _call_once(self, conn: dict, prompt: str, model: Optional[str],
                    max_tokens: Optional[int], temperature: Optional[float],
@@ -606,7 +609,8 @@ class LLMClient:
                     # 正文的路径才该调」——此前只有 claude-agent 分支守着这条，本分支漏掉；
                     # 今天 partial 只在 claude-agent 路径产生所以无实际后果，但若将来给
                     # HTTP 路径也挂 partial，漏掉这行会让成功调用打不断连击）。
-                    self._reset_degraded()
+                    if not conn.get('_temporary'):
+                        self._reset_degraded()
                     # served_model：响应对象的 model_version；缺失或非字符串（桩/老 SDK）→ None
                     mv = getattr(response, 'model_version', None)
                     self._tls.served_model = mv if isinstance(mv, str) and mv else None
@@ -639,7 +643,8 @@ class LLMClient:
                     raise RuntimeError(
                         "OpenAI 兼容响应内容为空（finish_reason={}），"
                         "可能被内容过滤拦截或模型未生成有效输出".format(finish_reason))
-                self._reset_degraded()   # 同上：完整正文路径清零降级连击
+                if not conn.get('_temporary'):
+                    self._reset_degraded()   # 同上：完整正文路径清零降级连击
                 # served_model：OpenAI 兼容响应体顶层 `model`（deepseek/ollama 均有）
                 mv = body.get('model') if isinstance(body, dict) else None
                 self._tls.served_model = mv if isinstance(mv, str) and mv else None
@@ -793,7 +798,8 @@ class LLMClient:
             if not json_mode or looks_like_complete_json(text):
                 logger.warning(
                     "  ⚠️ claude CLI 以 terminal_reason={} 收尾，但正文可用，照常采用".format(term))
-                self._reset_degraded()
+                if not conn.get('_temporary'):
+                    self._reset_degraded()
                 self._tls.served_model = served
                 return text
             raise RuntimeError("claude CLI 非正常结束（terminal_reason={}）: {}".format(term, str(raw_msg)[:300]))
@@ -824,6 +830,7 @@ class LLMClient:
         else:
             logger.debug("  claude CLI ok: stop={} term={} out_tok={}".format(stop, term, out_tok))
         # 拿到完整响应 → 降级连击清零。只有这一条路径算「provider 是健康的」。
-        self._reset_degraded()
+        if not conn.get('_temporary'):
+            self._reset_degraded()
         self._tls.served_model = served   # 信封无 modelUsage 时为 None
         return text

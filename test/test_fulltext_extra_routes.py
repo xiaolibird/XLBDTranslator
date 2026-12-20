@@ -121,6 +121,7 @@ def test_extra_routes_run_in_order_and_dedupe(monkeypatch):
         "https://s2.org/y.pdf",
     ]
     assert oa.extra["routes"] == ["arxiv-title", "epmc-render", "openalex", "s2"]
+    assert oa.extra["routes_suppressed"] == 0
     # 调用顺序：Unpaywall → arXiv → EPMC → OpenAlex → S2
     hosts = [u.split("/")[2] for u in c.calls]
     assert hosts == ["api.unpaywall.org", "export.arxiv.org", "www.ebi.ac.uk",
@@ -334,10 +335,11 @@ def test_close_read_segment_tries_candidates_in_order_with_validation(monkeypatc
                             sections=[CR.CloseReadSection(heading="h", sentences=[
                                 CR.CloseReadSentence(text="s", tag=None)])]))
     oa = F.OAResult(oa_status="green", pdf_url="https://a/bad.pdf", source="epmc-render",
+                    extra={"routes": ["epmc-render", "openalex"]},
                     candidates=["https://a/bad.pdf", "https://b/good.pdf"])
     seg = PaperSegment(segment_id=1, paper_id="p1", metadata=_meta(), original_abstract="abs")
     cr = CR.close_read_segment(seg, "ri", llm=None, oa=oa, scratch_dir=tmp_path)
-    assert cr is not None and cr.from_full_text and cr.source == "epmc-render"
+    assert cr is not None and cr.from_full_text and cr.source == "openalex"
     assert seen == [("https://a/bad.pdf", True), ("https://b/good.pdf", True)]
 
 
@@ -528,3 +530,4 @@ def test_bmc_edge_cases_closed_status_unpaywall_down_and_breaker(monkeypatch):
     oa_bmc_off = F.resolve_oa_pdf(_meta(doi=doi), email="me@x.org", client=c_bmc_off, extra_routes=False)
     assert oa_bmc_off.source == "springer-bmc"
     assert oa_bmc_off.candidates == [bmc, ab_url]
+    assert oa_bmc_off.extra["routes"] == ["springer-bmc", "unpaywall"]

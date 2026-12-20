@@ -5,12 +5,12 @@ Google Scholar 邮件解析器
 """
 import copy
 import re
-import hashlib
 from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime, date
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, parse_qs, unquote
 
+from .academic_search import generate_paper_id
 from .schema import (
     PaperMetadata, 
     PaperSegment, 
@@ -116,22 +116,8 @@ class ScholarEmailParser:
         self._segment_counter = 0
     
     def generate_paper_id(self, title: str, authors: List[str] = None) -> str:
-        """
-        生成论文唯一ID
-        
-        Args:
-            title: 论文标题
-            authors: 作者列表（可选）
-            
-        Returns:
-            32位MD5哈希ID
-        """
-        content = title.lower().strip()
-        if authors:
-            content += '|' + '|'.join(a.lower().strip() for a in authors[:3])
-        
-        return hashlib.md5(content.encode('utf-8')).hexdigest()
-    
+        return generate_paper_id(title, authors)
+
     def parse_email(
         self, 
         html_content: str, 

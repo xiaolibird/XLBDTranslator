@@ -11,7 +11,6 @@
 复用：closereading.pdf_to_text/parse_closeread、crossref.crossref_by_doi/crossref_lookup、
 academic_search.fetch_arxiv_by_id、fulltext.ipv4_client、schema.PaperSegment/PaperMetadata。
 """
-import hashlib
 import json
 import re
 import threading
@@ -20,6 +19,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .academic_search import generate_paper_id
 from .schema import (
     PaperSegment, PaperMetadata, PaperField, DigestStatus,
     FilterDecision, CloseReading,
@@ -46,14 +46,6 @@ _DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.I)
 # arXiv id：2401.12345(v2) 或旧式 math.GT/0309136
 _ARXIV_RE = re.compile(r"\b(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})\b")
 _ARXIV_CTX = re.compile(r"arxiv", re.I)
-
-
-def _generate_paper_id(title: str, authors: Optional[List[str]] = None) -> str:
-    """与 academic_search._generate_paper_id 一致（title + 前3作者 md5），保证跨模块同一篇同 id。"""
-    content = (title or "").lower().strip()
-    if authors:
-        content += '|' + '|'.join(a.lower().strip() for a in authors[:3])
-    return hashlib.md5(content.encode('utf-8')).hexdigest()
 
 
 # ---------------- PDF 文本 + 标识符抽取 ----------------
@@ -179,7 +171,7 @@ _META_EXTRACT_PROMPT = """从下面这篇论文的首页文本抽取书目元数
 def _meta_from_crossref(hit: Dict[str, Any]) -> PaperMetadata:
     authors = hit.get("authors") or []
     return PaperMetadata(
-        paper_id=_generate_paper_id(hit.get("title", ""), authors),
+        paper_id=generate_paper_id(hit.get("title", ""), authors),
         title=hit.get("title") or "",
         authors=authors,
         publication_date=hit.get("publication_date"),
@@ -248,7 +240,7 @@ def resolve_metadata(ids: Dict[str, Optional[str]], llm=None, email: str = "",
                 _degraded("arXiv 精确查无结果（{}）".format(arxiv_id))
             if it:
                 meta = PaperMetadata(
-                    paper_id=_generate_paper_id(it.get("title", ""), it.get("authors")),
+                    paper_id=generate_paper_id(it.get("title", ""), it.get("authors")),
                     title=it.get("title") or "",
                     authors=it.get("authors") or [],
                     publication_date=it.get("published"),
@@ -306,7 +298,7 @@ def resolve_metadata(ids: Dict[str, Optional[str]], llm=None, email: str = "",
                     return meta, "crossref-title"
                 _degraded("LLM 抽出的标题查 Crossref 未命中（{}）".format(t[:60]))
             meta = PaperMetadata(
-                paper_id=_generate_paper_id(t, authors),
+                paper_id=generate_paper_id(t, authors),
                 title=t, authors=authors,
                 publication_date=pub, date_precision=pub_prec,
                 journal=(data.get("journal") or None) or None,
@@ -320,7 +312,7 @@ def resolve_metadata(ids: Dict[str, Optional[str]], llm=None, email: str = "",
 
     # 5) 兜底：只有 PDF 抓到的零散信息
     meta = PaperMetadata(
-        paper_id=_generate_paper_id(title or str(path_hint(ids)), None),
+        paper_id=generate_paper_id(title or str(path_hint(ids)), None),
         title=title or "(未知标题)", authors=[],
         doi=doi, arxiv_id=arxiv_id,
         field=PaperField.OTHER, source_type="manual-pdf",

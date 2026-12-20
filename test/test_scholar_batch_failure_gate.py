@@ -62,7 +62,7 @@ def test_all_batches_failing_raises_instead_of_degraded_completion(tmp_path):
 
 
 def test_partial_batch_failure_does_not_raise(tmp_path):
-    """4 篇论文分 2 批，只有 1 批失败：保守阈值，仍应正常返回（不 raise）。"""
+    """4 篇论文分 2 批，首批瞬时失败后在末尾 rewind_chain() 重试一次并恢复完成（不 raise）。"""
     settings = _make_settings(tmp_path, batch_size=2)
     wf = ScholarWorkflow(settings)
     wf.segments = [_make_paper(i, "P{}".format(i)) for i in range(1, 5)]
@@ -79,7 +79,8 @@ def test_partial_batch_failure_does_not_raise(tmp_path):
     wf._process_batch = _fail_first_batch_only
 
     wf._step_process_papers()  # 不应抛异常
-    assert len(calls) == 2
+    assert len(calls) == 3
+    assert all(s.is_processed for s in wf.segments)
 
 
 def test_all_batches_succeeding_does_not_raise(tmp_path):

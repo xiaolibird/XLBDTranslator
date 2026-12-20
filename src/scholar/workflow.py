@@ -1380,33 +1380,43 @@ class ScholarWorkflow:
         total = len(self.segments)
         total_batches = (total + batch_size - 1) // batch_size
 
-        # 分批处理；逐批 catch 只为了让个别批次的偶发故障（单批 JSON 解析失败等）
-        # 不拖垮整轮，但必须统计成功批次数——LLM 回退链耗尽（欠费/限流/CLI 缺失
-        # 全部命中）时每一批都会同样失败，逐批 catch+continue 会把「通路级故障」
-        # 悄悄吞成「处理完成 0/N」，随后 Step 4 照常产出 status=COMPLETED 的 digest、
-        # 进程退出码 0。对齐 ingest.run_ingest 对全文精读 0/N 的同款守卫：全部批次
-        # 失败时直接 raise，让 execute() 的外层 except 捕获、非零退出、不写终稿。
-        failed_batches = 0
+        def process(batch_num, batch):
+            try:
+                self._process_batch(batch)
+            except Exception as e:
+                logger.error("  批次 {} 处理失败: {}".format(batch_num, e))
+                for seg in batch:
+                    if not seg.is_processed:
+                        seg.status = DigestStatus.FAILED
+                        seg.error_message = str(e)
+
+        deferred = []
         for i in range(0, total, batch_size):
             batch_segments = self.segments[i:i + batch_size]
             batch_num = i // batch_size + 1
-
             logger.info("  处理批次 {}/{} ({} 篇)".format(batch_num, total_batches, len(batch_segments)))
+            process(batch_num, batch_segments)
+            # 解析响应也可能只标记部分论文失败，已完成的论文无需再请求。
+            failed = [s for s in batch_segments if s.status == DigestStatus.FAILED]
+            if failed:
+                deferred.append((batch_num, failed))
 
-            try:
-                self._process_batch(batch_segments)
-            except Exception as e:
-                logger.error("  批次 {} 处理失败: {}".format(batch_num, e))
-                failed_batches += 1
-                # 继续处理下一批
-                continue
-            if batch_segments and all(s.status == DigestStatus.FAILED for s in batch_segments):
-                failed_batches += 1
+        if deferred:
+            self.llm_client.rewind_chain()
+            for batch_num, failed in deferred:
+                logger.info("  重试批次 {} ({} 篇)".format(batch_num, len(failed)))
+                process(batch_num, failed)
+                for seg in failed:
+                    if seg.is_processed:
+                        seg.error_message = None
 
-        if total_batches > 0 and failed_batches == total_batches:
-            raise RuntimeError(
-                "LLM 处理 {}/{} 批全部失败，视为 LLM 通路级故障（回退链耗尽/欠费/限流），"
-                "不产出降级 digest".format(failed_batches, total_batches))
+            remaining = sum(s.status == DigestStatus.FAILED for s in self.segments)
+            if remaining:
+                notify("Scholar digest", "LLM 处理重试后仍有 {}/{} 篇论文失败".format(remaining, total))
+            if remaining == total:
+                raise RuntimeError(
+                    "LLM 处理 {}/{} 批全部失败，视为 LLM 通路级故障（回退链耗尽/欠费/限流），"
+                    "不产出降级 digest".format(total_batches, total_batches))
 
         # 按优先级排序
         self._sort_by_priority()
@@ -2038,12 +2048,8 @@ __PAPERS_JSON__
         if not self.segments:
             logger.info("  无入选论文，跳过")
             return None
-        try:
-            from .zotero_sync import sync_segments_to_zotero
-            from .notes import write_notes, note_file_paths, backup_note_files, auto_shot_kwargs
-        except Exception as e:
-            logger.warning("  ⚠️ Zotero 模块导入失败，跳过: {}".format(e))
-            return None
+        from .zotero_sync import sync_segments_to_zotero
+        from .notes import write_notes, note_file_paths, backup_note_files, auto_shot_kwargs
 
         proc = self.settings.processing
         # 护栏排在 Zotero 写库与精读之前：拒绝时不该先往 Zotero 写一批条目、再烧一轮精读 LLM。
@@ -2082,30 +2088,31 @@ __PAPERS_JSON__
 
         # 全文精读（高优先级 top-N；从正文归纳 + 句级三色联想）
         if proc.closeread_enabled:
-            try:
-                from .closereading import close_read_segments
-                done = close_read_segments(
-                    self.segments, proc.research_interests, self.llm_client,
-                    top_n=proc.closeread_top_n, email=email,
-                    model=(self.settings.llm.closeread_model or self.settings.llm.model),
-                    deep=proc.closeread_deep, max_chars=proc.closeread_max_chars,
-                    max_chunks=proc.closeread_max_chunks,
-                    tail_max_chars=getattr(proc, "closeread_tail_max_chars", 0),
-                    tail_max_chunks=getattr(proc, "closeread_tail_max_chunks", 4),
-                    extra_routes=getattr(proc, "fulltext_extra_routes", False),
-                    route_delay=getattr(proc, "fulltext_route_delay", 0.0),
-                    extra_max_per_batch=getattr(proc, "fulltext_extra_max_per_batch", 80),
-                    host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3),
-                )
-                # 精读就地写入 segment，重写固化 JSON 使审计文件也带精读（否则 Step 4 的 JSON 为空）
-                if done and getattr(self, "_digest_output", None) is not None:
-                    try:
-                        self._digest_output.save_to_file(self._digest_json_path)
-                        logger.info("  🔁 已将全文精读回写固化 JSON: {}".format(self._digest_json_path))
-                    except Exception as e:
-                        logger.warning("  ⚠️ 精读回写 JSON 失败: {}".format(e))
-            except Exception as e:
-                logger.warning("  ⚠️ 全文精读步骤失败（跳过）: {}".format(e))
+            from .closereading import close_read_segments
+            top_n = proc.closeread_top_n
+            pending = [s for s in self.segments if s.close_reading is None]
+            done = close_read_segments(
+                pending, proc.research_interests, self.llm_client,
+                top_n=top_n, email=email,
+                model=(self.settings.llm.closeread_model or self.settings.llm.model),
+                deep=proc.closeread_deep, max_chars=proc.closeread_max_chars,
+                max_chunks=proc.closeread_max_chunks,
+                tail_max_chars=getattr(proc, "closeread_tail_max_chars", 0),
+                tail_max_chunks=getattr(proc, "closeread_tail_max_chunks", 4),
+                extra_routes=getattr(proc, "fulltext_extra_routes", False),
+                route_delay=getattr(proc, "fulltext_route_delay", 0.0),
+                extra_max_per_batch=getattr(proc, "fulltext_extra_max_per_batch", 80),
+                host_breaker_failures=getattr(proc, "fulltext_host_breaker_failures", 3),
+            )
+            if top_n > 0 and pending and done == 0:
+                raise RuntimeError("全文精读 0/{}，视为 LLM 故障批，不写终稿".format(
+                    min(top_n, len(pending))))
+            if done and getattr(self, "_digest_output", None) is not None:
+                try:
+                    self._digest_output.save_to_file(self._digest_json_path)
+                    logger.info("  🔁 已将全文精读回写固化 JSON: {}".format(self._digest_json_path))
+                except Exception as e:
+                    logger.warning("  ⚠️ 精读回写 JSON 失败: {}".format(e))
 
         # 语义清晰的标题/文件名：月份 + 是否全文精读（文件名已在上方护栏处由 planned_note_stem 算出）
         cr_title = "（全文精读）" if proc.closeread_enabled else ""

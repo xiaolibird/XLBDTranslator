@@ -277,10 +277,10 @@ class SynthesisStore:
         source_max = meta.get("source_max_mtime") or meta.get("built_at") or ""
         if source_max:
             try:
-                threshold = datetime.fromisoformat(source_max).timestamp()
+                threshold = datetime.fromisoformat(source_max)
                 newer = [
                     p for _kind, p in _iter_synthesis_md_files(db_path.parent)
-                    if p.stat().st_mtime > threshold
+                    if datetime.fromtimestamp(p.stat().st_mtime) > threshold
                 ]
                 if newer:
                     logger.warning("topics/ 下存在比二阶向量库更新的页面（{} 个），建议重新同步",

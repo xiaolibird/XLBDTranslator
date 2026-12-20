@@ -633,8 +633,8 @@ def test_lint_coverage_counts_qa_citations(tmp_path):
     assert "covered2024" in keys
     assert "a2024X" in keys and "c2024Z" in keys        # qa 页的论断与证据表都算
     assert "retracted2024" not in keys                  # `_` 前缀那道防线仍然挡着报告
-    # qa 目录页不是一页问答，别把它扫进来（它只有表格，没有 citekey，但判据要在）
-    assert L.cited_citekeys(topics) == L.cited_citekeys(topics)
+    (qa / "INDEX.md").write_text("目录引用 [@indexOnly2024]", encoding="utf-8")
+    assert "indexOnly2024" not in L.cited_citekeys(topics)
 
 
 def test_archiving_a_qa_makes_the_vault_look_stale(tmp_path):
@@ -1468,17 +1468,6 @@ def test_the_digest_migration_is_documented_where_it_bit(tmp_path):
     时会把同一个坑再踩一遍（MEMORY 里 `scholar-identity-keys` 那条教训的复刻）。"""
     doc = Q.qa_slug.__doc__ or ""
     assert "2026-08-17" in doc and "身份" in doc and "旧" in doc
-
-
-def test_a_migration_orphan_is_labelled_as_such_not_as_a_new_question():
-    """A1：查重报出 ≥0.99 的旧页时，提示语不能是那句会把人径直引去另存的
-    「确认是新问题就继续」——那正是把归档翻倍的动作。"""
-    old = Q.ArchivedQA(slug="qa-old", question="同一个问题", title="同一个问题",
-                       path=Path("/tmp/qa-old.md"))
-    assert Q.is_migration_orphan([(old, 0.995)], "同一个问题")
-    assert not Q.is_migration_orphan([(old, 0.995)], "另一个完全不同的问题")
-    assert not Q.is_migration_orphan([(old, 0.80)], "同一个问题"), "只有近乎逐字相同才算"
-    assert not Q.is_migration_orphan([], "同一个问题")
 
 
 # ---------------------------------------------------------------------------

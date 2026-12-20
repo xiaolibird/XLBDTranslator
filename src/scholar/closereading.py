@@ -922,7 +922,8 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
             urls = list(cands) if cands else [oa.pdf_url]
             validate = bool(cands)
             pdf = None
-            for u in urls:
+            routes = (getattr(oa, "extra", None) or {}).get("routes") or []
+            for idx, u in enumerate(urls):
                 pdf = download_pdf(u, dest, validate=True) if validate else download_pdf(u, dest)
                 if pdf:
                     if u != oa.pdf_url:
@@ -932,7 +933,8 @@ def close_read_segment(seg: PaperSegment, research_interests: str, llm,
                 pdf_ex = _pdf_text_ex(pdf, max_chars=eff_max_chars, page_max_chars=AUTO_PAGE_MAX_CHARS)
                 full_text = pdf_ex.text
                 if full_text.strip():
-                    from_full, source, raw_chars = True, oa.source, pdf_ex.raw_chars
+                    source = routes[idx] if idx < len(routes) else oa.source
+                    from_full, raw_chars = True, pdf_ex.raw_chars
                 else:
                     pdf_ex = None
         if not from_full:

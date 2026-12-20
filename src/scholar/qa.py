@@ -72,9 +72,7 @@ from .embeddings import EmbeddingError
 from .notes_index import iter_keepers, write_if_changed
 from . import page_shots
 from .synthesis_common import (
-    DEFAULT_USER_ZONE,
     Evidence,
-    GEN_BEGIN,
     ROLE_EMOJI,
     ValidationReport,
     _BARE_CITE_ONLY_RE,
@@ -93,15 +91,15 @@ from .synthesis_common import (
 )
 from .topics import (
     DEFAULT_EXCLUDE_SECTIONS, DEFAULT_MIN_SIM, TOPICS_DIRNAME, TopicError, TopicSpec,
-    _prior_page_sources, parse_synthesis, read_existing, render_evidence_block,
+    _cite_str, _prior_page_sources, assemble, merge_topic_page,
+    parse_synthesis, read_existing, render_evidence_block,
     retrieve_evidence, select_evidence,
 )
 from .grounding import build_pool, check_numbers
 from .thresholds import QA_GAP_EVIDENCE_MIN_SIM, QA_MIN_INDEPENDENT_SOURCES
 from . import coverage as cov
 from .vault import (
-    GEN_BEGIN_RE, GEN_END, ROLE_LABEL, _gen_hash, extract_user_zone,
-    generated_block_tampered, split_frontmatter, tokenize,
+    GEN_BEGIN_RE, GEN_END, ROLE_LABEL, split_frontmatter, tokenize,
 )
 
 logger = get_logger(__name__)
@@ -141,9 +139,6 @@ VAULT_QA_DIR = "问答"                   # vault/02-主题/ 下的子目录
 # （原句直接反驳了那一页 gap #2 的说法）都躺在里面标着 ○。
 DEFAULT_QA_MAX_EVIDENCE = 28
 DEFAULT_QA_PER_PAPER_CAP = 3
-
-ROLE_EMOJI = {"citable": "🟪", "refutable": "🟦", "method": "🟩"}
-
 
 # ---------------------------------------------------------------------------
 # slug：同一个问题再问一次要落在同一页上
@@ -222,14 +217,6 @@ def question_key(question: str) -> str:
     然后接一句"确认是新问题就继续，本次会另存一页"，把人径直引去另存。
     """
     return _KEY_DROP_RE.sub("", normalize_question(question).lower())
-
-
-def _legacy_digest(norm: str) -> str:
-    """v1 口径的 digest：直接哈希**展示口径**（标点、大小写原样参与）。
-
-    2026-08-17 之前 `qa_slug` 用的就是它。留在这里只为一件事：认领存量页。
-    """
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
 
 
 def qa_slug(question: str, explicit: Optional[str] = None, *, qa_dir=None,
@@ -350,20 +337,6 @@ def update_command(slug: str, question: str) -> str:
     import shlex
     return "PYTHONPATH=. python scripts/ask_notes.py {} --slug {}".format(
         shlex.quote(str(question)), shlex.quote(str(slug)))
-
-
-def is_migration_orphan(hits: Sequence[Tuple["ArchivedQA", float]], question: str) -> bool:
-    """查重命中的第一条是不是「digest 口径迁移留下的孤儿页」。
-
-    判据是**身份键相同**（高分只是它被摆到用户眼前的原因，真正决定"是不是同一个
-    问题"的一直是 `question_key`）。命中它时提示语要说「用 `--slug <旧>` 更新它」，
-    而不是那句会把归档翻倍的「确认是新问题就继续，本次会另存一页」。
-    """
-    if not hits:
-        return False
-    page, score = hits[0]
-    return (score >= 0.99
-            and question_key(page.question or page.title) == question_key(question))
 
 
 # ---------------------------------------------------------------------------
@@ -1252,28 +1225,6 @@ def run_audit(llm, qa: dict, evidences, template: str, *, question: str = "",
 # 渲染
 # ---------------------------------------------------------------------------
 
-def _cite_str(refs: Sequence[str], ev_map: Dict[str, Any]) -> str:
-    """同 `topics._cite_str`（qa.py 自己独立维护一份，两模块历史上就没共用这个
-    渲染函数——见模块 docstring「不重新实现一份」那条原则的例外说明：这一个
-    确实是各写各的，逐字同形，改一边记得改另一边，同 `qa_assemble`/`topics.assemble`
-    的既有关系）。书籍证据带页码定位符：`[@key, p. 247]`；同一论断引同一本书
-    多页时逐页各开一个方括号，取舍与理由见 `topics._cite_str` 的 docstring。"""
-    seen: set = set()
-    parts: List[str] = []
-    for r in refs:
-        e = ev_map.get(r)
-        if e is None:
-            continue
-        token = (e.citekey, getattr(e, "pages", None) or "")
-        if token in seen:
-            continue
-        seen.add(token)
-        pages = getattr(e, "pages", None)
-        parts.append("[@{}, p. {}]".format(e.citekey, pages) if pages
-                     else "[@{}]".format(e.citekey))
-    return " ".join(parts)
-
-
 def _gap_hit_lines(hits: Sequence["GapHit"]) -> List[str]:
     """gap 命中渲染成**逐条一行**，带标题与原句（见 `GapHit` 的 docstring）。
 
@@ -2107,37 +2058,14 @@ def qa_dir_for(notes_dir) -> Path:
 
 def qa_assemble(fm: str, gen_block: str, user_zone: str, *,
                 generator: str = QA_GENERATOR) -> str:
-    """三段拼装，哨兵里写的是 **qa 自己的** `QA_SCHEMA_VERSION`。
-
-    与 `topics.assemble` 逐字同形（`vault.GEN_BEGIN_RE` 两边通吃），只差版本号那个位置：
-    首版沿用 `TOPIC_SCHEMA_VERSION`，于是"这一页是哪一版 qa 防线产的"这个信息
-    根本没被记下来过。
-    """
-    body = gen_block.rstrip("\n")
-    return "{}\n\n{}\n{}\n{}\n\n{}\n".format(
-        fm, GEN_BEGIN.format(QA_SCHEMA_VERSION, _gen_hash(body), generator), body,
-        GEN_END, user_zone.strip("\n"))
+    """用问答页版本拼装正文和用户批注。"""
+    return assemble(fm, gen_block, user_zone, generator=generator, schema_version=QA_SCHEMA_VERSION)
 
 
 def merge_qa_page(fm: str, gen_block: str, existing: Optional[str], *,
                   generator: str = QA_GENERATOR) -> Tuple[Optional[str], str]:
-    """合并生成块与用户批注。conflict 时返回 None，调用方不得覆盖（同 vault/topics 约定）。
-
-    与 `topics.merge_topic_page` 唯一的差别是走 `qa_assemble`。判 conflict 的三条
-    （frontmatter 坏了 / 哨兵没了 / 生成块被手改）逐条复用 vault 那三个函数本身，
-    不另写一份判据——`GEN_END` 两边各维护一份字面量那次（G6）就是这么栽的。
-    """
-    if existing is None:
-        return qa_assemble(fm, gen_block, DEFAULT_USER_ZONE, generator=generator), "new"
-    _fm, body = split_frontmatter(existing)
-    if _fm is None:
-        return None, "conflict"
-    user_zone = extract_user_zone(body)
-    if user_zone is None:
-        return None, "conflict"
-    if generated_block_tampered(body):
-        return None, "conflict"
-    return qa_assemble(fm, gen_block, user_zone, generator=generator), "merged"
+    """按问答页版本合并批注，遇到冲突时保留原页。"""
+    return merge_topic_page(fm, gen_block, existing, generator=generator, schema_version=QA_SCHEMA_VERSION)
 
 
 def archived_question(qa_dir, slug: str) -> str:
