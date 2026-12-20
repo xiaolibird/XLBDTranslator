@@ -249,7 +249,7 @@ class _FakeClient:
         return self.save_outcome
 
     def resolve_citekey(self, doi=None, title=None, retries=6, delay=0.8):
-        return self.citekey
+        return self.citekey if self.saved_items is not None else None
 
     def close(self):
         pass

@@ -320,10 +320,12 @@ def compute_frontier_report(
 ) -> Dict[str, Any]:
     """统计前沿热点概念、跨顶刊共识主题与代表性论文。
 
-    failed_journals 缺省取 `recent_papers.failed_journals`（`fetch_journal_papers` 的返回值自带）。
+    failed_journals 缺省取当前窗口和基线窗口抓取失败的期刊并集。
     """
     if failed_journals is None:
-        failed_journals = getattr(recent_papers, "failed_journals", None) or []
+        failed_journals = list(dict.fromkeys(
+            journal for papers in (recent_papers, baseline_papers)
+            for journal in getattr(papers, "failed_journals", ())))
     recent_map = extract_concepts(recent_papers, stopwords=stopwords, include_title_phrases=True)
     base_map = (
         extract_concepts(baseline_papers or [], stopwords=stopwords, include_title_phrases=True)

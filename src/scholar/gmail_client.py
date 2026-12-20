@@ -488,8 +488,7 @@ class GmailClient:
         # 同时喂元数据解析与正文提取。此前逐封 get 串行往返：周批几十封、按月/按年
         # 回填几百封时总耗时线性放大（3 年回填曾靠外部 4 并行分片绕过的正是这里）。
         # 改走 Gmail batch HTTP（一次往返打包 ≤25 个 get；messages.get 5 配额单位/封，
-        # 25 封=125 单位，距 250 单位/秒的用户限额留了一半余量）；batch 整体失败时
-        # 回退逐封拉取，单封失败仍只告警跳过、语义与串行版一致。
+        # 25 封=125 单位，距 250 单位/秒的用户限额留了一半余量）。未取回的邮件逐封补拉。
         ids = [m['id'] for m in messages]
         details_by_id: Dict[str, Any] = {}
 
@@ -509,13 +508,14 @@ class GmailClient:
                         request_id=mid, callback=_cb)
                 batch.execute()
         except Exception as e:
-            missing = [mid for mid in ids if mid not in details_by_id]
-            logger.warning("批量拉取失败（{}），对剩余 {} 封回退逐封拉取".format(e, len(missing)))
-            for mid in missing:
-                try:
-                    details_by_id[mid] = self.get_message(mid, format='full')
-                except Exception as e2:
-                    logger.warning("处理邮件 {} 时出错: {}".format(mid, e2))
+            logger.warning("批量拉取失败：{}".format(e))
+
+        missing = [mid for mid in ids if mid not in details_by_id]
+        for mid in missing:
+            try:
+                details_by_id[mid] = self.get_message(mid, format='full')
+            except Exception as e:
+                logger.warning("补拉邮件 {} 时出错: {}".format(mid, e))
 
         scholar_emails = []
         for mid in ids:                      # 按 list_messages 的原始顺序组装
@@ -550,7 +550,7 @@ class GmailClient:
         logger.info("开始全量清理 unread Scholar 邮件...")
         
         # 激进查询，涵盖官方发件人和所有相关关键词
-        sender_query = ' OR '.join(['from:{}'.format(sender) for sender in self.SCHOLAR_SENDERS])
+        sender_query = ' OR '.join(['from:{}'.format(sender) for sender in self._scholar_senders()])
         subject_keywords = [
             "Scholar Alert", 
             "Google Scholar Alert",

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -345,21 +346,16 @@ def _wrap_segment(meta: PaperMetadata, cr: CloseReading, one_line: str) -> Paper
 
 # ---------------- 重建札记四件套 ----------------
 
-def _archived_keys(notes_dir: Path, label: str):
-    """上一轮 sidecar 已归档条目的 dedup_key 集合；不存在/读不出返回 None。
-
-    None = 「不知道上一轮有什么」→ 调用方不做止损判断（同 read_pdf._archived_keys：
-    拿空集当「上一轮什么都没有」会让止损闸恒不触发）。
-    """
-    from ._citekey_utils import recompute_entry_key
+def _archived_entries(notes_dir: Path, label: str) -> List[Dict[str, Any]]:
+    """读取上一轮 sidecar，供条目和专著章节共用。"""
     sidecar = Path(notes_dir) / "{}.index.json".format(note_stem(label))
     if not sidecar.exists():
-        return None
+        return []
     try:
         rows = (json.loads(sidecar.read_text(encoding="utf-8")) or {}).get("papers") or []
     except Exception:                                 # noqa: BLE001
-        return None
-    return {recompute_entry_key(r) for r in rows if isinstance(r, dict) and r.get("citekey")}
+        return []
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def rebuild_book(notes_dir: Path, manifest: BookManifest, label: str,
@@ -381,16 +377,23 @@ def rebuild_book(notes_dir: Path, manifest: BookManifest, label: str,
     existing_ckeys = existing_citekeys(notes_dir / "literature_index.json",
                                        exclude_note_files={own_note_file})
 
-    if not segments:
-        logger.info("  {} 无通过门禁的章（草稿/拒收 {} 份）".format(manifest.slug, len(skipped)))
-        idx = update_index(notes_dir)
-        write_outputs(idx, notes_dir)
-        return {"slug": manifest.slug, "papers": 0, "skipped": skipped,
-                "broken": broken, "index": idx}
-
     if (broken or skipped) and not allow_removals:
-        prev = _archived_keys(notes_dir, label)
-        if prev:
+        archived = _archived_entries(notes_dir, label)
+        if manifest.entry_type == "book":
+            previous = {int(m.group(1)) for row in archived for h in row.get("highlights") or []
+                        if (m := re.match(r"Ch\.(\d+)\s*·", h.get("section") or ""))}
+            current = {int(data["chapter"]["number"]) for data, _ in accepted}
+            removed = sorted(previous - current)
+            if removed:
+                logger.error("  ⛔ {} 将删除已归档章节 {}，确要删除加 --allow-removals。"
+                             .format(manifest.slug, removed))
+                return {"slug": manifest.slug, "papers": len(segments), "refused": True,
+                        "removed_chapters": removed, "skipped": skipped,
+                        "broken": broken, "index": update_index(notes_dir)}
+
+        from ._citekey_utils import recompute_entry_key
+        prev = {recompute_entry_key(r) for r in archived if r.get("citekey")}
+        if segments and prev:
             from ._citekey_utils import dedup_key_fields
             now = {dedup_key_fields(s.metadata.doi, s.metadata.arxiv_id, s.metadata.title,
                                     fallback=s.metadata.paper_id,
@@ -410,6 +413,13 @@ def rebuild_book(notes_dir: Path, manifest: BookManifest, label: str,
                         "removed_keys": sorted(missing), "skipped": skipped,
                         "broken": broken, "index": idx}
 
+    if not segments:
+        logger.info("  {} 无通过门禁的章（草稿/拒收 {} 份）".format(manifest.slug, len(skipped)))
+        idx = update_index(notes_dir)
+        write_outputs(idx, notes_dir)
+        return {"slug": manifest.slug, "papers": 0, "skipped": skipped,
+                "broken": broken, "index": idx}
+
     citekeys = _plan_citekeys(notes_dir, manifest, segments, label)
     proc = getattr(settings, "processing", None)
     res = write_notes(
@@ -427,10 +437,7 @@ def rebuild_book(notes_dir: Path, manifest: BookManifest, label: str,
         explicit_citekey_source="fallback")
     idx = update_index(notes_dir)
     write_outputs(idx, notes_dir)
-    # sidecar_ok 必须透传：书籍链路是 write_notes 的第 6 个调用方，此前唯独它把这个字段丢了
-    # （2026-09-05 对抗审计 Lens A）。丢它不只是少个告警——`_archived_keys` 读的正是这份
-    # sidecar，写失败被吞掉后它返回 None，下一轮 `if prev:` 整个不成立，**净删除止损闸静默解除**，
-    # 一章已过交叉核验、已归档的内容会被悄悄删掉而回执全绿。
+    # 下一轮重建依赖 sidecar 判断条目和章节是否缺失，写入失败须告知调用方。
     return {"slug": manifest.slug, "papers": len(segments), "skipped": skipped,
             "broken": broken, "md": res["note_path"], "docx": res.get("docx_path"),
             "index": idx, "sidecar_ok": res.get("sidecar_ok")}

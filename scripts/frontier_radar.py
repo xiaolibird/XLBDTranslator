@@ -11,6 +11,7 @@
 import argparse
 from datetime import date, timedelta
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -102,10 +103,12 @@ def main(argv=None) -> int:
     if args.baseline_days > 0:
         b_end = recent_range[0] - timedelta(days=1)
         b_start = b_end - timedelta(days=max(1, args.baseline_days))
+        baseline_limit = max(args.max_per_journal,
+                             math.ceil(args.max_per_journal * args.baseline_days / max(1, args.days)))
         baseline_papers = FR.fetch_journal_papers(
             journals, (b_start, b_end),
             source=args.source,
-            max_per_journal=args.max_per_journal,
+            max_per_journal=baseline_limit,
             exclude_commentary=args.exclude_commentary,
             commentary_pub_types=commentary_types,
             email=email,

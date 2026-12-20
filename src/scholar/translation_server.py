@@ -28,6 +28,7 @@ from ..utils.logger import get_logger
 logger = get_logger(__name__)
 
 DEFAULT_BASE_URL = "http://localhost:1969"
+_UNSET = object()
 
 
 def best_identifier(meta: PaperMetadata) -> Optional[str]:
@@ -46,18 +47,19 @@ def resolve_identifier(
     identifier: str,
     base_url: str = DEFAULT_BASE_URL,
     client: Optional[httpx.Client] = None,
-    timeout: float = 30.0,
+    timeout=_UNSET,
 ) -> Optional[List[Dict[str, Any]]]:
     """POST /search 解析标识符为 Zotero item JSON 列表；无结果/异常返回 None（不抛出）。"""
     ident = (identifier or "").strip()
     if not ident:
         return None
     own = client is None
-    c = client or ipv4_client(timeout=timeout)
+    c = client if client is not None else ipv4_client(timeout=30.0 if timeout is _UNSET else timeout)
+    request_kwargs = {} if own or timeout is _UNSET else {"timeout": timeout}
     try:
         resp = c.post("{}/search".format(base_url.rstrip("/")),
                       content=ident.encode("utf-8"),
-                      headers={"Content-Type": "text/plain"})
+                      headers={"Content-Type": "text/plain"}, **request_kwargs)
         if resp.status_code != 200:
             # 300=多义、400/500=解析失败，都视为未命中（上层退回自建 item）
             logger.warning("  ⚠️ translation-server 解析「{}」返回 {}".format(ident[:40], resp.status_code))
@@ -103,34 +105,34 @@ _MONTH_BY_NAME = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
                   "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
 
-def _parse_date(date_str: str) -> Optional[date]:
-    """从 Zotero 的 date 字段解析日期，容忍多种格式：
-    "2026-02-01" / "2026-02" / "2026" / "7/2026"（月/年）/ "Feb 2026" / "March 15, 2026"。
-    策略：取 4 位年份；有英文月名就用月名（"March 5, 2026" 里的 5 是日），否则从其余数字里
-    挑 1-12；日恒用 1。"""
+def parse_date_with_precision(date_str: str) -> Optional[Tuple[date, str]]:
+    """完整 ISO 日期保留日；英文月名优先于数字，缺月时只保留年。"""
     s = (date_str or "").strip()
-    if not s:
-        return None
     ym = re.search(r"\d{4}", s)
     if not ym:
         return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return date.fromisoformat(s), "day"
+        except ValueError:
+            pass
     year = int(ym.group(0))
-    month = 1
     nm = _MONTH_NAME_RE.search(s)
     if nm:
         month = _MONTH_BY_NAME[nm.group(1).lower()]
     else:
-        for tok in re.findall(r"\d+", s):
-            if tok == ym.group(0):
-                continue
-            v = int(tok)
-            if 1 <= v <= 12:
-                month = v
-                break
+        month = next((int(t) for t in re.findall(r"\d+", s)
+                      if t != ym.group(0) and 1 <= int(t) <= 12), None)
     try:
-        return date(year, month, 1)
-    except Exception:
+        return date(year, month or 1, 1), "month" if month else "year"
+    except ValueError:
         return None
+
+
+def _parse_date(date_str: str) -> Optional[date]:
+    """按月读取 Zotero 日期，日固定为 1。"""
+    parsed = parse_date_with_precision(date_str)
+    return parsed[0].replace(day=1) if parsed else None
 
 
 def apply_item_to_meta(meta: PaperMetadata, item: Dict[str, Any]) -> bool:
@@ -153,19 +155,10 @@ def apply_item_to_meta(meta: PaperMetadata, item: Dict[str, Any]) -> bool:
         meta.issue = item["issue"]
     if item.get("pages"):
         meta.pages = item["pages"]
-    raw_date = item.get("date", "")
-    d = _parse_date(raw_date)
-    if d and not meta.publication_date:
-        meta.publication_date = d
-        # _parse_date 的日恒为 1、月解析不出时也退到 1，所以真实精度只能从原串倒推：
-        # 原串里除年之外挑得出 1-12 的数，**或有英文月名**（与 _parse_date 的月名分支
-        # 同判据，两处必须一致，否则「Feb 2026」解析出真月份却被精度截回年）→ 月精度，
-        # 否则只有年。签名不动（有测试钉死）。
-        import re as _re
-        toks = [t for t in _re.findall(r"\d+", raw_date or "") if t != str(d.year)]
-        has_month = (any(1 <= int(t) <= 12 for t in toks)
-                     or bool(_MONTH_NAME_RE.search(raw_date or "")))
-        meta.date_precision = "month" if has_month else "year"
+    if not meta.publication_date:
+        parsed = parse_date_with_precision(item.get("date", ""))
+        if parsed:
+            meta.publication_date, meta.date_precision = parsed
     return True
 
 

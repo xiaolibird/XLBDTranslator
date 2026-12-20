@@ -41,20 +41,22 @@ def _page_text_columnwise(page) -> str:
     而是**任何跨行的引句都永远匹配不上**——句子被另一栏的文字从中间劈开了。
     实测 ch14 的 16 条逐字引句在按行抽取下只有 1 条能回验通过。
 
-    做法：取块级结果，按块中心的横坐标分栏（页宽中线两侧），栏内按纵坐标排序，
-    左栏读完再读右栏。单栏页天然落进同一栏，行为与原来一致。
+    只有左右栏独立排版时才先读完左栏。单栏正文跨过中线时，标题和公式按页内位置读。
     """
     blocks = [b for b in page.get_text("blocks") if len(b) >= 5 and (b[4] or "").strip()]
     if not blocks:
         return ""
     mid = page.rect.x0 + page.rect.width / 2.0
-    left = [b for b in blocks if (b[0] + b[2]) / 2.0 < mid]
-    right = [b for b in blocks if (b[0] + b[2]) / 2.0 >= mid]
-    out = []
-    for col in (left, right):
-        for b in sorted(col, key=lambda b: (round(b[1], 1), b[0])):
-            out.append(b[4])
-    return "\n".join(out)
+    tol = page.rect.width * 0.03
+    non_num = [b for b in blocks if not b[4].strip().isdigit()]
+    left_col = [b for b in non_num if b[2] <= mid + tol]
+    right_col = [b for b in non_num if b[0] >= mid - tol]
+    spanning = [b for b in non_num if b[0] < mid - tol and b[2] > mid + tol]
+    col_chars = sum(len(b[4].strip()) for b in left_col) + sum(len(b[4].strip()) for b in right_col)
+    span_chars = sum(len(b[4].strip()) for b in spanning)
+    two_columns = len(left_col) >= 2 and len(right_col) >= 2 and col_chars >= span_chars
+    blocks.sort(key=lambda b: (two_columns and b[0] >= mid - tol, b[1], b[0]))
+    return "\n".join(b[4] for b in blocks)
 
 
 def extract_pages(pdf_path: Path) -> List[str]:

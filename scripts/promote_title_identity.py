@@ -181,7 +181,7 @@ def _render_md(report: Dict[str, Any]) -> str:
         L.append("- 向量库同步：{}（{}）".format("成功" if report["vector_sync"]["ok"] else "**失败**",
                                               report["vector_sync"]["message"]))
     L.append("")
-    order = ["pass", "blocked", "skip_doi_taken", "skip_no_key_slot", "skip_dropped", "skip_scope"]
+    order = ["pass", "blocked", "skip_layers", "skip_doi_taken", "skip_no_key_slot", "skip_dropped", "skip_scope"]
     for grp in order:
         rows = [r for r in report["results"] if (r["status"] or "").startswith(grp)]
         if not rows:

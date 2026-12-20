@@ -184,15 +184,17 @@ def run_month(y, m, settings, seen: set, existing_ckeys: set, args,
     # DOI 键——漏掉这一轮，同一篇会跨月二次精读、二次入库。month_keys 里是本月
     # 自己刚占的键（含增强前的标题键），不能当"早前月已有"误杀。
     kept, late = [], 0
+    batch_post_keys = set()
     for seg in fresh:
         k = dedup_key(seg.metadata)
-        if k in seen and k not in month_keys:
+        if k in batch_post_keys or (k in seen and k not in month_keys):
             late += 1
             continue
+        batch_post_keys.add(k)
         month_keys.add(k)
         kept.append(seg)
     if late:
-        logger.info("  增强后补去重：{} 篇补到 DOI 后发现早前月已收录".format(late))
+        logger.info("  增强后补去重：去掉 {} 篇与本月或早前月份重复的论文".format(late))
     fresh = kept
     if not fresh:
         logger.info("  {} 增强后无新论文，不出札记".format(label))

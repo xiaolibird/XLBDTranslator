@@ -67,7 +67,7 @@ from src.scholar.notes_index import (                                      # noq
     INDEX_JSON, load_csl_items, _match_csl, update_index, write_outputs)
 from src.scholar._citekey_utils import csl_names, date_parts               # noqa: E402
 from src.scholar.translation_server import (                               # noqa: E402
-    resolve_identifier, _creators_to_authors, _parse_date, is_available, DEFAULT_BASE_URL)
+    resolve_identifier, _creators_to_authors, parse_date_with_precision, is_available, DEFAULT_BASE_URL)
 from src.scholar.fulltext import ipv4_client                               # noqa: E402
 # 三处同步写回层（2026-09-16 抽到 src/scholar/metadata_writeback.py，与存量回填脚本共用）
 from src.scholar.metadata_writeback import (                               # noqa: E402,F401
@@ -146,19 +146,8 @@ def _resolve_all(idents: List[str], base_url: str, workers: int) -> Dict[str, Op
 
 
 def _ts_issued(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """TS 的 date → {date, precision}，保留日精度（_parse_date 会把日抹成 1）。"""
-    raw = (item.get("date") or "").strip()
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
-    if m:
-        try:
-            return {"date": date(int(m.group(1)), int(m.group(2)), int(m.group(3))), "precision": "day"}
-        except ValueError:
-            pass
-    d = _parse_date(raw)
-    if not d:
-        return None
-    toks = [t for t in re.findall(r"\d+", raw) if t != str(d.year)]
-    return {"date": d, "precision": "month" if any(1 <= int(t) <= 12 for t in toks) else "year"}
+    parsed = parse_date_with_precision(item.get("date", ""))
+    return {"date": parsed[0], "precision": parsed[1]} if parsed else None
 
 
 def _propose(entry: Dict[str, Any], side: Optional[Dict[str, Any]], csl: Optional[Dict[str, Any]],

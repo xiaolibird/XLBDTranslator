@@ -400,7 +400,7 @@ def sync_segments_to_zotero(
 ) -> Dict[str, SyncResult]:
     """把入选论文写入 Zotero 并回查 citekey。
 
-    流程：（可选）Crossref 元数据增强 → 逐篇解析 OA → 批量 saveItems 一次写入 → 逐篇回查 citekey。
+    流程：（可选）Crossref 元数据增强 → 查重 → 逐篇解析 OA → 批量 saveItems 一次写入 → 逐篇回查 citekey。
     返回 paper_id -> SyncResult。Zotero 不可用（ping 失败）时返回空结果并 warning，不抛出。
 
     require_collection 非空时做防呆：当前选中分类必须与之同名，否则拒绝写入（避免落到库根/错分类）。
@@ -486,12 +486,23 @@ def sync_segments_to_zotero(
                                      translation_server_url)
             ts_items = {segments[i].paper_id: item for i, item in resolved.items() if item}
 
-        # 1) + 2) 解析 OA + 构造 item + 一次性写入（notes-only 时跳过）
+        # 用增强后的 DOI 和标题查重，已有条目直接沿用库内 citekey。
+        pending = segments
         if write_to_zotero:
+            pending = []
+            for seg in segments:
+                ck = c.resolve_citekey(doi=seg.metadata.doi, title=seg.metadata.title, retries=1)
+                if ck:
+                    results[seg.paper_id].citekey = ck
+                    results[seg.paper_id].saved = True
+                else:
+                    pending.append(seg)
+
+        if write_to_zotero and pending:
             items: List[Dict[str, Any]] = []
             # 与上面 Crossref 增强阶段同一写法：整批共享连接，别对 Unpaywall 逐篇重建 TLS
             with ipv4_client(timeout=timeout) as xc:
-                for seg in segments:
+                for seg in pending:
                     oa = None
                     if attach_pdf:
                         oa = resolve_oa_pdf(seg.metadata, email=email, client=xc)
@@ -511,19 +522,19 @@ def sync_segments_to_zotero(
                     items.append(item)
 
             outcome = c.save_items(items, target=save_target)
-            for seg in segments:
+            for seg in pending:
                 results[seg.paper_id].saved = outcome in ("ok", "unfiled")
                 results[seg.paper_id].filed = outcome == "ok"
             if outcome == "failed":
                 logger.warning("⚠️ saveItems 未成功，citekey 解析可能落空")
             elif outcome == "unfiled":
                 logger.warning("⚠️ 条目已写进 Zotero 但**未归入 {}**（落在当前选中处）："
-                               "请在 Zotero 里手动拖进目标分类。**别重跑**——重跑会写出重复条目"
+                               "请在 Zotero 里手动拖进目标分类。"
                                .format(save_target))
 
-        # 3) 逐篇回查 citekey（BBT 异步，首篇多等一会）
-        resolved = 0
-        for seg in segments:
+        # 新条目等待 BBT 异步生成 citekey，notes-only 模式回查全批。
+        resolved = len(segments) - len(pending)
+        for seg in pending:
             ck = c.resolve_citekey(doi=seg.metadata.doi, title=seg.metadata.title)
             results[seg.paper_id].citekey = ck
             if ck:

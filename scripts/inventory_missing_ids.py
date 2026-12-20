@@ -347,6 +347,8 @@ def main() -> int:
     if args.limit < 0:
         ap.error("--limit 不能为负（0=不限）")   # 负数此前被静默当 0=全量跑，联网按日计费的脚本不能容这种笔误
     if args.limit > 0:
+        carried.extend(prev_recs[e["citekey"]] for e in targets[args.limit:]
+                       if e.get("citekey") in ask_by_key)
         targets = targets[:args.limit]
     print("无 DOI/arXiv/PMID 的 keeper：{} 篇{}".format(len(targets), "（--limit 生效）" if args.limit else ""))
     if args.dry_run:

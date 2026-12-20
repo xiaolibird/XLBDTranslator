@@ -133,12 +133,20 @@ def plan_layers(notes_dir: Path, e: Dict[str, Any], citekey: str, old_key: str, 
     bundle = None
     if e.get("series") == "manual":
         mdir = notes_dir / "manual" / (e.get("month") or "")
+        title, arxiv = _norm(e.get("title")), _norm(e.get("arxiv_id"))
+        by_title, by_arxiv = [], []
         for bf in sorted(mdir.glob("*.paper.json")):
             m = ((json.loads(bf.read_text(encoding="utf-8")).get("segment") or {}).get("metadata")) or {}
-            if _norm(m.get("arxiv_id")) == _norm(e.get("arxiv_id")) or _norm(m.get("title")) == _norm(e.get("title")):
-                bundle = bf
-                break
-        _add("bundle: {}".format(bundle.name) if bundle else "bundle: 未匹配", bundle is None)
+            if title and _norm(m.get("title")) == title:
+                by_title.append(bf)
+            elif arxiv and _norm(m.get("arxiv_id")) == arxiv:
+                by_arxiv.append(bf)
+        matches = by_title or by_arxiv
+        if len(matches) == 1:
+            bundle = matches[0]
+            _add("bundle: {}".format(bundle.name))
+        else:
+            _add("bundle: 匹配到 {} 份，需唯一匹配".format(len(matches)), True)
     abs_data = json.loads(abs_path.read_text(encoding="utf-8")) if abs_path.exists() else None
     has_abs = bool(abs_data and old_key in (abs_data.get("abstracts") or {}))
     _add("abstracts.json: 改键 {} → {}".format(old_key, new_key) if has_abs
