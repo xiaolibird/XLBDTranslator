@@ -63,10 +63,14 @@ def test_attention_block_surfaces_duplicate_at_the_end(capsys):
     assert out.strip().splitlines()[-1].lstrip().startswith("→")
 
 
-def test_attention_block_flags_thin_metadata():
+def test_attention_block_flags_thin_metadata(capsys):
     """pdf-only / 零作者 → citekey 退化成 anon*，bibliography 缺卷期页。库里已积了 95 个 anon*。"""
     outs = [_row(title="No Authors", meta_source="pdf-only", authors_n=0)]
     M._print_attention(outs, [])
+    out = capsys.readouterr().out
+    assert "需要注意（1 项）" in out
+    assert "元数据不全" in out and "No Authors" in out
+    assert "来源 pdf-only、作者 0 位" in out
 
 
 @pytest.mark.parametrize("row,expect", [

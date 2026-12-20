@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""全测试目录共享的夹具。
-
-目前只有一件事：把「人工去重裁决」的仓库来源关在 tmp 外面。
-"""
+"""测试目录共享的隔离与限速夹具。"""
 import pytest
 
 
@@ -76,3 +73,24 @@ def _fast_crossref(monkeypatch):
     from src.scholar import crossref as _cr
     monkeypatch.setattr(_cr, "_CR_MIN_INTERVAL", 0.0)
     monkeypatch.setattr(_cr, "_CR_BACKOFF", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _fast_fulltext_polite(monkeypatch):
+    """全文请求默认免等待，显式传入的 sleep 仍能记录完整退避序列。"""
+    from src.scholar import fulltext
+    # first_delay 在定义时已绑定，脚本也会直接导入 polite_get。
+    monkeypatch.setitem(fulltext.polite_get.__kwdefaults__, "sleep", lambda delay: None)
+
+
+@pytest.fixture
+def bilingual_settings(tmp_path):
+    from src.core.schema import (APISettings, FileSettings, LoggingSettings,
+                                 ProcessingSettings, Settings)
+
+    return Settings.model_construct(
+        api=APISettings(),
+        files=FileSettings.model_construct(output_base_dir=tmp_path),
+        processing=ProcessingSettings.model_construct(retain_original=True),
+        logging=LoggingSettings(),
+    )

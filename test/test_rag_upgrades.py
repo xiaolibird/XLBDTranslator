@@ -614,12 +614,15 @@ def test_build_topics_audit_reports_residual_refs(tmp_path, monkeypatch, capsys)
     cfg.write_text("topics:\n  - slug: bad\n    title: Bad\n    question: q\n    queries: [q]\n",
                    encoding="utf-8")
 
-    fake_settings = SimpleNamespace(
-        processing=SimpleNamespace(notes_dir=notes_dir, research_interests="MNAR"),
-        llm=SimpleNamespace(embedding_model="stub", model="stub", fallback_models=[]),
-    )
-    monkeypatch.setattr(bt, "ScholarSettings",
-                        SimpleNamespace(from_env_file=lambda *_a, **_kw: fake_settings))
+    class FakeScholarSettings:
+        processing = SimpleNamespace(notes_dir=notes_dir, research_interests="MNAR")
+        llm = SimpleNamespace(embedding_model="stub", model="stub", fallback_models=[])
+
+        @classmethod
+        def from_env_file(cls, path):
+            return cls()
+
+    monkeypatch.setattr(bt, "ScholarSettings", FakeScholarSettings)
     monkeypatch.setattr(bt, "repo_path", lambda p: Path(p))
     monkeypatch.setattr(sys, "argv", [
         "build_topics.py", "--topics-config", str(cfg), "--audit",

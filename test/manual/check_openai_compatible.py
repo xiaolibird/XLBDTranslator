@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 # 添加项目根目录到 Python 路径
-project_root = Path(__file__).parent.parent
+project_root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(project_root))
 
 from src.core.schema import ContentSegment, Settings
@@ -223,7 +223,6 @@ Hardware optimization becomes crucial when deploying these models in resource-co
         end_time = time.perf_counter()
         duration = end_time - start_time
 
-        # 3. 输出审计结果
         print("\n" + "=" * 70)
         print("📊 翻译性能报告")
         print("-" * 70)

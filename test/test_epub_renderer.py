@@ -325,27 +325,10 @@ def test_epub_toc_translation():
         assert output_path.exists(), "输出文件不存在"
         print(f"✅ 输出文件已创建: {output_path}")
         
-        # 读取并检查 TOC
-        import ebooklib
         from ebooklib import epub
-        
-        try:
-            book = epub.read_epub(str(output_path))
-            
-            # 检查 TOC 是否被翻译
-            if book.toc:
-                print("\n📑 TOC 目录项:")
-                for item in book.toc:
-                    if hasattr(item, 'title'):
-                        print(f"   - {item.title}")
-                        # 验证是否包含中文
-                        if any('\u4e00' <= c <= '\u9fff' for c in item.title):
-                            print(f"     ✓ 已翻译为中文")
-        except Exception as e:
-            # TOC 读取可能失败，但这不是关键测试
-            print(f"   ℹ️ TOC 读取跳过: {e}")
-        
-        print("\n✅ 测试 3 通过!")
+
+        book = epub.read_epub(str(output_path))
+        assert [item.title for item in book.toc] == ["引言", "技术细节"]
 
 
 if __name__ == "__main__":
