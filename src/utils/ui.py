@@ -163,31 +163,25 @@ def get_user_strategy(settings: Settings):
             
             m_input = input("      Margins: ").strip()
             
-            if "," in m_input:
+            margins = (0.08, 0.05, 0.0, 0.0)
+            if m_input in ("0", "0,0,0,0"):
+                margins = (0.0, 0.0, 0.0, 0.0)
+                print("      🔵 Cropping: DISABLED")
+            elif not m_input:
+                print("      🔵 Cropping: AUTO DEFAULTS")
+            else:
                 try:
-                    parts = [p.strip() for p in m_input.split(",")]
-                    if len(parts) == 4:
-                        t, b, l, r = map(float, parts)
-                        if all(0 <= val < 1.0 for val in [t, b, l, r]):
-                            settings.document.margin_top = t
-                            settings.document.margin_bottom = b
-                            settings.document.margin_left = l
-                            settings.document.margin_right = r
-                            print(f"      🔵 Manual Crop: T={t*100:.1f}%, B={b*100:.1f}%, L={l*100:.1f}%, R={r*100:.1f}%")
-                        else:
-                            print("      ⚠️ Values out of range (0-1). Using Defaults.")
+                    t, b, l, r = map(float, m_input.split(","))
+                    if all(0 <= val < 1.0 for val in (t, b, l, r)):
+                        margins = (t, b, l, r)
+                        print(f"      🔵 Manual Crop: T={t*100:.1f}%, B={b*100:.1f}%, L={l*100:.1f}%, R={r*100:.1f}%")
                     else:
-                        print("      ⚠️ Invalid format (expected 4 values). Using Defaults.")
+                        print("      ⚠️ Values out of range (0-1). Using Defaults.")
                 except ValueError:
                     print("      ⚠️ Invalid format. Using Defaults.")
-            elif m_input in ("0", "0,0,0,0"):
-                settings.document.margin_top = 0.0
-                settings.document.margin_bottom = 0.0
-                settings.document.margin_left = 0.0
-                settings.document.margin_right = 0.0
-                print("      🔵 Cropping: DISABLED")
-            else:
-                print("      🔵 Cropping: AUTO DEFAULTS")
+
+            (settings.document.margin_top, settings.document.margin_bottom,
+             settings.document.margin_left, settings.document.margin_right) = margins
 
     # ==========================================
     # 5. 保留原文配置

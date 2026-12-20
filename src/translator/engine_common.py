@@ -13,15 +13,17 @@ from ..utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-def _reraise_if_provider_fatal(exc: Exception) -> None:
+def _reraise_if_provider_fatal(exc: Exception, *, include_soft: bool = True) -> None:
     """provider 级错误不能吞成 [Failed:] 字符串，必须上抛让回退链（FallbackTranslator）感知：
     - hard（欠费/认证失败/模型下线）：一次即切 provider；
-    - soft（429/quota 配额限流）：交给回退链计数——未达阈值原样上抛由上层处理，
-      连续达阈值切 provider 重放，与文本路径的传导语义完全对齐。
+    - soft（429/quota 配额限流与 5xx）：交给回退链计数——未达阈值原样上抛由上层处理，
+      连续达阈值切 provider 重放。
     若在这里吞掉 soft，不仅回退链收不到计数，"正常返回"还会把 _soft_failures
-    清零，配额耗尽时视觉段会整本逐段写死为 [Failed:] 而兜底 provider 永不触发。"""
+    清零，配额耗尽时视觉段会整本逐段写死为 [Failed:] 而兜底 provider 永不触发。
+    `include_soft=False` 供视觉重试循环在非末次尝试时仅立即上抛 hard 错误。"""
     from .fallback import classify_fatal
-    if classify_fatal(exc) in ('hard', 'soft'):
+    kinds = ('hard', 'soft') if include_soft else ('hard',)
+    if classify_fatal(exc) in kinds:
         raise exc
 
 
@@ -88,21 +90,25 @@ def _normalize_translation_list(parsed: Any) -> List[Dict[str, Any]]:
     {"translations":[...]}/{"data":[...]} 或退化成 {id: 译文} 映射；直接遍历 dict 会拿到键、
     导致整批被误判缺失。这里统一解包，避免结构化输出反而打断解析。
     """
-    if isinstance(parsed, list):
-        return parsed
     if isinstance(parsed, dict):
         for key in ("translations", "data", "results", "papers", "items"):
-            val = parsed.get(key)
-            if isinstance(val, list):
-                return val
-        # 退化的 {id: 译文} 映射（值为字符串）
-        if parsed and all(isinstance(v, str) for v in parsed.values()):
-            out = []
-            for k, v in parsed.items():
-                out.append({"id": k, "translation": v})
-            return out
-    return []
+            if isinstance(parsed.get(key), list):
+                parsed = parsed[key]
+                break
+        else:
+            parsed = [{"id": k, "translation": v} for k, v in parsed.items() if str(k).isdigit()]
+    if not isinstance(parsed, list):
+        return []
 
+    rows = []
+    for item in parsed:
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        value = item.get("translation")
+        if not isinstance(value, str) or not value.strip():
+            item = {**item, "translation": "[Failed: Invalid translation]"}
+        rows.append(item)
+    return rows
 
 
 def _iter_glossary_windows(pair_texts: List[str], window_size: int = GLOSSARY_WINDOW_SIZE):

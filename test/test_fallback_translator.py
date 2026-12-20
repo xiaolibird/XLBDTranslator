@@ -116,7 +116,8 @@ def test_classify_fatal_model_offline_404():
 
 def test_classify_fatal_no_false_positives():
     # 数字串出现在 request id 等位置时不应整词命中
-    assert classify_fatal(APIError("HTTPError: 500 internal error req-a402fb99")) is None
+    assert classify_fatal(APIError("internal error req-a402fb99")) is None
+    assert classify_fatal(APIError("HTTPError: 500 internal error req-a402fb99")) == 'soft'
     # context（含模型输出回显）不参与分类：书籍正文里的 'billing'/'401' 不误杀 provider
     err = APIError("Model blocked content for translation",
                    context={"response": "...the billing department said 401 ways..."})

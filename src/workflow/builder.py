@@ -555,7 +555,7 @@ class SettingsBuilder:
     
     def enable_cache(self, enabled: bool = True) -> 'SettingsBuilder':
         """启用或禁用缓存"""
-        self._modifications['enable_gemini_caching'] = enabled
+        self._modifications['enable_cache'] = enabled
         return self
     
     def enable_async(self, enabled: bool = True) -> 'SettingsBuilder':
@@ -743,6 +743,8 @@ class SettingsBuilder:
         # 验证必需的文件路径
         if self._settings.files.document_path:
             doc_path = self._settings.files.document_path
+            if doc_path.suffix.lower() == '.epub':
+                self._settings.processing.render_page_markers = False
             if not doc_path.exists():
                 logger.warning(f"⚠️ 源文档不存在: {doc_path}")
         
@@ -750,6 +752,10 @@ class SettingsBuilder:
         if self._settings.processing.batch_size <= 0:
             raise ValueError("批大小必须大于 0")
         
+        for field in ('checkpoint_interval', 'max_chunk_size', 'async_max_workers'):
+            if getattr(self._settings.processing, field) < 1:
+                raise ValueError(f"{field} 必须大于 0")
+
         # 验证异步阈值
         if self._settings.processing.async_threshold < 0:
             raise ValueError("异步阈值不能为负数")

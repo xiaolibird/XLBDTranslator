@@ -12,6 +12,7 @@ import threading
 import time
 import re
 import mimetypes
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor
 from urllib import request, error
@@ -129,15 +130,20 @@ class GeminiTranslator(BaseTranslator):
     def __init__(
         self, 
         settings: Settings, 
-        cache_manager: Optional[CachePersistenceManager] = None
+        cache_manager: Optional[CachePersistenceManager] = None,
+        *,
+        project_id: Optional[str] = None,
+        project_dir: Optional[Path] = None,
     ):
         """
         Args:
             settings: 全局设置对象（包含document_path用于计算hash）
             cache_manager: 缓存持久化管理器（可选），如果提供则使用，否则自动创建
+            project_id: 已计算的文档标识
+            project_dir: 项目目录，缺省以目录名作为文档标识
         """
         # 调用父类构造函数
-        super().__init__(settings)
+        super().__init__(settings, project_id=project_id, project_dir=project_dir)
         
         self.generation_config = {}
         self.cache_refs: Dict[str, str] = {}
@@ -151,7 +157,9 @@ class GeminiTranslator(BaseTranslator):
         # 初始化缓存持久化管理器（优先使用传入的，否则根据doc_hash创建）
         self.cache_persistence = cache_manager
         if self.cache_persistence is None and settings.processing.enable_gemini_caching and self.doc_hash:
-            self.cache_persistence = CachePersistenceManager(settings)
+            self.cache_persistence = CachePersistenceManager(
+                settings, project_id=self.project_id, project_dir=self.project_dir
+            )
 
         # 配置 API
         self._configure_api()
@@ -281,12 +289,18 @@ class GeminiTranslator(BaseTranslator):
         return self._async_translator
 
     def cleanup(self):
-        """清理异步线程池（直连模式下由 workflow._cleanup_resources 调用）。"""
+        """清理异步线程池和同步客户端（直连模式下由 workflow._cleanup_resources 调用）。"""
         if self._async_translator is not None:
             try:
                 self._async_translator.cleanup()
             except Exception:
                 pass
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception as exc:
+                logger.warning(f"关闭 Gemini 客户端失败: {exc}")
+            self._client = None
     
 
     def _configure_api(self):
@@ -805,8 +819,9 @@ class GeminiTranslator(BaseTranslator):
                     is_vision_translation=True,
                 )
 
-                if isinstance(parsed_json, dict) and "translation" in parsed_json:
-                    return parsed_json["translation"]
+                translation = parsed_json.get("translation") if isinstance(parsed_json, dict) else None
+                if isinstance(translation, str) and translation.strip():
+                    return translation
 
                 logger.error(
                     "❌ Vision API did not return valid JSON with a 'translation' key even after correction. "
@@ -815,9 +830,9 @@ class GeminiTranslator(BaseTranslator):
                 return "[Failed: Invalid JSON Response]"
 
             except Exception as e:
-                # hard/soft 的 provider 级错误立即上抛给回退链（hard 必然复现、
-                # soft 需要回退链计数切换），只有瞬态异常才值得原地重试
-                _reraise_if_provider_fatal(e)
+                # hard 错误立即上抛切 provider；soft（5xx/429）与瞬态异常先原地退避重试，
+                # 重试耗尽后再按 provider 级错误上抛给回退链计数。
+                _reraise_if_provider_fatal(e, include_soft=False)
                 last_error = e
                 if attempt < _VISION_TRANSIENT_RETRIES:
                     wait_time = min(8, 2 ** (attempt + 1))  # 2s → 4s，指数等待
@@ -826,6 +841,8 @@ class GeminiTranslator(BaseTranslator):
                         f"{wait_time}s 后重试 {img_path}: {e}"
                     )
                     time.sleep(wait_time)
+                else:
+                    _reraise_if_provider_fatal(e)
 
         logger.error(f"❌ Vision API调用失败 for {img_path}: {last_error}")
         return f"[Failed: {str(last_error)}]"

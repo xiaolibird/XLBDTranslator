@@ -10,6 +10,7 @@
 import asyncio
 import re
 import threading
+from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
 
 from ..core.schema import Settings, SegmentList, TranslationMap
@@ -39,11 +40,11 @@ _HARD_PATTERNS = (
 # 软性致命：配额/限流，可能是瞬时的，连续达到阈值才切换
 _SOFT_PATTERNS = (
     'resource_exhausted', 'resource exhausted', 'quota',
-    'rate limit', 'rate_limit', 'too many requests', 'usage limit',
+    'rate limit', 'rate_limit', 'too many requests', 'usage limit', 'session limit',
 )
 # 数字状态码必须整词匹配：避免命中 request id / 错误正文里恰好出现的数字串
-_HARD_CODE_RE = re.compile(r'\b(401|402|403|404)\b')
-_SOFT_CODE_RE = re.compile(r'\b429\b')
+_HTTP_CODE_RE = re.compile(r'(?:^|\bhttp(?:error)?|\bapi error)\s*:?\s*(\d{3})\b')
+_STATUS_CODE_RE = re.compile(r'\b(401|402|403|404|429)\b')
 SOFT_SWITCH_THRESHOLD = 3
 
 class FallbackExhaustedError(APIError):
@@ -67,6 +68,17 @@ SUPPORTED_PROVIDERS = {
 } | _AGENT_PROVIDERS
 
 
+def _classify_status(code: Any) -> Optional[str]:
+    if isinstance(code, str) and re.fullmatch(r'[0-9]{3}', code):
+        code = int(code)
+    if isinstance(code, int):
+        if code in (401, 402, 403, 404):
+            return 'hard'
+        if code == 429 or 500 <= code < 600:
+            return 'soft'
+    return None
+
+
 def classify_fatal(exc: Exception) -> Optional[str]:
     """判断异常是否为「该 provider 已不可用」级别的错误。
 
@@ -79,13 +91,10 @@ def classify_fatal(exc: Exception) -> Optional[str]:
         return 'hard'
     if isinstance(exc, APIAuthenticationError):
         return 'hard'
-    # google.genai / google.api_core 的错误对象带数字 code
-    code = getattr(exc, 'code', None)
-    if isinstance(code, int):
-        if code in (401, 402, 403, 404):
-            return 'hard'
-        if code == 429:
-            return 'soft'
+    # CLI 和 SDK 的结构化状态码优先于错误正文。
+    for attr in ('status_code', 'code'):
+        if kind := _classify_status(getattr(exc, attr, None)):
+            return kind
     # 只对 API 层错误做文本分类：JSONParseError 等是模型输出问题，
     # 不代表 provider 不可用
     if not isinstance(exc, APIError):
@@ -93,9 +102,12 @@ def classify_fatal(exc: Exception) -> Optional[str]:
     # 用 .message 而非 str(exc)：__str__ 会拼接 context（含 repr(response)
     # 等模型输出回显），书籍正文里出现 'billing'/'401' 等词会误杀健康 provider
     text = (getattr(exc, 'message', None) or str(exc)).lower()
-    if _HARD_CODE_RE.search(text) or any(p in text for p in _HARD_PATTERNS):
+    match = _HTTP_CODE_RE.search(text) or _STATUS_CODE_RE.search(text)
+    if match and (kind := _classify_status(match.group(1))):
+        return kind
+    if any(p in text for p in _HARD_PATTERNS):
         return 'hard'
-    if _SOFT_CODE_RE.search(text) or any(p in text for p in _SOFT_PATTERNS):
+    if any(p in text for p in _SOFT_PATTERNS):
         return 'soft'
     return None
 
@@ -150,8 +162,13 @@ class FallbackTranslator(BaseTranslator):
     遇到致命错误时永久前进到下一个 provider 并重放当前调用。
     """
 
-    def __init__(self, settings: Settings, providers: List[str]):
-        super().__init__(settings)
+    def __init__(self, settings: Settings, providers: List[str], *,
+                 project_id: Optional[str] = None, project_dir: Optional[Path] = None):
+        super().__init__(settings, project_id=project_id, project_dir=project_dir)
+        # 仅链内供应商共享文档标识，调用方可继续用原配置打开其他文档。
+        self._provider_settings = settings.model_copy()
+        self._provider_settings._project_id = self.project_id
+        self._provider_settings._project_dir = self.project_dir
 
         chain = []
         seen_backends = set()
@@ -201,7 +218,7 @@ class FallbackTranslator(BaseTranslator):
                     return idx, self._instances[idx]
                 provider = self.providers[idx]
                 try:
-                    instance = _create_translator(provider, self.settings)
+                    instance = _create_translator(provider, self._provider_settings)
                     # 阶段状态重放：中途 fallback 切换出来的新 provider 必须
                     # 继承正式翻译阶段（否则退回无 mode/无 glossary 状态）
                     if self._formal_snapshot is not None:
@@ -350,6 +367,13 @@ class FallbackTranslator(BaseTranslator):
                 instance.cleanup()
             except Exception:
                 pass
+            # Gemini 的同步 SDK 客户端独立于异步线程池。
+            client = getattr(instance, '_client', None)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception as exc:
+                    logger.warning(f"关闭翻译客户端失败: {exc}")
             inner_async = getattr(instance, '_async_translator', None)
             if inner_async is not None:
                 try:

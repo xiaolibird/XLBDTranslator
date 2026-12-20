@@ -12,6 +12,7 @@ import threading
 import time
 import re
 import mimetypes
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor
 from urllib import request, error
@@ -62,8 +63,15 @@ class OpenAICompatibleTranslator(BaseTranslator):
       - API__OPENAI_MODEL
     """
 
-    def __init__(self, settings: Settings, provider: str = 'openai-compatible'):
-        super().__init__(settings)
+    def __init__(
+        self,
+        settings: Settings,
+        provider: str = 'openai-compatible',
+        *,
+        project_id: Optional[str] = None,
+        project_dir: Optional[Path] = None,
+    ):
+        super().__init__(settings, project_id=project_id, project_dir=project_dir)
         self._async_translator: Optional[AsyncOpenAICompatibleTranslator] = None
 
         # provider='ollama' 读独立的 ollama_* 配置组：deepseek 与本地 ollama
@@ -507,12 +515,14 @@ class OpenAICompatibleTranslator(BaseTranslator):
                     raw_text=raw_text,
                     is_dict_like=True,
                 )
-                if isinstance(parsed, dict) and 'translation' in parsed:
-                    return str(parsed['translation'])
+                translation = parsed.get('translation') if isinstance(parsed, dict) else None
+                if isinstance(translation, str) and translation.strip():
+                    return translation
                 return "[Failed: Invalid JSON Response]"
             except Exception as e:
-                # hard/soft 的 provider 级错误立即上抛给回退链，瞬态异常才原地重试
-                _reraise_if_provider_fatal(e)
+                # hard 错误立即上抛切 provider；soft（5xx/429）与瞬态异常先原地退避重试，
+                # 重试耗尽后再按 provider 级错误上抛给回退链计数。
+                _reraise_if_provider_fatal(e, include_soft=False)
                 last_error = e
                 if attempt < _VISION_TRANSIENT_RETRIES:
                     wait_time = min(8, 2 ** (attempt + 1))  # 2s → 4s，指数等待
@@ -522,6 +532,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
                         f"{wait_time}s 后重试 {img_path}: {e}"
                     )
                     time.sleep(wait_time)
+                else:
+                    _reraise_if_provider_fatal(e)
 
         logger.error(f"❌ OpenAI-compatible Vision API 调用失败 for {img_path}: {last_error}")
         return f"[Failed: {str(last_error)}]"

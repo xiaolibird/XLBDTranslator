@@ -5,7 +5,7 @@
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Dict, Any, Literal
-from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import json
 
@@ -139,6 +139,8 @@ class ContentSegment(BaseModel):
 
 class APISettings(BaseModel):
     """API 配置"""
+    model_config = ConfigDict(populate_by_name=True)
+
     translator_provider: str = Field("gemini", validation_alias="TRANSLATOR_PROVIDER", description="翻译器提供商 (gemini, openai-compatible, ollama)")
     gemini_api_key: Optional[str] = Field(None, validation_alias="GEMINI_API_KEY", description="Gemini API密钥")
     gemini_model: str = Field("gemini-2.5-flash", validation_alias="GEMINI_MODEL", description="Gemini模型名称")
@@ -157,6 +159,8 @@ class APISettings(BaseModel):
 
 class FileSettings(BaseModel):
     """文件与路径配置"""
+    model_config = ConfigDict(populate_by_name=True)
+
     document_path: Optional[Path] = Field(None, validation_alias="DOCUMENT_PATH", description="待翻译的文档路径")
     output_base_dir: Path = Field("output", validation_alias=AliasChoices("OUTPUT_DIR", "OUTPUT_BASE_DIR"), description="缓存和中间文件的主输出目录")
     final_output_dir: Optional[Path] = Field(None, validation_alias="FINAL_OUTPUT_DIR", description="最终翻译文件的输出目录 (默认与源文件同目录)")
@@ -176,6 +180,8 @@ class FileSettings(BaseModel):
 
 class ProcessingSettings(BaseModel):
     """翻译处理与性能配置"""
+    model_config = ConfigDict(populate_by_name=True)
+
     # 核心
     translation_mode: str = Field("1", validation_alias="TRANSLATION_MODE", description="默认翻译模式ID")
     batch_size: int = Field(5, validation_alias="BATCH_SIZE", description="批量翻译大小")
@@ -205,12 +211,12 @@ class ProcessingSettings(BaseModel):
     vision_rate_limit_delay: float = Field(2.0, validation_alias="VISION_RATE_LIMIT_DELAY", description="Vision模式请求间隔 (秒)")
 
     # 分块
-    max_chunk_size: int = Field(2000, validation_alias="MAX_CHUNK_SIZE", description="最大分块大小")
+    max_chunk_size: int = Field(2000, ge=1, validation_alias="MAX_CHUNK_SIZE", description="最大分块大小")
 
     # 异步/并发与缓存相关（Builder 会设置这些）
     enable_async: bool = Field(False, description="是否启用异步处理")
     async_threshold: int = Field(10, description="触发异步的最小段落数阈值")
-    async_max_workers: int = Field(10, description="异步最大并发工作数")
+    async_max_workers: int = Field(10, ge=1, description="异步最大并发工作数")
     enable_gemini_caching: bool = Field(True, description="是否启用 Gemini 缓存")
     cache_ttl_hours: int = Field(1, description="缓存有效期（小时）")
 
@@ -219,7 +225,7 @@ class ProcessingSettings(BaseModel):
 
     # 断点续传
     enable_checkpoint: bool = Field(True, description="是否启用断点续传")
-    checkpoint_interval: int = Field(1, description="断点保存间隔（段数）")
+    checkpoint_interval: int = Field(1, ge=1, description="断点保存间隔（段数）")
 
     # 功能开关
     enable_cache: bool = Field(True, validation_alias="ENABLE_CACHE", description="是否启用缓存")
@@ -269,6 +275,10 @@ class Settings(BaseSettings):
     processing: ProcessingSettings
     logging: LoggingSettings
 
+    # 回退链内共享的项目上下文，不从环境变量加载。
+    _project_id: Optional[str] = None
+    _project_dir: Optional[Path] = None
+
     # 文档配置 (同样从.env加载默认值, 并可由UI动态覆盖)
     document: DocumentConfig = Field(default_factory=DocumentConfig)
 
@@ -307,31 +317,28 @@ class Settings(BaseSettings):
         }
 
     @classmethod
-    def _known_env_keys(cls) -> set:
-        """枚举全部合法的 env 键（SECTION__FIELD 大写 + 各字段 validation_alias）。"""
-        keys = set()
+    def _env_field_names(cls):
+        """逐个展开配置字段名及其可用的环境变量别名。"""
         for prefix, model in cls._env_sections().items():
             for name, field in model.model_fields.items():
-                keys.add(f"{prefix}__{name}".upper())
-                alias = getattr(field, 'validation_alias', None)
-                if isinstance(alias, str):
-                    keys.add(f"{prefix}__{alias}".upper())
-        return keys
+                yield prefix, name.upper()
+                alias = field.validation_alias
+                choices = alias.choices if isinstance(alias, AliasChoices) else (alias,)
+                for choice in choices:
+                    if isinstance(choice, str) and choice.upper() != name.upper():
+                        yield prefix, choice.upper()
+
+    @classmethod
+    def _known_env_keys(cls) -> set:
+        """枚举全部合法的 SECTION__FIELD 环境变量名。"""
+        return {f"{prefix}__{name}" for prefix, name in cls._env_field_names()}
 
     @classmethod
     def _bare_field_hints(cls) -> dict:
-        """裸字段名（无 SECTION__ 前缀，大写）→ 正确 SECTION__FIELD 写法的提示
-        映射，从各 Settings 子模型的字段名/validation_alias 动态生成。用于致命
-        ConfigError 消息里给出「XXX → SECTION__XXX」这类具体修正建议，而不是
-        只说"缺少合法前缀"却不指明该缺的前缀是什么。"""
-        hints: dict = {}
-        for prefix, model in cls._env_sections().items():
-            for name, field in model.model_fields.items():
-                correct = f"{prefix}__{name}".upper()
-                hints.setdefault(name.upper(), correct)
-                alias = getattr(field, 'validation_alias', None)
-                if isinstance(alias, str):
-                    hints.setdefault(alias.upper(), correct)
+        """为缺少节名前缀的字段名或别名提供完整写法。"""
+        hints = {}
+        for prefix, name in cls._env_field_names():
+            hints.setdefault(name, f"{prefix}__{name}")
         return hints
 
     @classmethod

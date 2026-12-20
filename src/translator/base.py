@@ -3,6 +3,7 @@
 定义通用接口以支持多供应商扩展
 """
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import List, Dict, Optional, Any, TYPE_CHECKING
 
 from ..core.schema import Settings, ContentSegment, SegmentList, TranslationMap
@@ -44,12 +45,15 @@ class BaseTranslator(ABC):
     - 配置错误 → 抛出 ConfigError
     """
     
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, project_id: Optional[str] = None,
+                 project_dir: Optional[Path] = None):
         """
         初始化翻译器
         
         Args:
             settings: 全局设置对象，包含API配置、处理配置等
+            project_id: 已计算的文档标识
+            project_dir: 项目目录，缺省以目录名作为文档标识
             
         Raises:
             APIAuthenticationError: API密钥无效或缺失
@@ -64,7 +68,10 @@ class BaseTranslator(ABC):
             raise TypeError(f"settings must be Settings instance, got {type(settings)}")
         
         self.settings = settings
-        self.doc_hash: Optional[str] = None
+        self.project_dir = Path(project_dir) if project_dir is not None else settings._project_dir
+        self.doc_hash = project_id or settings._project_id
+        if not self.doc_hash and self.project_dir is not None:
+            self.doc_hash = self.project_dir.name
 
         # 翻译阶段状态：预翻译（术语表提取）阶段为 False；workflow 在术语表
         # 就绪后调用 begin_formal_translation() 切入正式阶段，此后 prompt 拼装
@@ -72,15 +79,16 @@ class BaseTranslator(ABC):
         self._formal_phase: bool = False
         self._formal_glossary: Dict[str, str] = {}
         
-        # 从 settings 自动计算 doc_hash（用于缓存/断点等特性）
-        try:
-            if getattr(settings.files, 'document_path', None):
-                from ..utils.file import get_file_hash
-                self.doc_hash = get_file_hash(settings.files.document_path)
-        except Exception:
-            # 计算失败不应阻断翻译器初始化；相关功能自然降级。
-            self.doc_hash = None
-    
+        if not self.doc_hash:
+            try:
+                if settings.files.document_path:
+                    from ..utils.file import get_file_hash
+                    self.doc_hash = get_file_hash(settings.files.document_path)
+            except Exception:
+                # 标识不可用时，依赖文档缓存的功能自动降级。
+                self.doc_hash = None
+        self.project_id = self.doc_hash
+
     @abstractmethod
     def translate_batch(
         self,
@@ -209,7 +217,8 @@ class BaseTranslator(ABC):
         return self
     
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """上下文管理器退出（可选实现）"""
+        """释放翻译器资源，保留调用方异常。"""
+        self.cleanup()
         return False
 
 

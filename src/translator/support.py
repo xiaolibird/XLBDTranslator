@@ -8,10 +8,10 @@ import time
 import hashlib
 import threading
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Set, Tuple, TYPE_CHECKING
-from datetime import datetime, timedelta
+from typing import Dict, Any, Optional, List, Set, TYPE_CHECKING
+from datetime import datetime
 
-from ..core.schema import ContentSegment, SegmentList, contains_failed_marker
+from ..core.schema import SegmentList
 from ..utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -24,23 +24,25 @@ logger = get_logger(__name__)
 # 1. 断点续传管理
 # ========================================================================
 
+def _project_location(settings: 'Settings', project_id: Optional[str], project_dir: Optional[Path]):
+    if project_dir is not None:
+        directory = Path(project_dir)
+        return project_id or directory.name, directory
+    if project_id is None:
+        from ..utils.file import get_file_hash
+        path = settings.files.document_path
+        project_id = get_file_hash(path) if path else "unknown"
+    base = Path(settings.files.output_base_dir)
+    return project_id, base if base.name == project_id else base / project_id
+
+
 class CheckpointManager:
     """翻译进度检查点管理器"""
     
-    def __init__(self, settings: 'Settings'):
-        """
-        Args:
-            settings: 全局设置对象（从document_path自动计算doc_hash）
-        """
+    def __init__(self, settings: 'Settings', project_id: Optional[str] = None,
+                 project_dir: Optional[Path] = None):
         self.settings = settings
-        
-        # 从settings自动计算doc_hash
-        from ..utils.file import get_file_hash
-        doc_hash = get_file_hash(settings.files.document_path) if settings.files.document_path else "unknown"
-        
-        # 从 settings 中获取项目目录
-        base_dir = Path(settings.files.output_base_dir) if isinstance(settings.files.output_base_dir, str) else settings.files.output_base_dir
-        self.project_dir = base_dir / doc_hash
+        self.doc_hash, self.project_dir = _project_location(settings, project_id, project_dir)
         self.checkpoint_file = self.project_dir / "checkpoint.json"
         self.checkpoint_data: Dict = {}
         
@@ -52,35 +54,41 @@ class CheckpointManager:
         # 记录checkpoint文件路径，便于排查
         logger.info(f"📍 Checkpoint文件路径: {self.checkpoint_file.absolute()}")
         
+        self.pretranslated_ids: Set[int] = set()
+        self.reprocess_pretranslated = getattr(settings.processing, "reprocess_pretranslated", True)
         self._load_checkpoint()
     
     def _load_checkpoint(self):
         """加载现有的检查点文件"""
+        self._completed: Set[int] = set()
+        self.recover_from_structure = self.enabled
         if self.enabled and self.checkpoint_file.exists():
             try:
-                with open(self.checkpoint_file, 'r', encoding='utf-8') as f:
-                    self.checkpoint_data = json.load(f)
-                # 内部用 set（O(1) 成员判断；此前 list 上 in/append 是 O(n)，
-                # 全书标记完成合计 O(n²)），仅在落盘时转有序 list
-                self._completed = set(self.checkpoint_data.get('completed_segments', []))
+                data = json.loads(self.checkpoint_file.read_text(encoding="utf-8"))
+                completed = data["completed_segments"]
+                failed = data.get("failed_segments", [])
+                if not isinstance(completed, list) or not all(isinstance(i, int) for i in completed):
+                    raise ValueError("无效的已完成段落列表")
+                if not isinstance(failed, list) or not all(isinstance(r, dict) for r in failed):
+                    raise ValueError("无效的失败段落列表")
+                self.checkpoint_data = data
+                self._completed = set(completed)
+                self.recover_from_structure = False
                 logger.info(f"📂 加载检查点: 已完成 {len(self._completed)} 个段落")
-            except Exception as e:
+                return
+            except (OSError, ValueError, TypeError, KeyError) as e:
                 logger.warning(f"⚠️ 加载检查点失败: {e}")
-                self.checkpoint_data = {}
-        else:
-            logger.info("🆕 未发现检查点文件，将从头开始翻译")
-            self.checkpoint_data = {
-                'start_time': datetime.now().isoformat(),
-                'completed_segments': [],
-                'failed_segments': [],
-                'total_segments': 0,
-                'last_update': None,
-                'original_filename': None,
-                'translated_filename': None,
-                'title_translations': {}  # {原标题: 译标题}
-            }
-        self._completed = set(self.checkpoint_data.get('completed_segments', []))
-    
+        self.checkpoint_data = {
+            'start_time': datetime.now().isoformat(),
+            'completed_segments': [],
+            'failed_segments': [],
+            'total_segments': 0,
+            'last_update': None,
+            'original_filename': None,
+            'translated_filename': None,
+            'title_translations': {},
+        }
+
     def save_checkpoint(self):
         """保存当前检查点到文件"""
         if not self.enabled:
@@ -109,6 +117,12 @@ class CheckpointManager:
     def mark_segment_completed(self, segment_id: int):
         """标记一个段落为已完成"""
         self._completed.add(segment_id)
+        self.pretranslated_ids.discard(segment_id)
+        if self.checkpoint_data.get('failed_segments'):
+            self.checkpoint_data['failed_segments'] = [
+                rec for rec in self.checkpoint_data['failed_segments']
+                if rec.get('segment_id') != segment_id
+            ]
 
     def remove_from_completed(self, segment_id: int):
         """从已完成列表中移除一个段落（用于重新翻译）"""
@@ -117,6 +131,7 @@ class CheckpointManager:
     def mark_segment_failed(self, segment_id: int, error_msg: str = ""):
         """标记一个段落为失败（同段去重，保留最新错误——否则跨轮次重试会让
         checkpoint.json 的 failed_segments 无界增长）"""
+        self.remove_from_completed(segment_id)
         if 'failed_segments' not in self.checkpoint_data:
             self.checkpoint_data['failed_segments'] = []
         self.checkpoint_data['failed_segments'] = [
@@ -153,41 +168,30 @@ class CheckpointManager:
         if translated_filename:
             self.checkpoint_data['translated_filename'] = translated_filename
     
+    def reset_segment_progress(self) -> None:
+        """重解析后按新段号恢复进度，保留标题和文件名。"""
+        self._completed.clear()
+        self.checkpoint_data["failed_segments"] = []
+        self.recover_from_structure = self.enabled
+
     def get_pending_segments(self, all_segments: SegmentList) -> SegmentList:
-        """获取所有未完成的段落
-        
-        筛选条件（满足任一即为待翻译）：
-        1. segment_id 不在 completed_segments 中
-        2. translated_text 为空或包含失败标记
-        """
-        completed_ids = self.get_completed_segment_ids()
-        
-        # 使用集合去重，避免重复添加
+        """从结构恢复丢失的进度，按预翻译策略和译文有效性确定待译段。"""
+        drafts = getattr(self, "pretranslated_ids", set())
+        recover = getattr(self, "recover_from_structure", False)
+        reprocess = getattr(self, "reprocess_pretranslated", True)
         pending_ids = set()
         pending = []
-        
         for seg in all_segments:
-            # 已经添加过的跳过
-            if seg.segment_id in pending_ids:
-                continue
-            
-            # 条件1: 不在已完成列表中
-            not_completed = seg.segment_id not in completed_ids
-            
-            # 条件2: 翻译结果为空或包含失败/不完整标记（统一词表，见 core.schema.FAILED_MARKERS）
-            has_failed_content = (
-                not seg.translated_text or
-                contains_failed_marker(seg.translated_text)
-            )
-            
-            # 满足任一条件即为待翻译
-            if not_completed or has_failed_content:
+            sid = seg.segment_id
+            if not seg.is_translated or (sid in drafts and reprocess):
+                self.remove_from_completed(sid)
+            elif recover or sid in drafts or (not reprocess and self.enabled and sid not in self._completed):
+                self.mark_segment_completed(sid)
+            if sid not in self._completed and sid not in pending_ids:
                 pending.append(seg)
-                pending_ids.add(seg.segment_id)
-                # 如果是失败的segment但在completed列表中，需要移除
-                if has_failed_content and seg.segment_id in completed_ids:
-                    self.remove_from_completed(seg.segment_id)
-        
+                pending_ids.add(sid)
+        self.recover_from_structure = False
+
         if pending:
             logger.info(f"🔄 检测到 {len(pending)} 个待翻译段落 (共 {len(all_segments)} 个)")
         else:
@@ -201,26 +205,10 @@ class CheckpointManager:
 class CachePersistenceManager:
     """缓存持久化管理器 - 管理Gemini缓存与本地文件的映射关系"""
     
-    def __init__(self, settings: 'Settings'):
-        """
-        Args:
-            settings: 全局设置对象（从document_path自动计算doc_hash）
-        """
+    def __init__(self, settings: 'Settings', project_id: Optional[str] = None,
+                 project_dir: Optional[Path] = None):
         self.settings = settings
-        
-        # 从settings自动计算doc_hash
-        from ..utils.file import get_file_hash
-        doc_hash = get_file_hash(settings.files.document_path) if settings.files.document_path else "unknown"
-        
-        # 存储为实例属性，供后续方法使用
-        self.doc_hash = doc_hash
-        
-        # 从 settings 中获取项目目录
-        base_dir = Path(settings.files.output_base_dir) if isinstance(settings.files.output_base_dir, str) else settings.files.output_base_dir
-        # `output_base_dir` 在不同调用方中可能已经指向 {doc_hash} 目录。
-        # 为了避免产生 {doc_hash}/{doc_hash} 的重复嵌套，这里做一次智能归一化。
-        self.project_dir = base_dir if base_dir.name == doc_hash else (base_dir / doc_hash)
-        # 遵循 test_standards.md：将缓存元数据持久化到 `.cache/cache_metadata.json`
+        self.doc_hash, self.project_dir = _project_location(settings, project_id, project_dir)
         self.cache_metadata_file = self.project_dir / ".cache" / "cache_metadata.json"
         self.cache_metadata: Dict[str, Dict[str, Any]] = {
             "system_instruction": {},
@@ -232,8 +220,7 @@ class CachePersistenceManager:
         # ========== 线程安全机制 ==========
         # 用于保护缓存创建操作的锁（防止异步模式下的竞态条件）
         self._cache_creation_lock = threading.Lock()
-        # 记录正在创建的缓存（key=content_hash, value=True）
-        self._pending_cache_creation: Dict[str, bool] = {}
+        self._pending_cache_creation: Set[tuple[str, str]] = set()
         # 用于等待缓存创建完成的条件变量
         self._cache_created_condition = threading.Condition(self._cache_creation_lock)
         
@@ -285,17 +272,18 @@ class CachePersistenceManager:
         self,
         cache_name: str,
         content_hash: str,
-        ttl_hours: float = 1.0
+        ttl_hours: float = 1.0,
+        model_name: Optional[str] = None
     ) -> bool:
         """注册System Instruction缓存"""
         try:
-            # 使用日期+doc_hash+内容hash生成缓存键
             date_str = datetime.now().strftime("%Y%m%d")
             doc_hash_short = self.doc_hash[:8] if self.doc_hash else "nodoc"
-            cache_key = f"sys_{date_str}_{doc_hash_short}_{content_hash[:8]}"
+            cache_key = f"sys_{date_str}_{doc_hash_short}_{content_hash[:8]}_{model_name}"
             
             self.cache_metadata["system_instruction"][cache_key] = {
                 "cache_name": cache_name,
+                "model_name": model_name,
                 "content_hash": content_hash,
                 "created_at": time.time(),
                 "expiry_time": time.time() + (ttl_hours * 3600),
@@ -309,8 +297,8 @@ class CachePersistenceManager:
             logger.error(f"❌ 注册System缓存失败: {e}")
             return False
     
-    def get_system_cache(self, content_hash: str) -> Optional[str]:
-        """获取System Instruction缓存名称（通过内容hash查找）
+    def get_system_cache(self, content_hash: str, model_name: Optional[str] = None) -> Optional[str]:
+        """按模型和指令内容查找 System Instruction 缓存。
         
         增强版：提前10分钟视为过期，主动删除过期记录
         """
@@ -327,7 +315,7 @@ class CachePersistenceManager:
         for cache_key, cache_info in list(self.cache_metadata["system_instruction"].items()):
             expiry_time = cache_info.get('expiry_time', 0)
             
-            if cache_info.get('content_hash') == content_hash:
+            if cache_info.get('content_hash') == content_hash and cache_info.get('model_name') == model_name:
                 # 检查是否已过期或即将过期（提前10分钟）
                 if current_time > (expiry_time - buffer_seconds):
                     logger.warning(f"⏰ 缓存 {cache_key} 已过期或即将过期，删除本地记录")
@@ -399,9 +387,10 @@ class CachePersistenceManager:
         """
         # 计算内容哈希
         content_hash = self.compute_content_hash(system_instruction)
+        key = (model_name, content_hash)
         
         # ========== 第一次检查（无锁快速路径）==========
-        existing_cache = self.get_system_cache(content_hash)
+        existing_cache = self.get_system_cache(content_hash, model_name)
         if existing_cache:
             logger.info(f"♻️  复用已有System Instruction缓存: {existing_cache[:50]}...")
             return existing_cache
@@ -409,17 +398,17 @@ class CachePersistenceManager:
         # ========== 加锁保护创建过程 ==========
         with self._cache_creation_lock:
             # ========== 第二次检查（防止重复创建）==========
-            existing_cache = self.get_system_cache(content_hash)
+            existing_cache = self.get_system_cache(content_hash, model_name)
             if existing_cache:
                 logger.debug(f"🔒 锁内检测到缓存已创建: {existing_cache[:30]}...")
                 return existing_cache
             
             # ========== 检查是否有其他线程正在创建 ==========
-            if content_hash in self._pending_cache_creation:
+            if key in self._pending_cache_creation:
                 logger.info(f"⏳ 检测到其他 worker 正在创建缓存，等待完成...")
                 # 等待缓存创建完成（最多等待 30 秒）
                 wait_start = time.time()
-                while content_hash in self._pending_cache_creation:
+                while key in self._pending_cache_creation:
                     timeout_remaining = 30.0 - (time.time() - wait_start)
                     if timeout_remaining <= 0:
                         logger.warning("⚠️  等待缓存创建超时（30秒），继续尝试创建")
@@ -428,17 +417,17 @@ class CachePersistenceManager:
                     self._cache_created_condition.wait(timeout=min(1.0, timeout_remaining))
                 
                 # 等待完成后再次检查缓存
-                existing_cache = self.get_system_cache(content_hash)
+                existing_cache = self.get_system_cache(content_hash, model_name)
                 if existing_cache:
                     logger.info(f"✅ 等待完成，缓存已就绪: {existing_cache[:30]}...")
                     return existing_cache
             
             # ========== 标记正在创建 ==========
-            self._pending_cache_creation[content_hash] = True
+            self._pending_cache_creation.add(key)
             logger.debug(f"🔨 开始创建缓存 (hash: {content_hash[:8]}...)")
         
         # ========== 创建缓存（释放锁，允许其他线程等待）==========
-        cache_name = None
+        client = None
         try:
             from google import genai
             from google.genai import types
@@ -470,10 +459,9 @@ class CachePersistenceManager:
                 self.register_system_cache(
                     cache_name=cache_name,
                     content_hash=content_hash,
-                    ttl_hours=self.settings.processing.cache_ttl_hours
+                    ttl_hours=self.settings.processing.cache_ttl_hours,
+                    model_name=model_name,
                 )
-                # 强制立即写入磁盘
-                self._save_metadata()
             
             return cache_name
             
@@ -487,10 +475,15 @@ class CachePersistenceManager:
         finally:
             # ========== 清除正在创建标记并通知等待线程 ==========
             with self._cache_creation_lock:
-                self._pending_cache_creation.pop(content_hash, None)
+                self._pending_cache_creation.discard(key)
                 # 通知所有等待的线程
                 self._cache_created_condition.notify_all()
                 logger.debug(f"🔓 缓存创建流程结束，已通知等待线程")
+            if client is not None:
+                try:
+                    client.close()
+                except Exception as exc:
+                    logger.warning(f"关闭 Gemini 缓存客户端失败: {exc}")
     
     @staticmethod
     def compute_content_hash(content: str) -> str:

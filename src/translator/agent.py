@@ -48,10 +48,13 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
     # 类级信号量：即使多个实例/线程并发，也全局限制 claude 进程数
     _process_semaphore = threading.Semaphore(_MAX_CONCURRENT_PROCESSES)
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, project_id: Optional[str] = None,
+                 project_dir: Optional[Path] = None):
         # 跳过父类 __init__（其要求 api_key/base_url），直接初始化祖父类
         # 并手工设置父类方法依赖的属性
-        super(OpenAICompatibleTranslator, self).__init__(settings)
+        super(OpenAICompatibleTranslator, self).__init__(
+            settings, project_id=project_id, project_dir=project_dir,
+        )
 
         self.cli_path = shutil.which('claude')
         if not self.cli_path:
@@ -121,22 +124,19 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
         except (json.JSONDecodeError, TypeError):
             pass
 
-        if proc.returncode != 0:
-            # 退出码非零时 stdout 里通常仍是完整 envelope，result 才是真实错误
-            # （如 "API Error: 400 Output blocked by content filtering policy"）
-            if isinstance(envelope, dict):
-                detail = f"{envelope.get('subtype')}: {str(envelope.get('result'))[:300]}"
-            else:
+        if not isinstance(envelope, dict):
+            if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or '')[-300:]
-            raise APIError(f"claude CLI 退出码 {proc.returncode} ({detail})")
-
-        if envelope is None:
+                raise APIError(f"claude CLI 退出码 {proc.returncode} ({detail})")
             raise APIError(f"claude CLI 输出不是合法 JSON envelope; tail={(proc.stdout or '')[-200:]}")
 
-        if envelope.get('is_error'):
-            # 订阅额度用尽等错误会在 result/subtype 中体现；
-            # 交给 fallback.classify_fatal 按文本分类（usage limit → soft）
-            raise APIError(f"claude CLI 返回错误: {envelope.get('subtype')} {str(envelope.get('result'))[:300]}")
+        if proc.returncode != 0 or envelope.get('is_error'):
+            reason = f"退出码 {proc.returncode}" if proc.returncode else "返回错误"
+            detail = f"{envelope.get('subtype')}: {str(envelope.get('result'))[:300]}"
+            raise APIError(
+                f"claude CLI {reason} ({detail})",
+                status_code=envelope.get('api_error_status') or envelope.get('status_code'),
+            )
 
         result = envelope.get('result')
         if not isinstance(result, str) or not result.strip():
@@ -202,11 +202,12 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
                     raw_text=raw_text,
                     is_dict_like=True,
                 )
-                if isinstance(parsed, dict) and 'translation' in parsed:
-                    return str(parsed['translation'])
+                translation = parsed.get('translation') if isinstance(parsed, dict) else None
+                if isinstance(translation, str) and translation.strip():
+                    return translation
                 return "[Failed: Invalid JSON Response]"
             except Exception as e:
-                _reraise_if_provider_fatal(e)
+                _reraise_if_provider_fatal(e, include_soft=False)
                 last_error = e
                 if attempt < _VISION_TRANSIENT_RETRIES:
                     wait_time = min(8, 2 ** (attempt + 1))
@@ -214,5 +215,7 @@ class ClaudeAgentTranslator(OpenAICompatibleTranslator):
                         f"⚠️ Claude Agent Vision 瞬态失败（尝试 {attempt + 1}/"
                         f"{_VISION_TRANSIENT_RETRIES + 1}），{wait_time}s 后重试 {img_path}: {e}")
                     _time.sleep(wait_time)
+                else:
+                    _reraise_if_provider_fatal(e)
         logger.error(f"❌ Claude Agent Vision 调用失败 for {img_path}: {last_error}")
         return f"[Failed: {str(last_error)}]"

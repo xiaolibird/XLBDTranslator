@@ -62,7 +62,11 @@ class TranslationError(Exception):
 # API 相关错误
 class APIError(TranslationError):
     """API调用错误"""
-    pass
+    def __init__(self, *args, status_code: Optional[int] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if status_code is not None:
+            self.context = {**self.context, "status_code": status_code}
+        self.status_code = self.context.get("status_code")
 
 
 class APIRateLimitError(APIError):
@@ -131,7 +135,7 @@ class MissingConfigError(ConfigError):
     def __init__(self, missing_key: str, message: Optional[str] = None, **kwargs):
         message = message if message is not None else f"Missing required configuration: {missing_key}"
         suggestion = kwargs.pop("suggestion", f"Set the {missing_key} environment variable or update your config file.")
-        super().__init__(message, ErrorSeverity.HIGH, suggestion=suggestion, **kwargs)
+        super().__init__(message, suggestion=suggestion, **kwargs)
 
 
 class JSONParseError(TranslationError):
