@@ -53,20 +53,22 @@ def _paths(args):
 
 
 def _read_bibs(args):
-    out = {}
+    out, paths = {}, {}
     for name, dflt in DEFAULT_BIBS.items():
         p = Path(getattr(args, "bib_" + name) or dflt).expanduser()
         if p.exists():
             out[name] = p.read_text(encoding="utf-8")
+            paths[name] = p
         else:
             print("警告：找不到 bib（{}）：{}".format(name, p), file=sys.stderr)
-    return out
+    return out, paths
 
 
 def _snapshot(notes, digest, bib_paths, extra_files):
     """输入快照：关键文件的 sha256 + 目录清单摘要，写进 meta 以便复现与审计。"""
     snap = {}
-    for tag, p in extra_files.items():
+    files = {**extra_files, **{"bib_" + k: p for k, p in bib_paths.items()}}
+    for tag, p in files.items():
         snap[tag] = {"path": str(p), "sha256": FE._sha256_file(p)}
     for tag, d, pat in (("excluded_dir", digest / "_archive" / "excluded", "*.json"),
                         ("digest_dir", digest, "digest_*[0-9].json"),
@@ -121,7 +123,8 @@ def cmd_label_export(args):
         print("已存在 {}；重导会覆盖用户已填内容，确需如此加 --force".format(sheet), file=sys.stderr)
         return 2
     lib, manual, stream = _stream_inputs(args, notes, digest)
-    drafts, _ = FE.build_p1(_read_bibs(args), lib)
+    bibs, _ = _read_bibs(args)
+    drafts, _ = FE.build_p1(bibs, lib)
     known = {d["dedup_key"] for d in drafts} | {m["dedup_key"] for m in manual}
     pool = [c for c in stream if c["dedup_key"] not in known and c["abstract"].strip()]
     sample, plan = FE.sample_stream(pool, seed=args.seed)
@@ -168,7 +171,7 @@ def cmd_build_gold(args):
     reg_ver = args.registry_version or args.version
     paths = FE.registry_paths(edir, reg_ver)
     state = FE._load_state(paths["state"])
-    bibs = _read_bibs(args)
+    bibs, bib_paths = _read_bibs(args)
     idx, absf = notes / "literature_index.json", notes / "abstracts.json"
     lib, manual, stream = _stream_inputs(args, notes, digest)
     stable_f = digest / "_archive" / "misc" / "audit_stable_excludes_20260808.json"
@@ -250,9 +253,8 @@ def cmd_build_gold(args):
         "h_sampling_plan": key["plan"] if key else None,
         "stream": ({"labels_sha256": FE._sha256_file(CF.labels_path(notes)), **stats["s_stream"]}
                    if stream_labels and "s_stream" in stats else None),
-        "snapshot": _snapshot(notes, digest, bibs,
-                              {"literature_index": idx, "abstracts": absf, "stable_audit": stable_f,
-                               **{"bib_" + k: Path(DEFAULT_BIBS[k]).expanduser() for k in bibs}}),
+        "snapshot": _snapshot(notes, digest, bib_paths,
+                              {"literature_index": idx, "abstracts": absf, "stable_audit": stable_f}),
     }
     mp.write_text(json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
     print("gold v{}（sha8={}）{} 条 → {}".format(args.version, sha[:8], len(items), gp))

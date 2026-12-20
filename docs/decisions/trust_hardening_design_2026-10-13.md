@@ -649,7 +649,7 @@ def claim_independent_sources(refs, ev_map, keeper_of) -> int
 
 ### 12.1 WO-8a 入库确认弹窗
 
-- **插入点**：weekly digest（筛选完成）之后、weekly ingest / 精读之前。实现者先读 `scripts/run_weekly_digest.sh`、`scholar_main.py digest`、`scripts/ingest_notes.py` 与两个 launchd plist（`com.xlbd.scholar-digest` 09:00、`com.xlbd.scholar-weekly-ingest` 09:30），确认现有流程中精读发生在哪一步，把确认点放在**任何入库/精读之前**。
+- **插入点**：weekly digest（筛选完成）之后、weekly ingest / 精读之前。实现者先读 `scholar_main.py digest`、`scripts/ingest_notes.py` 与两个 launchd plist（`config/launchd/com.xlbd.scholar-digest.plist` 09:00、`com.xlbd.scholar-weekly-ingest` 09:30），确认现有流程中精读发生在哪一步，把确认点放在**任何入库/精读之前**。
 - **待确认队列**：digest 结束写 `output/scholar_notes/_pending/confirm_<run_date>.json`（每条：dedup_key、标题、来源、筛选器 decision/confidence/bucket/exclude_reason/one_line、抽样类别 include|maybe|lowconf_exclude|audit、served_model、prompt 指纹）。ingest 与精读只处理**已确认**条目；未确认的保持挂起，下次 ingest 再看。
 - **弹窗**：macOS 原生 `osascript` 的 `choose from list ... with multiple selections allowed`，`default items` = 筛选器想收的。每项显示 `[类别] 标题（截 110 字）`。另提供一个「看摘要」按钮/入口：生成一份 md（标题 + 中文 one_line + 摘要前 400 字）用系统默认程序打开；**不做 web/TUI**（用户明确不要）。条目过多时分页（每页 ≤40）。
 - **入口**：`python scripts/confirm_ingest.py [--date ...]`。launchd 跑完 digest 后先发 `display notification`；若检测到 GUI 会话可用则直接弹窗，`giving up after` 超时（如 10 分钟）即视为无人应答 → 挂起。挂起时每天提醒一次（可复用现有 launchd 或在 ingest job 里检查），直到确认。

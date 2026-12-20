@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.scholar.settings import load_scholar_settings  # noqa: E402
 from src.scholar.llm_client import LLMClient  # noqa: E402
 from src.scholar.paths import repo_path  # noqa: E402
-from src.scholar.notes_index import _atomic_write  # noqa: E402
+from src.scholar.notes_index import atomic_write  # noqa: E402
 from src.scholar.closereading import number_tokens, unmatched_numbers  # noqa: E402
 from src.utils.logger import get_logger  # noqa: E402
 
@@ -131,7 +131,7 @@ def load_ledger(notes_dir: Path) -> dict:
 def save_ledger(notes_dir: Path, ledger: dict) -> None:
     p = _ledger_path(notes_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(p, json.dumps(ledger, ensure_ascii=False, indent=2))
+    atomic_write(p, json.dumps(ledger, ensure_ascii=False, indent=2))
 
 
 # ---------------- PDF → 带页码锚的全文 ----------------
@@ -351,7 +351,7 @@ def backfill_one(bf: Path, data: dict, llm, model: str, backup_dir: Path) -> dic
     backup_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bf, backup_dir / bf.name)
     insert_section(data, sents)
-    _atomic_write(bf, json.dumps(data, ensure_ascii=False, indent=2))
+    atomic_write(bf, json.dumps(data, ensure_ascii=False, indent=2))
     return {"status": "ok", "n": len(sents), "demoted": n_demoted,
             "pages": n_pages, "chars": raw, "model": model}
 
@@ -503,7 +503,7 @@ def cmd_repair_paths(args):
         data["pdf_path"] = new
         # 与本文件另一条写路径（先 shutil.copy2 备份）不同，这里改的同样是 final bundle
         # 却既无备份也非原子——--apply 跑到一半被中断会留下半截 JSON。
-        _atomic_write(bf, json.dumps(data, ensure_ascii=False, indent=2))
+        atomic_write(bf, json.dumps(data, ensure_ascii=False, indent=2))
     print("\n✅ 已写回 {} 个 bundle 的 pdf_path".format(len(fixed)))
     return 0
 
@@ -548,7 +548,12 @@ def cmd_run(args):
         # 保留每篇独立 client 作纵深防御：**真·故障**的切换是粘性的（本该如此），
         # 但一篇论文撞上限流也不该让整批几十篇跟着降级。构造开销可忽略。
         try:
-            r = backfill_one(bf, data, LLMClient(settings.llm), model, backup_dir)
+            llm = LLMClient(settings.llm)
+            try:
+                r = backfill_one(bf, data, llm, model, backup_dir)
+            finally:
+                if hasattr(llm, "close"):
+                    llm.close()
         except Exception as e:                # 单篇异常不许打断整批
             r = {"status": "failed", "note": "未捕获异常: {}".format(e)}
         r["month"] = data.get("month") or bf.parent.name
@@ -610,7 +615,7 @@ def cmd_run(args):
     if verify_rc:
         print("⚠️ 页码对账发现超界引用（见上），先人工处置再 regen。")
     print("=" * 66)
-    return verify_rc
+    return 1 if (verify_rc or aborted or done.get("failed", 0)) else 0
 
 
 def main():

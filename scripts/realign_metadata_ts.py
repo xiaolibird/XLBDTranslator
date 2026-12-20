@@ -71,9 +71,9 @@ from src.scholar.translation_server import (                               # noq
 from src.scholar.fulltext import ipv4_client                               # noqa: E402
 # 三处同步写回层（2026-09-16 抽到 src/scholar/metadata_writeback.py，与存量回填脚本共用）
 from src.scholar.metadata_writeback import (                               # noqa: E402,F401
-    HEADING_RE_TMPL, AUTHORS_LINE, JOURNAL_LINE, _norm, _norm_list, _families, _authors_md,
-    _json_style, _write_json, Backup, _find_heading, _section_end, _find_line,
-    _match_sidecar, _match_bundle, _apply_md, _apply_csl, _apply_sidecar, _apply_bundle)
+    HEADING_RE_TMPL, AUTHORS_LINE, JOURNAL_LINE, norm, norm_list, families, authors_md,
+    json_style, write_json, Backup, find_heading, section_end, find_line,
+    match_sidecar, match_bundle, apply_md, apply_csl, apply_sidecar, apply_bundle)
 
 FIELDS = ("authors", "journal", "volume", "issue", "pages", "issued")
 ALLOWED_TYPES = {"journalArticle", "preprint", "conferencePaper", "bookSection", "report", "thesis", "book"}
@@ -175,10 +175,10 @@ def _propose(entry: Dict[str, Any], side: Optional[Dict[str, Any]], csl: Optiona
     cur_journal = (side or {}).get("journal") or entry.get("journal") or ""
 
     new_authors = _creators_to_authors(item.get("creators", []))
-    if new_authors and _norm_list(new_authors) != _norm_list(cur_authors):
+    if new_authors and norm_list(new_authors) != norm_list(cur_authors):
         if len(new_authors) < len(cur_authors) and not allow_shrink:
             notes.append("authors-shrink {}→{} 拒绝".format(len(cur_authors), len(new_authors)))
-        elif cur_authors and not (_families(new_authors) & _families(cur_authors)):
+        elif cur_authors and not (families(new_authors) & families(cur_authors)):
             notes.append("authors-disjoint 新旧姓氏无交集 拒绝: {} → {}".format(cur_authors[:3], new_authors[:3]))
         else:
             changes["authors"] = new_authors
@@ -189,7 +189,7 @@ def _propose(entry: Dict[str, Any], side: Optional[Dict[str, Any]], csl: Optiona
         journal_ok = False
         # arXiv 翻译器解析到的正刊 DOI 可能是**另一篇**（实测 2404.11171 被配到 IJCAI 的
         # Lorello 等人论文）：姓氏无交集就标「疑似误配」，升级身份键前必须人工核对
-        overlap = bool(_families(new_authors) & _families(cur_authors)) if (new_authors and cur_authors) else None
+        overlap = bool(families(new_authors) & families(cur_authors)) if (new_authors and cur_authors) else None
         tag = "疑似误配（TS 作者与现有作者姓氏无交集）" if overlap is False else "作者对得上" if overlap else "作者无法比对"
         notes.append("doi_candidate={}（arXiv 号解析到正刊，刊名卷期页不写；{}；身份键升级需人工）".format(ts_doi, tag))
         if overlap is False:
@@ -197,12 +197,12 @@ def _propose(entry: Dict[str, Any], side: Optional[Dict[str, Any]], csl: Optiona
             changes.pop("authors", None)
     if journal_ok:
         pub = (item.get("publicationTitle") or "").strip()
-        if pub and _norm(pub) != _norm(cur_journal):
+        if pub and norm(pub) != norm(cur_journal):
             changes["journal"] = pub
         for src, dst, cur_key in (("volume", "volume", "volume"), ("issue", "issue", "issue"),
                                   ("pages", "pages", "page")):
             v = (item.get(src) or "").strip()
-            if v and _norm(v) != _norm(csl.get(cur_key)):
+            if v and norm(v) != norm(csl.get(cur_key)):
                 changes[dst] = v
 
     cur_issued = csl.get("issued") or {}
@@ -269,7 +269,7 @@ def main() -> int:
     bundle_meta: Dict[int, Dict[str, Any]] = {}
     for i, e in enumerate(entries):
         if e.get("series") == "manual":
-            bp = _match_bundle(e, notes_dir)
+            bp = match_bundle(e, notes_dir)
             bundle_path[i] = bp
             if bp:
                 bundle_meta[i] = (json.loads(bp.read_text(encoding="utf-8")).get("segment") or {}) \
@@ -320,7 +320,7 @@ def main() -> int:
             item = resolved.get(ident) if ident else None
             if not item:
                 continue
-            row = _match_sidecar(e, (side or {}).get("papers", [])) if side else None
+            row = match_sidecar(e, (side or {}).get("papers", [])) if side else None
             csl = _match_csl(e, refs)
             ch, notes = _propose(e, row, csl, item, kind, args.allow_author_shrink)
             for n in notes:
@@ -354,18 +354,18 @@ def main() -> int:
             if not args.apply:
                 continue
             if lines is not None:
-                md_state = _apply_md(lines, e, ch)
+                md_state = apply_md(lines, e, ch)
                 if md_state:
                     touched["md"] = True
                 elif md_state is None and ("authors" in ch or "journal" in ch):
                     unmatched.append("{} [{}] md 段落未定位".format(fname, e["citekey"]))
             if row is not None:
-                if _apply_sidecar(row, ch):
+                if apply_sidecar(row, ch):
                     touched["side"] = True
             elif side is not None and ("authors" in ch or "journal" in ch or "issued" in ch):
                 unmatched.append("{} [{}] sidecar 条目未匹配".format(fname, e["citekey"]))
             if csl is not None:
-                _apply_csl(csl, ch)
+                apply_csl(csl, ch)
                 touched["refs"] = True
             else:
                 unmatched.append("{} [{}] CSL 条目未匹配".format(fname, e["citekey"]))
@@ -373,7 +373,7 @@ def main() -> int:
                 bp = bundle_path.get(i)
                 if bp:
                     data = bundles_touched.get(bp) or json.loads(bp.read_text(encoding="utf-8"))
-                    _apply_bundle(data, ch)
+                    apply_bundle(data, ch)
                     bundles_touched[bp] = data
                 else:
                     unmatched.append("{} [{}] bundle 未匹配（下次 regen 会顶回）".format(fname, e["citekey"]))
@@ -385,17 +385,17 @@ def main() -> int:
                 tmp.write_text("\n".join(lines), encoding="utf-8")
                 tmp.replace(md_path)
             if touched["side"]:
-                style = _json_style(side_path)
+                style = json_style(side_path)
                 backup.save(side_path)
-                _write_json(side_path, side, style)
+                write_json(side_path, side, style)
             if touched["refs"]:
-                style = _json_style(ref_path)
+                style = json_style(ref_path)
                 backup.save(ref_path)
-                _write_json(ref_path, refs, style)
+                write_json(ref_path, refs, style)
             for bp, data in bundles_touched.items():
-                style = _json_style(bp)
+                style = json_style(bp)
                 backup.save(bp)
-                _write_json(bp, data, style)
+                write_json(bp, data, style)
         print("{} {}：{} 条有变更".format("✍️" if args.apply else "·", fname, file_changes))
 
     print("\n==== 汇总 ====")

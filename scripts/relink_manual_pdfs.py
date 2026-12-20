@@ -34,6 +34,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from src.scholar.notes_index import INDEX_JSON, dedup_key_fields, norm_title
 from src.scholar.paths import repo_path
 from src.scholar.pdf_ingest import BUNDLE_SUFFIX, load_bundle

@@ -278,7 +278,6 @@ def cmd_triage(args):
 # ---------------- read ----------------
 
 def cmd_read(args):
-    from src.scholar.book_ingest import extract_pages
     from src.scholar.book_notes import chapter_bundle_path, load_chapter_bundle, write_chapter_bundle
     from src.scholar.book_triage import ChapterTriage, selected_chapters
 
@@ -317,7 +316,6 @@ def cmd_read(args):
         print("\n加 --apply 实际执行。")
         return 0
 
-    pages = extract_pages(Path(man.pdf_path))
     for c in todo:
         write_chapter_bundle(chapter_bundle_path(notes_dir, man.slug, c.number),
                              manifest=man, chapter=c, status="draft",

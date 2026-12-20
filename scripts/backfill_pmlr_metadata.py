@@ -27,6 +27,10 @@ from pathlib import Path
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.scholar.paths import repo_path  # noqa: E402
+
 # 批次目录名 → PMLR 卷号。新增批次在此登记即可。
 FOLDER_TO_VOLUME = {
     "ML4H2025": "297",
@@ -91,7 +95,7 @@ def fetch_pmlr(vol: str, pid: str, client: httpx.Client):
 
 def main():
     ap = argparse.ArgumentParser(description="按 pdf_path 反查 PMLR 回填卷期页")
-    ap.add_argument("--notes-dir", default="output/scholar_notes")
+    ap.add_argument("--notes-dir", default=repo_path("output/scholar_notes"))
     ap.add_argument("--month", required=True, help="bundle 所在月份目录，如 2026-08")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--dry-run", action="store_true", help="只打印将要写入的内容")
@@ -162,7 +166,7 @@ def main():
     else:
         print("已写盘。请重跑：PYTHONPATH=. python3 scripts/read_pdf.py finalize "
               "output/scholar_notes/manual/{}/<任一bundle>.paper.json".format(args.month))
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

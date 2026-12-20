@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.scholar._citekey_utils import (  # noqa: E402
     PROVENANCE_FIELDS, dedup_key_fields, provenance_fields, recompute_entry_key, _norm_title,
 )
+from src.scholar import notes_index  # noqa: E402
 from src.scholar.paths import repo_path  # noqa: E402
 
 PROMOTION_SOURCE = "promotion-scan-2026-08-08"
@@ -371,11 +372,8 @@ def main():
     if args.apply and not args.dry_run:
         out_dir = notes_dir / "_provenance"
         out_dir.mkdir(parents=True, exist_ok=True)
-        tmp = out_dir / "overlay.json.tmp"
-        tmp.write_text(json.dumps(overlay, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(out_dir / "overlay.json")
-        (out_dir / "backfill_report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        notes_index.atomic_write(out_dir / "overlay.json", json.dumps(overlay, ensure_ascii=False, indent=1))
+        notes_index.atomic_write(out_dir / "backfill_report.json", json.dumps(report, ensure_ascii=False, indent=1))
         print("✅ 已写 {}（{} 条记录）；重建索引后生效：python scripts/notes_index.py".format(
             out_dir / "overlay.json", len(overlay["records"])))
     else:

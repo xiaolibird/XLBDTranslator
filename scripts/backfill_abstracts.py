@@ -35,7 +35,6 @@ enrich 后旧键（title:xxx）会漂成新键（doi:yyy），孤儿摘要按低
 import argparse
 import difflib
 import json
-import os
 import re
 import sys
 import time
@@ -48,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.scholar import notes_index  # noqa: E402
 from src.scholar.paths import repo_path                      # noqa: E402
 from src.scholar.settings import ScholarSettings             # noqa: E402
 from src.scholar.notes_index import is_retracted             # noqa: E402
@@ -228,9 +228,7 @@ def openalex_title_search(title, mailto):
 # ---------------------------------------------------------------------------
 
 def _atomic_write(path: Path, data: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp-{}".format(os.getpid()))
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    notes_index.atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def _now() -> str:

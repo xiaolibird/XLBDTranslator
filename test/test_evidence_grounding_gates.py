@@ -80,7 +80,7 @@ def test_backfill_fact_check_uses_token_matching():
 
 def test_backfill_save_ledger_is_atomic(tmp_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(BF, "_atomic_write", lambda p, c: calls.append((p, c)))
+    monkeypatch.setattr(BF, "atomic_write", lambda p, c: calls.append((p, c)))
     BF.save_ledger(tmp_path, {"version": 1, "papers": {"x": {}}})
     assert len(calls) == 1 and json.loads(calls[0][1])["papers"] == {"x": {}}
 

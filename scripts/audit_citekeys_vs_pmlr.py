@@ -14,8 +14,8 @@ citekey 错不影响身份（身份用 dedup_key），但会让出稿时的引�
 交给 notes_index 的 _rename_citekey_in_note（--apply 时调用）。
 
 用法：
-    PYTHONPATH=. python3 scripts/audit_citekeys_vs_pmlr.py                    # 只审计
-    PYTHONPATH=. python3 scripts/audit_citekeys_vs_pmlr.py --apply --dry-run  # 看新键，不写盘
+    PYTHONPATH=. python3 scripts/audit_citekeys_vs_pmlr.py                    # 仅报告
+    PYTHONPATH=. python3 scripts/audit_citekeys_vs_pmlr.py --dry-run          # 看新键，不写盘
     PYTHONPATH=. python3 scripts/audit_citekeys_vs_pmlr.py --apply            # 真正改键
 
 改键的三道闸（--apply 会真改磁盘，任何一道不过就跳过并点名，绝不拼垃圾键）：
@@ -100,10 +100,8 @@ def main():
     ap.add_argument("--notes-dir", default="output/scholar_notes")
     ap.add_argument("--apply", action="store_true", help="按 slug 改写不一致的 citekey")
     ap.add_argument("--dry-run", action="store_true",
-                    help="与 --apply 连用：只打印将要生成的新键与跳过项，不碰任何文件")
+                    help="只打印新键与跳过项，不写盘（优先于 --apply）")
     args = ap.parse_args()
-    if args.dry_run and not args.apply:
-        ap.error("--dry-run 需与 --apply 连用（不加 --apply 本来就只审计不改写）")
 
     notes_dir = repo_path(args.notes_dir)
     index = update_index(notes_dir)
@@ -141,9 +139,9 @@ def main():
         print("{:<30} {:<26} {:<22} {}".format(
             (e.get("dedup_key") or "").replace("pmlr:", ""), e.get("citekey"), want + "…", why))
 
-    if not args.apply:
-        print("\n（只审计。加 --apply 按 slug 改写 citekey，会同步 md + references.json + sidecar；"
-              "先加 --apply --dry-run 看一遍将要生成的新键）")
+    if not (args.apply or args.dry_run):
+        print("\n（仅报告。加 --apply 按 slug 改写 citekey，会同步 md + references.json + sidecar；"
+              "先加 --dry-run 预览新键）")
         return 0
 
     renamed = 0
@@ -177,7 +175,7 @@ def main():
     if args.dry_run:
         for e, new in plan:
             print("  （dry-run）{} → {}".format(e["citekey"], new))
-        print("\n将改键 {} 篇；跳过 {} 篇。确认无误后去掉 --dry-run 重跑。".format(
+        print("\n将改键 {} 篇；跳过 {} 篇。确认无误后用 --apply 替换 --dry-run 重跑。".format(
             len(plan), len(skipped)))
     else:
         touched = []          # 新键真落到磁盘上的条目（OK + PARTIAL），供收尾告知派生物

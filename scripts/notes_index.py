@@ -58,7 +58,7 @@ def main():
     ap.add_argument("--since", default=None, help="强制重扫 >= 此月份（YYYY-MM）")
     ap.add_argument("--until", default=None, help="强制重扫 <= 此月份（YYYY-MM）")
     ap.add_argument("--fix-collisions", action="store_true",
-                    help="自动修复 citekey 撞键（后出现月加 b/c 后缀，改 md+references.json；可配 --dry-run 预览）")
+                    help="自动修复 citekey 撞键（后出现月加 b/c 后缀，默认直接写盘修改 md 和 references.json，预览请加 --dry-run）")
     ap.add_argument("--dry-run", action="store_true",
                     help="与 --fix-collisions 连用：仅打印撞键改键计划，不写盘")
     ap.add_argument("--fix-inline-citekeys", action="store_true",

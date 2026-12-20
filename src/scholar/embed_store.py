@@ -218,6 +218,25 @@ class Chunk:
     book_key: Optional[str] = None     # 章条目所属书的 citekey
 
 
+def lookup_abstract_for_entry(entry: dict, abstracts: Dict[str, str]) -> str:
+    """优先按当前去重键查摘要，再尝试补齐元数据前的 arXiv、场地和标题键。"""
+    from ._citekey_utils import dedup_key_fields
+
+    abstract = abstracts.get(entry.get("dedup_key") or "")
+    if not abstract:
+        title, url = entry.get("title"), entry.get("url")
+        for key in (
+            dedup_key_fields(None, entry.get("arxiv_id"), title, url=url),
+            dedup_key_fields(None, None, title, url=url),
+            dedup_key_fields(None, None, title),
+            entry.get("citekey"),  # 直接按 citekey 提供的摘要
+        ):
+            if key and abstracts.get(key):
+                abstract = abstracts[key]
+                break
+    return (abstract or "").replace("\n", " ").strip()
+
+
 def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -> List[Chunk]:
     """literature_index.json -> 三级 chunk 列表（paper / abstract / highlight）。
 
@@ -266,22 +285,7 @@ def chunks_from_index(index: dict, abstracts: Optional[Dict[str, str]] = None) -
         book_key = e.get("book_key") or (citekey if e.get("entry_type") == "book" else None)
         title = (e.get("title") or "").replace("\n", " ").strip()
         one_line = (e.get("one_line") or "").replace("\n", " ").strip()
-        abstract = ""
-        if abstracts:
-            dedup_key = e.get("dedup_key") or ""
-            abstract = abstracts.get(dedup_key) or ""
-            if not abstract:
-                from ._citekey_utils import dedup_key_fields
-                candidates = (
-                    dedup_key_fields(None, e.get("arxiv_id"), e.get("title"), url=e.get("url")),
-                    dedup_key_fields(None, None, e.get("title"), url=e.get("url")),
-                    dedup_key_fields(None, None, e.get("title")),
-                )
-                for candidate in candidates:
-                    if candidate != dedup_key and candidate in abstracts:
-                        abstract = abstracts[candidate]
-                        break
-            abstract = (abstract or "").replace("\n", " ").strip()
+        abstract = lookup_abstract_for_entry(e, abstracts) if abstracts else ""
         paper_text = "{}\n{}".format(title, one_line) if one_line else title
         if not paper_text:
             # title 与 one_line 都空：嵌空串只会得到无意义向量占据检索名额。

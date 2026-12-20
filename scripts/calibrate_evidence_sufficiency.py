@@ -41,6 +41,7 @@ from src.scholar.coverage import (CalibCase, DistCase, count_independent,  # noq
                                   source_max_scores, verdict_from_sources)
 from src.scholar.embed_store import DB_NAME, VectorStore            # noqa: E402
 from src.scholar.embeddings import EmbeddingClient                  # noqa: E402
+from src.scholar.paths import repo_path                                    # noqa: E402
 
 SIMS = (0.55, 0.58, 0.60, 0.62, 0.65)
 KS = (2, 3, 4, 5)
@@ -355,7 +356,7 @@ def run_distribution(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--notes-dir", required=True,
+    ap.add_argument("--notes-dir", default=repo_path("output/scholar_notes"),
                     help="含 embeddings.sqlite3 与 literature_index.json 的目录（只读；建议用快照）")
     ap.add_argument("--topics-config", default="config/topics.yaml")
     ap.add_argument("--qa-dir", default=None, help="已归档问答目录，默认 <notes-dir>/topics/qa（可指向别处的快照）")

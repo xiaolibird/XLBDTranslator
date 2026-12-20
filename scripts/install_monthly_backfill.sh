@@ -31,7 +31,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 # 解析真实 python 二进制（穿透 symlink：TCC 授权认实际可执行文件）
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 if [[ -z "${PYTHON_BIN}" ]]; then
     echo "❌ 未找到 python3，请设置 PYTHON_BIN 环境变量" >&2
     exit 1
@@ -48,6 +48,7 @@ sed -e "s|__REPO_ROOT__|${REPO_ROOT}|g" \
     -e "s|__PYTHON_BIN__|${PYTHON_REAL}|g" \
     -e "s|__LOG_DIR__|${LOG_DIR}|g" \
     "${PLIST_TEMPLATE}" > "${PLIST_TARGET}"
+plutil -lint "${PLIST_TARGET}" >/dev/null
 
 # 重新加载（幂等：先卸载旧的再装载）
 launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true

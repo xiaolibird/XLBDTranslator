@@ -17,6 +17,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from ._citekey_utils import csl_names, date_parts
 from ..utils.logger import get_logger
 
+__all__ = [
+    "HEADING_RE_TMPL", "AUTHORS_LINE", "JOURNAL_LINE", "Backup",
+    "norm", "norm_list", "families", "authors_md", "json_style", "write_json",
+    "find_heading", "section_end", "find_line", "match_sidecar", "match_bundle",
+    "apply_md", "apply_csl", "apply_sidecar", "apply_bundle",
+]
+
 logger = get_logger(__name__)
 
 HEADING_RE_TMPL = r"^## .*\[@{}\]\s*$"
@@ -24,25 +31,25 @@ AUTHORS_LINE = "**作者**: "
 JOURNAL_LINE = "**期刊/来源**: "
 
 
-def _norm(s: Optional[str]) -> str:
+def norm(s: Optional[str]) -> str:
     s = unicodedata.normalize("NFKC", (s or "")).strip().lower()
     return re.sub(r"\s+", " ", s)
 
 
-def _norm_list(xs) -> List[str]:
-    return [_norm(x) for x in (xs or [])]
+def norm_list(xs) -> List[str]:
+    return [norm(x) for x in (xs or [])]
 
 
-def _families(authors: List[str]) -> set:
-    return {_norm(n.get("family")) for n in csl_names(authors) if n.get("family")}
+def families(authors: List[str]) -> set:
+    return {norm(n.get("family")) for n in csl_names(authors) if n.get("family")}
 
 
-def _authors_md(authors: List[str]) -> str:
+def authors_md(authors: List[str]) -> str:
     # 与 notes.py 渲染口径一致：前 5 位 + " et al."
     return AUTHORS_LINE + ", ".join(authors[:5]) + (" et al." if len(authors) > 5 else "")
 
 
-def _json_style(path: Path) -> Tuple[Optional[int], bool]:
+def json_style(path: Path) -> Tuple[Optional[int], bool]:
     """沿用文件原有缩进与尾换行，别让一次改写把整个文件 diff 掉。"""
     try:
         raw = path.read_bytes()
@@ -53,7 +60,7 @@ def _json_style(path: Path) -> Tuple[Optional[int], bool]:
     return (len(m.group(1)) if m else None), raw.endswith(b"\n")
 
 
-def _write_json(path: Path, data, style: Tuple[Optional[int], bool]) -> None:
+def write_json(path: Path, data, style: Tuple[Optional[int], bool]) -> None:
     indent, trailing = style
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent) + ("\n" if trailing else ""),
@@ -77,7 +84,7 @@ class Backup:
 
 # ---------------- 定位 ----------------
 
-def _find_heading(lines: List[str], citekey: str, hint_line: Optional[int]) -> Optional[int]:
+def find_heading(lines: List[str], citekey: str, hint_line: Optional[int]) -> Optional[int]:
     """返回该 citekey 的 `## ... [@ck]` 行下标（0-based）；同键多次出现取离索引 note_line 最近的。"""
     pat = re.compile(HEADING_RE_TMPL.format(re.escape(citekey)))
     hits = [i for i, ln in enumerate(lines) if pat.match(ln)]
@@ -88,21 +95,21 @@ def _find_heading(lines: List[str], citekey: str, hint_line: Optional[int]) -> O
     return min(hits, key=lambda i: abs((i + 1) - hint_line))
 
 
-def _section_end(lines: List[str], start: int) -> int:
+def section_end(lines: List[str], start: int) -> int:
     for j in range(start + 1, len(lines)):
         if lines[j].startswith("## ") or lines[j].startswith("# "):
             return j
     return len(lines)
 
 
-def _find_line(lines: List[str], lo: int, hi: int, prefix: str) -> Optional[int]:
+def find_line(lines: List[str], lo: int, hi: int, prefix: str) -> Optional[int]:
     for j in range(lo, hi):
         if lines[j].startswith(prefix):
             return j
     return None
 
 
-def _match_sidecar(entry: Dict[str, Any], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def match_sidecar(entry: Dict[str, Any], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """同 _match_csl 的谨慎度：DOI 精确优先，citekey 仅在唯一时用。"""
     doi = (entry.get("doi") or "").strip().lower()
     if doi:
@@ -113,11 +120,11 @@ def _match_sidecar(entry: Dict[str, Any], rows: List[Dict[str, Any]]) -> Optiona
     return cand[0] if len(cand) == 1 else None
 
 
-# _match_bundle 的目录级缓存：{目录: [(路径, doi小写, 归一化标题)]}。
+# match_bundle 的目录级缓存：{目录: [(路径, doi小写, 归一化标题)]}。
 # realign 对同一 --month-prefix 范围逐条调用本函数，同月 manual 条目大概率落在同一目录
 # （实测单目录 126 份 bundle：无缓存时 126 条 × 126 份 = 1.6 万次 读文件+JSON 解析，
 # 有缓存只需 126 次）。缓存生命周期 = 进程（realign 是一次性 CLI）；同进程内若有写
-# bundle 的路径（_apply_bundle 只改既有文件的字段，不增删文件、不动 doi/title），
+# bundle 的路径（apply_bundle 只改既有文件的字段，不增删文件、不动 doi/title），
 # 键集合不变，缓存仍然有效。
 _BUNDLE_DIR_CACHE: Dict[str, List[Tuple[Path, str, str]]] = {}
 
@@ -137,17 +144,17 @@ def _bundle_dir_rows(mdir: Path) -> List[Tuple[Path, str, str]]:
                 # _bbt_search_pick/_rename_pages 同型。
                 logger.debug("bundle 解析失败，跳过（{}）：{}: {}", bf.name, type(e).__name__, e)
                 continue
-            rows.append((bf, (meta.get("doi") or "").strip().lower(), _norm(meta.get("title"))))
+            rows.append((bf, (meta.get("doi") or "").strip().lower(), norm(meta.get("title"))))
         _BUNDLE_DIR_CACHE[key] = rows
     return rows
 
 
-def _match_bundle(entry: Dict[str, Any], notes_dir: Path) -> Optional[Path]:
+def match_bundle(entry: Dict[str, Any], notes_dir: Path) -> Optional[Path]:
     mdir = notes_dir / "manual" / (entry.get("month") or "")
     if not mdir.is_dir():
         return None
     doi = (entry.get("doi") or "").strip().lower()
-    title = _norm(entry.get("title"))
+    title = norm(entry.get("title"))
     rows = _bundle_dir_rows(mdir)
     if doi:
         for bf, b_doi, _ in rows:
@@ -162,38 +169,38 @@ def _match_bundle(entry: Dict[str, Any], notes_dir: Path) -> Optional[Path]:
 
 # ---------------- 写盘 ----------------
 
-def _apply_md(lines: List[str], entry: Dict[str, Any], ch: Dict[str, Any]) -> Optional[bool]:
+def apply_md(lines: List[str], entry: Dict[str, Any], ch: Dict[str, Any]) -> Optional[bool]:
     """None=段落没定位到；False=定位到但行内容无需改（如只改了第 6 位以后的作者，
     md 只渲染前 5 位 + et al.）；True=改了。三态必须分开，否则无需改会被误报成没找到。"""
-    h = _find_heading(lines, entry["citekey"], entry.get("note_line"))
+    h = find_heading(lines, entry["citekey"], entry.get("note_line"))
     if h is None:
         return None
-    end = _section_end(lines, h)
+    end = section_end(lines, h)
     changed = False
     if "authors" in ch:
-        j = _find_line(lines, h + 1, end, AUTHORS_LINE)
-        new = _authors_md(ch["authors"])
+        j = find_line(lines, h + 1, end, AUTHORS_LINE)
+        new = authors_md(ch["authors"])
         if j is not None:
             if lines[j] != new:
                 lines[j] = new
                 changed = True
         else:
-            k = _find_line(lines, h + 1, end, JOURNAL_LINE) or _find_line(lines, h + 1, end, "**DOI**") \
-                or _find_line(lines, h + 1, end, "**链接**")
+            k = find_line(lines, h + 1, end, JOURNAL_LINE) or find_line(lines, h + 1, end, "**DOI**") \
+                or find_line(lines, h + 1, end, "**链接**")
             if k is None:                       # 元信息块之后第一个空行之前
                 k = next((x for x in range(h + 2, end) if lines[x].strip() == ""), end)
             lines.insert(k, new)
             end += 1
             changed = True
     if "journal" in ch:
-        j = _find_line(lines, h + 1, end, JOURNAL_LINE)
+        j = find_line(lines, h + 1, end, JOURNAL_LINE)
         new = JOURNAL_LINE + ch["journal"]
         if j is not None:
             if lines[j] != new:
                 lines[j] = new
                 changed = True
         else:
-            k = _find_line(lines, h + 1, end, AUTHORS_LINE)
+            k = find_line(lines, h + 1, end, AUTHORS_LINE)
             k = (k + 1) if k is not None else next(
                 (x for x in range(h + 2, end) if lines[x].strip() == ""), end)
             lines.insert(k, new)
@@ -201,7 +208,7 @@ def _apply_md(lines: List[str], entry: Dict[str, Any], ch: Dict[str, Any]) -> Op
     return changed
 
 
-def _apply_csl(csl: Dict[str, Any], ch: Dict[str, Any]) -> None:
+def apply_csl(csl: Dict[str, Any], ch: Dict[str, Any]) -> None:
     if "authors" in ch:
         csl["author"] = csl_names(ch["authors"])
     if "journal" in ch:
@@ -213,7 +220,7 @@ def _apply_csl(csl: Dict[str, Any], ch: Dict[str, Any]) -> None:
         csl["issued"] = {"date-parts": date_parts(ch["issued"]["date"], ch["issued"]["precision"])}
 
 
-def _apply_sidecar(row: Dict[str, Any], ch: Dict[str, Any]) -> bool:
+def apply_sidecar(row: Dict[str, Any], ch: Dict[str, Any]) -> bool:
     """只有真改了字段才返回 True——sidecar 不存卷期页，只改那些时不该被重写。"""
     changed = False
     if "authors" in ch and list(row.get("authors") or []) != list(ch["authors"]):
@@ -228,7 +235,7 @@ def _apply_sidecar(row: Dict[str, Any], ch: Dict[str, Any]) -> bool:
     return changed
 
 
-def _apply_bundle(data: Dict[str, Any], ch: Dict[str, Any]) -> None:
+def apply_bundle(data: Dict[str, Any], ch: Dict[str, Any]) -> None:
     meta = data["segment"]["metadata"]
     for k in ("authors", "journal", "volume", "issue", "pages"):
         if k in ch:
@@ -236,3 +243,20 @@ def _apply_bundle(data: Dict[str, Any], ch: Dict[str, Any]) -> None:
     if "issued" in ch and (ch["issued"].get("force") or not meta.get("publication_date")):
         meta["publication_date"] = ch["issued"]["date"].isoformat()
         meta["date_precision"] = ch["issued"]["precision"]
+
+
+_norm = norm
+_norm_list = norm_list
+_families = families
+_authors_md = authors_md
+_json_style = json_style
+_write_json = write_json
+_find_heading = find_heading
+_section_end = section_end
+_find_line = find_line
+_match_sidecar = match_sidecar
+_match_bundle = match_bundle
+_apply_md = apply_md
+_apply_csl = apply_csl
+_apply_sidecar = apply_sidecar
+_apply_bundle = apply_bundle

@@ -244,8 +244,11 @@ def build_sheets(index: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
 
 
-def _meta_path(out: Path) -> Path:
+def meta_path(out: Path) -> Path:
     return out.with_name(".{}.meta.json".format(out.name))
+
+
+_meta_path = meta_path
 
 
 def export(index_path: Path, out: Path, force: bool = False) -> str:
@@ -259,7 +262,7 @@ def export(index_path: Path, out: Path, force: bool = False) -> str:
     except Exception:
         return "broken"
     stamp = index.get("generated_at")
-    meta = _meta_path(out)
+    meta = meta_path(out)
     if not force and out.exists() and meta.exists():
         try:
             if json.loads(meta.read_text(encoding="utf-8")).get("source_index_generated_at") == stamp:

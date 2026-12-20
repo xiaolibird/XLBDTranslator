@@ -102,8 +102,9 @@ def validate_note_label(label: str) -> str:
 
 # 每篇论文小节标题行（notes._paper_section 第 92 行的格式契约）：
 #   ## 🔴 高 2. Title ... [@citekey]
-_SECTION_RE = re.compile(
+SECTION_RE = re.compile(
     r"^## (🔴 高|🟠 中|🟢 低|🔴)\s+(\d+)\.\s+(.*)\s+\[@([^\[\]\s]+)\]\s*$")
+_SECTION_RE = SECTION_RE
 _PRIORITY_RE = re.compile(r"^\*\*优先级\*\*: `([\d.]+)`")
 _DECISION_RE = re.compile(r"`(INCLUDE|MAYBE|EXCLUDE)`")
 _BUCKET_RE = re.compile(r"维度 ([A-Z][A-Z0-9_-]*(?:/[A-Z][A-Z0-9_-]*)*)")
@@ -152,7 +153,8 @@ def load_index_file(index_path):
     return data, None
 _DOI_RE = re.compile(r"^\*\*DOI\*\*: \[([^\]]+)\]")
 _URL_RE = re.compile(r"^\*\*链接\*\*: (\S+)")
-_CLOSEREAD_RE = re.compile(r"^### (全文精读|精读（仅摘要降级）)(?: · 来源 `(.+?)`)?")
+CLOSEREAD_RE = re.compile(r"^### (全文精读|精读（仅摘要降级）)(?: · 来源 `(.+?)`)?")
+_CLOSEREAD_RE = CLOSEREAD_RE
 _CR_SECTION_RE = re.compile(r"^\*\*【(.+?)】\*\*\s*$")   # 精读分节标题（供 highlights 溯源 section）
 # 句级角色标记行：捕获 tag（新旧六类）+ 句子文本 + 可选页码锚（供 highlights 从 md 无损回填）。
 # 语法与渲染者共用 _citekey_utils.TAG_LINE_RE，别在此另抄一份（见该常量的文档）。
@@ -1540,7 +1542,7 @@ def write_outputs(index: Dict[str, Any], notes_dir: Path) -> Dict[str, bool]:
 
 # ---------------- citekey 撞键修复 ----------------
 
-def _atomic_write(path: Path, content: str) -> None:
+def atomic_write(path: Path, content: str) -> None:
     """原子写：避免崩溃导致 md/references.json/sidecar 三文件不一致。
 
     tmp 带 pid：固定名时两个进程会共用同一路径，后者的 `"w"` 截断前者写到一半的内容、
@@ -1570,6 +1572,8 @@ def _atomic_write(path: Path, content: str) -> None:
             pass
         raise
 
+
+_atomic_write = atomic_write
 
 RENAME_OK = "ok"              # 三处（凡存在者）都已改到位
 RENAME_REFUSED = "refused"    # 一处都没改，磁盘与调用前逐字节相同

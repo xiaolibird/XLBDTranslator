@@ -24,7 +24,7 @@
 必须扫派生物。所以这里只替换目标篇在 md 里的**精读节**，其余字节一个不动。
 
 md 精读节的格式契约与 `notes._paper_section` 的渲染、`notes_index` 的行首正则三方一致
-（`_SECTION_RE` / `_CLOSEREAD_RE` / `_CR_SECTION_RE` / `_TAG_LINE_RE`），渲染函数
+（`SECTION_RE` / `CLOSEREAD_RE` / `_CR_SECTION_RE` / `_TAG_LINE_RE`），渲染函数
 `_render_closeread` 与 `_paper_section` 的精读分支逐行对齐，**改一处必须同步另一处**。
 
 用法：
@@ -58,8 +58,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.scholar.settings import load_scholar_settings          # noqa: E402
 from src.scholar.paths import repo_path                          # noqa: E402
-from src.scholar.embed_store import INDEX_NAME                   # noqa: E402
-from src.scholar.notes_index import _CLOSEREAD_RE, _SECTION_RE   # noqa: E402
+from src.scholar import embed_store                              # noqa: E402
+from src.scholar.notes_index import CLOSEREAD_RE, SECTION_RE    # noqa: E402
 from src.scholar.notes import _TAG_MARK                          # noqa: E402
 from src.scholar._citekey_utils import render_tag_line           # noqa: E402
 from src.scholar.schema import PaperMetadata, PaperSegment       # noqa: E402
@@ -337,11 +337,7 @@ def _looks_cjk(text: str, ratio: float = 0.15) -> bool:
 def abstract_from_note_md(notes_dir: Path, entry: dict) -> str:
     """从该篇所在月度 md 的 `### 摘要` 节回读摘要文本；找不到/占位/定位失败一律返回空串。
 
-    为什么需要：`abstracts.json` 是入库时另存的旁路文件，全库只有 3 条；此前本脚本把它当
-    唯一摘要源，全文一断就打「无全文也无摘要」零产出——而摘要明明就在每篇的 md 节下
-    （2026-09-03 那批 148 个失败篇没有一篇走成摘要降级；见
-    docs/bugs/2026-09-04-abstract-fallback-dead.md）。定位复用 _find_paper_span（note_line
-    锚 + citekey 兜底），不新写解析。
+    缓存未命中时，按 note_line 和 citekey 定位论文，避免读取相邻篇目的摘要。
     """
     nf = entry.get("note_file")
     ck = entry.get("citekey")
@@ -364,7 +360,7 @@ def abstract_from_note_md(notes_dir: Path, entry: dict) -> str:
             continue
         if grabbing:
             # 摘要节到下一个标题 / 精读分节 / 篇末分隔线（`---`）为止
-            if ln.startswith(("#", "**【", "---")) or _CLOSEREAD_RE.match(ln):
+            if ln.startswith(("#", "**【", "---")) or CLOSEREAD_RE.match(ln):
                 break
             buf.append(ln)
     text = "\n".join(buf).strip()
@@ -390,15 +386,12 @@ def segment_from_entry(entry: dict, sid: int, abstracts: Optional[Dict[str, str]
     刻意不调 enrich_segments / resolve_citekeys：本脚本沿用索引里已有的 citekey 与
     元数据，绝不让重读这件事把身份键搅动了（见模块 docstring）。
 
-    摘要来源两级：abstracts.json（旁路文件，仅 3 条）→ 该篇 md 的 `### 摘要` 节
-    （notes_dir 非空时）。全文抓不到时 close_read 靠它降级成摘要级精读，而不是零产出。
-    ⚠️ **notes_dir 由 cmd_run 经 abstract_source_dir 决定，默认是 None**：两条批次默认
-    都不收摘要级，供给了也只会被 cmd_run 那道闸丢弃、白烧一次 LLM。加 --accept-abstract
-    才既供给又收货（且只对本来就没有全文精读的篇目）。
+    优先查 abstracts.json，未命中且提供了 notes_dir 时回读该篇的 Markdown 摘要节。
+    cmd_run 只在 --expand 与 --accept-abstract 同时开启时提供这两个来源。
     """
     # 摘要挂在 PaperSegment.original_abstract 上，**不在 PaperMetadata**（它没有
     # abstract 字段；pydantic 会静默吞掉这个未知入参，直到读取时才 AttributeError）。
-    abstract = ((abstracts or {}).get(entry.get("citekey") or "", "") or "").strip()
+    abstract = embed_store.lookup_abstract_for_entry(entry, abstracts) if abstracts else ""
     translated = ""
     if not abstract and notes_dir is not None:
         md_abs = abstract_from_note_md(notes_dir, entry)
@@ -437,9 +430,7 @@ def deep_read_local_pdf(seg: PaperSegment, pdf: Path, proc, llm, model: str,
     为什么需要这条通道：`close_read_one` 的全文来源只有两个——`resolve_oa_pdf` 给的
     pdf_url，或 Europe PMC 的 XML；出版商站点（Thieme/Springer/PLOS/HAL 等）对机器人
     403 时两条都断，而 `download_pdf` **每次强制重下、不复用已存在文件**，所以把 PDF
-    手工丢进 `output/scholar_pdfs/` 也接不上。更要命的是本库 `abstracts.json` 只收录
-    3 篇，全文一断就连降级用的摘要都是空的 —— 精读必然零产出（8 篇 `no_output` 全是
-    这个机制，不是精读质量问题）。
+    手工丢进 `output/scholar_pdfs/` 也接不上。
 
     刻意复用 `deep_close_read` + `verify_citable_numbers` 这两个原装件，只把「怎么拿到
     正文」换掉：分块策略、提示词、数字回查闸全部与自动链路逐字一致，人工补的 PDF 不能
@@ -563,7 +554,7 @@ def find_local_pdf(pdf_dir: Optional[Path], entry: dict) -> Optional[Path]:
 def _render_closeread(cr, level: int = 2) -> List[str]:
     """渲染精读节的 md 行。**与 notes._paper_section 的精读分支逐行对齐**，改一处同步两处。
 
-    level=2（聚合札记每篇一节）时精读节是 `###`，与 _CLOSEREAD_RE 的锚定一致。
+    level=2（聚合札记每篇一节）时精读节是 `###`，与 CLOSEREAD_RE 的锚定一致。
     """
     sub = "#" * (level + 1)
     label = "全文精读" if cr.from_full_text else "精读（仅摘要降级）"
@@ -582,17 +573,17 @@ def _find_paper_span(lines: List[str], citekey: str, note_line: Optional[int]
     """定位某篇在 md 里的行区间 [start, end)。
 
     优先用索引里的 note_line（1-based，`_locate_headings` 与 `parse_note_md` 同用
-    `_SECTION_RE` 扫同一份文件，行号可直接对齐）——同 citekey 出现多次时（近重复文献
+    `SECTION_RE` 扫同一份文件，行号可直接对齐）——同 citekey 出现多次时（近重复文献
     各自精读）按 citekey 找会认错节，note_line 才是唯一无歧义的锚。
     """
     start = None
     if note_line and 1 <= note_line <= len(lines):
-        m = _SECTION_RE.match(lines[note_line - 1])
+        m = SECTION_RE.match(lines[note_line - 1])
         if m and m.group(4) == citekey:
             start = note_line - 1
     if start is None:
         hits = [i for i, ln in enumerate(lines)
-                if (_SECTION_RE.match(ln) or None) and _SECTION_RE.match(ln).group(4) == citekey]
+                if (SECTION_RE.match(ln) or None) and SECTION_RE.match(ln).group(4) == citekey]
         if len(hits) != 1:
             raise RuntimeError(
                 "定位失败：note_line={} 对不上，且按 citekey `{}` 在 md 里找到 {} 处标题"
@@ -601,7 +592,7 @@ def _find_paper_span(lines: List[str], citekey: str, note_line: Optional[int]
         start = hits[0]
     end = len(lines)
     for j in range(start + 1, len(lines)):
-        if _SECTION_RE.match(lines[j]) or lines[j].startswith("# "):
+        if SECTION_RE.match(lines[j]) or lines[j].startswith("# "):
             end = j
             break
     return start, end
@@ -623,7 +614,7 @@ def replace_closeread(md_text: str, citekey: str, note_line: Optional[int],
 
     cr_start = None
     for j in range(start + 1, end):
-        if _CLOSEREAD_RE.match(lines[j]):
+        if CLOSEREAD_RE.match(lines[j]):
             cr_start = j
             break
     if cr_start is None:
@@ -841,12 +832,13 @@ def _attach_shots_best_effort(notes_dir: Path, settings, led: dict, touched: dic
             n += rep["passages"]
         print("   🖼 原文截图：逐句出处 {} 句".format(n), flush=True)
     except Exception as e:                                          # noqa: BLE001
-        print("   ⚠️ 原文截图失败（不影响本轮精读写回）：{}: {}".format(type(e).__name__, e), flush=True)
+        print("   ⚠️ 原文截图失败（不影响本轮精读写回，旧截图可能丢失或错位，请重跑 attach_shots.py）：{}: {}".format(type(e).__name__, e), flush=True)
 
 
 def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
     expand = bool(getattr(args, "expand", False))
-    accept_abstract = bool(getattr(args, "accept_abstract", False))
+    # 补深度的目标已有全文精读，不能用摘要级结果覆盖。
+    accept_abstract = expand and bool(getattr(args, "accept_abstract", False))
     targets = select_targets(index, args.decision, args.tier, expand=expand)
     if args.citekey:
         want = set(args.citekey)
@@ -870,8 +862,6 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
                 return 2
     led = load_ledger(notes_dir, expand)
     if getattr(args, "only_failed", False):
-        # 失败过的多半是全文抓不到（本库 abstracts.json 只有 3 篇，全文一断就零产出），
-        # 补了 PDF 再来一轮才有意义；已成功的不动。
         targets = [e for e in targets if e.get("citekey") in led["failed"]]
         if not targets:
             print("账本里没有失败条目。", file=sys.stderr)
@@ -899,13 +889,7 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
         print("   {:<28} 现有 {:>3} 条 | {}".format(
             e["citekey"], len(e.get("highlights") or []), (e.get("title") or "")[:52]))
 
-    abstracts = {}
-    ab_path = notes_dir / "abstracts.json"
-    if ab_path.exists():
-        try:
-            abstracts = json.loads(ab_path.read_text(encoding="utf-8"))
-        except Exception:
-            abstracts = {}
+    abstracts = embed_store.load_abstracts(notes_dir) if accept_abstract else None
 
     from src.scholar.closereading import close_read_segments
     from src.scholar.llm_client import LLMClient
@@ -922,13 +906,10 @@ def cmd_run(args, settings, notes_dir: Path, index: dict) -> int:
     for n, entry in enumerate(targets, start=1):
         ck = entry["citekey"]
         print("\n[{}/{}] {} …".format(n, len(targets), ck), flush=True)
-        # 只有**收货方会接受**摘要级产出时才供给摘要。不然 close_read 会照常花一次 LLM 读完摘要，
-        # 再被下面那道闸原样丢弃——比不供给还贵（不供给时 close_read 立刻 return None，零成本）。
-        # 2026-09-04 第 4 轮审计 CONFIRMED：台账说「补深度批现在能降级成摘要级」是**假的**——
-        # 补深度批的目标集本就限定 has_full_text_reading=True，摘要级 100% 会被拒收。
         seg = segment_from_entry(entry, n, abstracts,
                                  notes_dir=abstract_source_dir(notes_dir, accept_abstract))
-        if (seg.original_abstract or seg.translated_abstract) and not ((abstracts or {}).get(ck) or "").strip():
+        if (seg.original_abstract or seg.translated_abstract) and not (
+                abstracts and embed_store.lookup_abstract_for_entry(entry, abstracts)):
             print("   ℹ️ 摘要取自该篇 md 节（abstracts.json 无此条，{}），全文抓不到时降级成摘要级"
                   .format("是中文译文、不用于数字回查" if seg.translated_abstract else "英文原摘要"), flush=True)
         llm = LLMClient(settings.llm)
@@ -1171,7 +1152,7 @@ def main() -> int:
     notes_dir = Path(settings.processing.notes_dir)
     if args.cmd == "restore":
         return cmd_restore(notes_dir, args.backup)
-    index = json.loads((notes_dir / INDEX_NAME).read_text(encoding="utf-8"))
+    index = json.loads((notes_dir / embed_store.INDEX_NAME).read_text(encoding="utf-8"))
     if args.cmd == "scan":
         return cmd_scan(notes_dir, index, getattr(args, "expand", False))
     return cmd_run(args, settings, notes_dir, index)

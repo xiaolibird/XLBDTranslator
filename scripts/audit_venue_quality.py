@@ -29,11 +29,9 @@ Hindawi 2021 = **0.8**、LNCS 2021 = **0.2**。它**跨类型可比**，正好�
 - **Crossref**（`api.crossref.org/works/{doi}`）：免费无配额。`type` 字段直接给出
   `journal-article` / `proceedings-article` / `posted-content` / `book-chapter` 四分类，
   外加被引数、年份、ISSN。这是本脚本的主力。
-- **OpenAlex**：**当前未接线**（2026-09-05 核实）。`query_source()` 与 `oa_cache` 都没有任何
-  调用点，`config/venue_quality_cache.json` 那 91 条因此没有写入方、只会越来越旧。
+- **OpenAlex**：当前仅保留刊级查询函数 `query_source()`，未接入评分流程。
   背景：OpenAlex 2026-08 起改预算制（$0.001/请求、每日 UTC 午夜重置），一次全量 652 源
-  就能打光当日免费额度，接进来性价比很低。保留代码是为了将来需要刊级 IF 时不必重写，
-  但**别照 docstring 以为它在跑**——此前这里写的是「仅作可选的刊级 IF 补充」，是失实的。
+  就能打光当日免费额度。
 
 ## 用法
 
@@ -42,7 +40,7 @@ Hindawi 2021 = **0.8**、LNCS 2021 = **0.2**。它**跨类型可比**，正好�
     PYTHONPATH=. python scripts/audit_venue_quality.py --json out.json --md report.md
 
 **本脚本只读**：不改 literature_index.json、不改任何 md、不碰向量库。唯一写入的是
-两个缓存文件与 `--json`/`--md` 指定的产出。
+Crossref 缓存与 `--json`/`--md` 指定的产出。
 """
 import argparse
 import collections
@@ -60,7 +58,6 @@ import httpx  # noqa: E402
 from src.scholar.settings import load_scholar_settings  # noqa: E402
 from src.scholar.embed_store import INDEX_NAME          # noqa: E402
 
-CACHE_NAME = "venue_quality_cache.json"        # OpenAlex 刊级（按刊名）
 CROSSREF_CACHE = "crossref_works_cache.json"   # Crossref 篇级（按 DOI）
 OA_API = "https://api.openalex.org/sources"
 CR_API = "https://api.crossref.org/works/"
@@ -356,8 +353,6 @@ def main() -> int:
     ap.add_argument("--json", dest="as_json", default="", help="明细写到该 JSON")
     ap.add_argument("--md", dest="as_md", default="", help="报告写到该 markdown")
     ap.add_argument("--offline", action="store_true", help="只用缓存，不发任何请求")
-    ap.add_argument("--openalex", action="store_true",
-                    help="额外补刊级 IF（配额有限，默认关）")
     args = ap.parse_args()
 
     s = load_scholar_settings(patch_gemini=False)
@@ -396,14 +391,6 @@ def main() -> int:
         cr_path.write_text(json.dumps(cr_cache, ensure_ascii=False), encoding="utf-8")
         print("   完成：命中 {} / 查无 {} / 请求失败 {}\n".format(
             stat["hit"], stat["miss"], stat["http_fail"]), flush=True)
-
-    oa_cache = {}
-    oap = nd / CACHE_NAME
-    if oap.exists():
-        try:
-            oa_cache = json.loads(oap.read_text(encoding="utf-8"))
-        except Exception:                                # noqa: BLE001
-            oa_cache = {}
 
     rows = []
     for e in ps:

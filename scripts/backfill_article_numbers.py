@@ -20,7 +20,6 @@
 """
 import argparse
 import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -29,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.scholar import notes_index  # noqa: E402
 from src.scholar.paths import repo_path                       # noqa: E402
 from src.scholar.crossref import (CROSSREF_API, parse_crossref_work)  # noqa: E402
 from src.scholar.fulltext import polite_get                    # noqa: E402
@@ -145,9 +145,7 @@ def _load(path: Path):
 
 
 def _atomic_write(path: Path, payload) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    notes_index.atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def main() -> int:

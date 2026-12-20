@@ -65,7 +65,7 @@ from src.scholar.notes_index import (                                           
     load_csl_items, _match_csl, update_index, write_outputs, _rename_citekey_in_note,
     RENAME_OK, RENAME_PARTIAL, announce_rekey_side_effects)
 from src.scholar.metadata_writeback import (                                     # noqa: E402
-    Backup, _apply_csl, _apply_md, _apply_sidecar, _json_style, _match_sidecar, _write_json)
+    Backup, apply_csl, apply_md, apply_sidecar, json_style, match_sidecar, write_json)
 
 P = ScholarEmailParser
 VALID_CITEKEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_:.#$%&+?<>~/-]*$")    # 同 audit_citekeys_vs_pmlr
@@ -346,7 +346,7 @@ def apply_changes(notes_dir: Path, recs: List[Dict[str, Any]], backup: Backup) -
     - md 里连标题都定位不到的条目**整条跳过**，不单写 CSL/sidecar——否则三处不一致，
       而索引优先读 sidecar，这种不一致看不出来（R1 审计）。
     """
-    from src.scholar.metadata_writeback import _find_heading, _find_line, _section_end, AUTHORS_LINE
+    from src.scholar.metadata_writeback import find_heading, find_line, section_end, AUTHORS_LINE
     unmatched: List[str] = []
     by_file: Dict[str, List[Dict[str, Any]]] = {}
     for r in recs:
@@ -363,23 +363,23 @@ def apply_changes(notes_dir: Path, recs: List[Dict[str, Any]], backup: Backup) -
         touched = {"md": False, "side": False, "refs": False}
         for r in rs:
             e, ch = r["entry"], r["ch"]
-            h = _find_heading(lines, e["citekey"], e.get("note_line"))
+            h = find_heading(lines, e["citekey"], e.get("note_line"))
             if h is None:
                 unmatched.append("{} [{}] md 段落未定位，整条跳过".format(fname, e["citekey"]))
                 r["skipped"] = True
                 continue
-            if "authors" in ch and _find_line(lines, h + 1, _section_end(lines, h), AUTHORS_LINE) is not None:
-                if _apply_md(lines, e, {"authors": ch["authors"]}):
+            if "authors" in ch and find_line(lines, h + 1, section_end(lines, h), AUTHORS_LINE) is not None:
+                if apply_md(lines, e, {"authors": ch["authors"]}):
                     touched["md"] = True
             if side is not None:
-                row = _match_sidecar(e, side.get("papers", []))
+                row = match_sidecar(e, side.get("papers", []))
                 if row is not None:
-                    touched["side"] |= _apply_sidecar(row, ch)
+                    touched["side"] |= apply_sidecar(row, ch)
                 else:
                     unmatched.append("{} [{}] sidecar 条目未匹配".format(fname, e["citekey"]))
             csl = _match_csl(e, refs)
             if csl is not None:
-                _apply_csl(csl, ch)
+                apply_csl(csl, ch)
                 touched["refs"] = True
             elif ref_path.exists():
                 unmatched.append("{} [{}] CSL 条目未匹配".format(fname, e["citekey"]))
@@ -389,13 +389,13 @@ def apply_changes(notes_dir: Path, recs: List[Dict[str, Any]], backup: Backup) -
             tmp.write_text("\n".join(lines), encoding="utf-8")
             tmp.replace(md_path)
         if touched["side"]:
-            style = _json_style(side_path)
+            style = json_style(side_path)
             backup.save(side_path)
-            _write_json(side_path, side, style)
+            write_json(side_path, side, style)
         if touched["refs"]:
-            style = _json_style(ref_path)
+            style = json_style(ref_path)
             backup.save(ref_path)
-            _write_json(ref_path, refs, style)
+            write_json(ref_path, refs, style)
     return unmatched
 
 
@@ -631,9 +631,9 @@ def rename_ledgers(notes_dir: Path, mapping: Dict[str, str], backup: Backup) -> 
                     d[new] = rec
                     hit = True
         if hit:
-            style = _json_style(p)
+            style = json_style(p)
             backup.save(p)
-            _write_json(p, data, style)
+            write_json(p, data, style)
             changed.append(name)
     # 每日无标识盘点 --resume-from 按 citekey 对上一份报告：不迁移，改名的篇目会被当成新入库、
     # 全部源重问一遍，白烧 OpenAlex 日额度（R1 审计：副本上待查从 133 涨到 182）
@@ -647,9 +647,9 @@ def rename_ledgers(notes_dir: Path, mapping: Dict[str, str], backup: Backup) -> 
                     rec["citekey"] = mapping[rec["citekey"]]
                     hit = True
             if hit:
-                style = _json_style(p)
+                style = json_style(p)
                 backup.save(p)
-                _write_json(p, data, style)
+                write_json(p, data, style)
                 changed.append("_inventory/" + p.name)
     md_ledgers = [notes_dir / n for n in LEDGER_MDS]
     if inv_dir.is_dir():
