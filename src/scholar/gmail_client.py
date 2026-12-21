@@ -26,6 +26,9 @@ from ..utils.notify import notify
 
 logger = get_logger(__name__)
 
+_REFRESH_ATTEMPTS = 5
+_REFRESH_BASE_DELAY = 2.0  # 2s -> 4s -> 8s -> 16s，累计 30s 覆盖休眠唤醒 Wi-Fi/DNS 恢复窗口
+
 
 class GmailClient:
     """
@@ -125,7 +128,7 @@ class GmailClient:
         """刷新 token。授权作废返回 None；瞬时故障耗尽则抛错，绝不误入重新授权。"""
         last_error = None
         terminal = False
-        for attempt in range(1, 4):
+        for attempt in range(1, _REFRESH_ATTEMPTS + 1):
             try:
                 # 每次新建 Request，避免上一次失败留下的连接状态被带进重试。
                 creds.refresh(Request())
@@ -138,16 +141,16 @@ class GmailClient:
                 # 这些是授权服务器对 refresh_token/client 的明确否定，重试只会推迟报错。
                 terminal = any(k in detail.lower() for k in (
                     "invalid_grant", "invalid_client", "unauthorized_client"))
-                logger.warning("刷新凭据失败（第 {}/3 次）: {}".format(attempt, e))
-                if terminal or attempt == 3:
+                logger.warning("刷新凭据失败（第 {}/{} 次）: {}".format(attempt, _REFRESH_ATTEMPTS, e))
+                if terminal or attempt == _REFRESH_ATTEMPTS:
                     break
-                time.sleep(2 ** (attempt - 1))       # 1s、2s
+                time.sleep(_REFRESH_BASE_DELAY * (2 ** (attempt - 1)))
         if terminal:
             logger.warning("凭据授权已失效: {}".format(last_error))
             return None
         raise RuntimeError(
-            "Gmail 凭据刷新连续 3 次失败，最后错误：{}。请检查网络后重跑；"
-            "这只是刷新失败，不代表需要重新授权。".format(last_error)) from last_error
+            "Gmail 凭据刷新连续 {} 次失败，最后错误：{}。请检查网络后重跑；"
+            "这只是刷新失败，不代表需要重新授权。".format(_REFRESH_ATTEMPTS, last_error)) from last_error
 
     def _authenticate(self) -> None:
         """在跨进程锁内完成读取、刷新和写回。"""

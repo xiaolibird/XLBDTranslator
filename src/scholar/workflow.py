@@ -448,11 +448,29 @@ class ScholarWorkflow:
                 extra_queries=extra_queries or None,
             )
             if fetch_errors:
-                # 单源失败在 fetch_external_papers 内只 warning——无人值守（launchd）下
-                # 「检索式坏了/接口持续故障 → 长期 0 篇」与「这周真没新论文」不可区分，
-                # 必须 notify，与 Step 4.5/Step 5 的告警纪律一致（失败不影响 digest 继续）。
-                notify("Scholar digest", "外部检索部分失败：{}（digest 继续，仅缺该源）".format(
-                    "；".join("{} {}".format(s, m[:120]) for s, m in fetch_errors)))
+                def _is_transient_rate_limit(err_msg: str) -> bool:
+                    low = (err_msg or "").lower()
+                    return any(m in low for m in ("429", "too many requests", "rate limit", "503"))
+
+                configured_sources = set()
+                if getattr(proc, 'arxiv_query', ''):
+                    configured_sources.add("arxiv")
+                if getattr(proc, 'pubmed_query', ''):
+                    configured_sources.add("pubmed")
+                for src, qs in extra_queries.items():
+                    if any(q for q in (qs or [])):
+                        configured_sources.add(src)
+                failed_sources = {s for s, _ in fetch_errors}
+                actionable = [(s, m) for s, m in fetch_errors if not _is_transient_rate_limit(m)]
+                all_failed = bool(configured_sources) and configured_sources.issubset(failed_sources)
+                # 单一可选外部源撞瞬态 429/503 且其余源正常时只记日志，避免整点限流弹桌面报错；
+                # 非限流错误（语法 400、解析异常等）或全部外部源失效时照常通知。
+                if actionable or all_failed:
+                    notify("Scholar digest", "外部检索部分失败：{}（digest 继续，仅缺该源）".format(
+                        "；".join("{} {}".format(s, m[:120]) for s, m in fetch_errors)))
+                else:
+                    logger.info("  外部检索仅部分源遇瞬态限流/繁忙（{}），其余源正常，跳过系统通知".format(
+                        "、".join(sorted(failed_sources))))
         except Exception as e:
             logger.warning("  ⚠️ 外部检索整体失败（跳过）: {}".format(e))
             notify("Scholar digest", "外部检索整体失败（digest 继续，无外部源）：{}".format(str(e)[:200]))

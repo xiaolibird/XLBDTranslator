@@ -68,14 +68,14 @@ def test_refresh_retries_transient_ssl_and_persists_token(tmp_path, monkeypatch)
 
 
 def test_refresh_exhaustion_preserves_old_token_and_fails_headless(tmp_path, monkeypatch):
-    creds = _Creds([OSError("SSL EOF"), OSError("SSL EOF"), OSError("SSL EOF")])
+    creds = _Creds([OSError("SSL EOF")] * GC._REFRESH_ATTEMPTS)
     client, token = _client(tmp_path, monkeypatch, creds)
     _no_browser(monkeypatch)
 
     with pytest.raises(RuntimeError, match="检查网络后重跑"):
         client._authenticate()
 
-    assert creds.calls == 3
+    assert creds.calls == GC._REFRESH_ATTEMPTS
     assert token.read_text(encoding="utf-8") == "original-token"
 
 
@@ -109,13 +109,29 @@ def test_refresh_write_failure_notifies_but_digest_can_continue(tmp_path, monkey
 
 
 def test_transient_exhaustion_never_opens_browser_even_on_tty(tmp_path, monkeypatch):
-    creds = _Creds([TimeoutError("network down")] * 3)
+    creds = _Creds([TimeoutError("network down")] * GC._REFRESH_ATTEMPTS)
     client, _token = _client(tmp_path, monkeypatch, creds)
     _no_browser(monkeypatch)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
 
     with pytest.raises(RuntimeError, match="不代表需要重新授权"):
         client._authenticate()
+
+
+def test_refresh_recovers_from_wake_dns_name_resolution_error_on_4th_attempt(tmp_path, monkeypatch):
+    dns_err = OSError("NameResolutionError: Failed to resolve 'oauth2.googleapis.com'")
+    creds = _Creds([dns_err, dns_err, dns_err, None])
+    client, token = _client(tmp_path, monkeypatch, creds)
+    _no_browser(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(GC.time, "sleep", sleeps.append)
+
+    client._authenticate()
+
+    assert client._creds is creds and creds.valid
+    assert creds.calls == 4
+    assert sleeps == [2.0, 4.0, 8.0]
+    assert json.loads(token.read_text(encoding="utf-8"))["token"] == "new-access-token"
 
 
 def test_token_write_is_0600_and_concurrent_writers_never_share_tmp(tmp_path, monkeypatch):

@@ -155,6 +155,51 @@ def test_external_sources_cross_source_dedup(tmp_path, monkeypatch):
     assert len(wf.segments) == 1
 
 
+def test_external_sources_notify_gating_for_transient_rate_limits(tmp_path, monkeypatch):
+    from src.scholar.schema import ScholarSettings
+    from src.scholar import workflow as WF
+
+    env = tmp_path / "s.env"
+    env.write_text(
+        "GMAIL__CREDENTIALS_PATH=fake/c.json\nGMAIL__TOKEN_PATH=fake/t.json\n"
+        "LLM__PROVIDER=gemini\nLLM__GEMINI_API_KEY=FAKE\nLLM__MODEL=fake\n",
+        encoding="utf-8",
+    )
+    settings = ScholarSettings.from_env_file(env)
+    settings.processing.output_dir = tmp_path / "out"
+    settings.processing.external_sources_enabled = True
+    settings.processing.arxiv_query = "all:MNAR"
+    settings.processing.pubmed_query = "MNAR"
+    settings.processing.blacklist = []
+
+    notified = []
+    monkeypatch.setattr(WF, "notify", lambda title, text: notified.append((title, text)))
+    monkeypatch.setattr("src.scholar.research_profile.get_search_queries", lambda: {})
+
+    def _run(fake_errors):
+        notified.clear()
+        wf = WF.ScholarWorkflow(settings)
+
+        def fake_fetch(**kw):
+            kw["errors"].extend(fake_errors)
+            return []
+
+        monkeypatch.setattr("src.scholar.academic_search.fetch_external_papers", fake_fetch)
+        wf._step_fetch_external_sources()
+        return list(notified)
+
+    # 1) 单源瞬态 429（另一源正常）→ 不弹窗
+    assert _run([("arxiv", "HTTPStatusError: Client error '429 Unknown Error'")]) == []
+    # 2) 非限流错误（语法 400 / ValueError）→ 弹窗
+    assert len(_run([("arxiv", "HTTPStatusError: Client error '400 Bad Request'")])) == 1
+    assert len(_run([("pubmed", "ValueError: malformed xml")])) == 1
+    # 3) 全部配置外部源均 429/503 → 弹窗
+    assert len(_run([
+        ("arxiv", "HTTPStatusError: 429 Too Many Requests"),
+        ("pubmed", "HTTPStatusError: 503 Service Unavailable"),
+    ])) == 1
+
+
 def AcademicSearchClient_pubmed_segments(start_id):
     items = AcademicSearchClient.parse_pubmed(PUBMED_XML)
     return [item_to_segment(items[0], start_id)]

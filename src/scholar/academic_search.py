@@ -13,7 +13,7 @@ import os
 import re
 import time
 from datetime import datetime, date, timedelta, timezone
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Mapping, Optional, Tuple
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
@@ -36,9 +36,39 @@ _TRANSIENT_CODES = frozenset({429, 500, 502, 503, 504})
 _RETRY_ATTEMPTS = 3
 _RETRY_FIRST_DELAY = 2.0
 _RETRY_BACKOFF = 3.0
+_RETRY_429_FIRST_DELAY = 10.0
+_RETRY_429_BACKOFF = 2.0
+_RETRY_429_MAX_DELAY = 60.0
+_ARXIV_RETRY_ATTEMPTS = 4
 # arXiv API 使用条款要求连续请求间隔 ≥3 秒。此前翻页只等 0.5 秒；周度 digest 在 2026-08-24、
 # 09-14 两次撞 429（未证实就是这个原因，但先按条款来）。
 _ARXIV_PAGE_DELAY = 3.0
+
+
+def _retry_delay(resp: Optional[httpx.Response], attempt_index: int) -> float:
+    """计算瞬态重试退避秒数：429 走更长指数退避并尊重 Retry-After（封顶 60s）。"""
+    if resp is not None and getattr(resp, "status_code", None) == 429:
+        base = min(
+            _RETRY_429_MAX_DELAY,
+            _RETRY_429_FIRST_DELAY * (_RETRY_429_BACKOFF ** attempt_index),
+        )
+    else:
+        base = _RETRY_FIRST_DELAY * (_RETRY_BACKOFF ** attempt_index)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if isinstance(headers, Mapping):
+        raw_ra = None
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == "retry-after":
+                raw_ra = v
+                break
+        if raw_ra is not None:
+            try:
+                parsed = float(str(raw_ra).strip())
+                if parsed > 0:
+                    return min(_RETRY_429_MAX_DELAY, max(base, parsed))
+            except ValueError:
+                pass
+    return base
 
 
 def _get_retry(client: httpx.Client, url: str, params: Optional[Dict[str, Any]] = None,
@@ -62,7 +92,7 @@ def _get_retry(client: httpx.Client, url: str, params: Optional[Dict[str, Any]] 
         if r.status_code in _TRANSIENT_CODES and i < attempts - 1:
             logger.warning("  检索请求 HTTP {}，退避重试 {}/{}: {}".format(
                 r.status_code, i + 1, attempts - 1, url.split("?")[0]))
-            sleep(_RETRY_FIRST_DELAY * (_RETRY_BACKOFF ** i))
+            sleep(_retry_delay(r, i))
             continue
         return r
     return r  # 理论不可达（循环内必 return/raise），给类型检查一个出口
@@ -143,7 +173,7 @@ class AcademicSearchClient:
                 "search_query": q, "start": start, "max_results": page,
                 "sortBy": sort_by, "sortOrder": "descending",
             }
-            resp = _get_retry(self._client, self.ARXIV_API, params=params)
+            resp = _get_retry(self._client, self.ARXIV_API, params=params, attempts=_ARXIV_RETRY_ATTEMPTS)
             resp.raise_for_status()
             batch = self.parse_arxiv(resp.text)
             if not batch:

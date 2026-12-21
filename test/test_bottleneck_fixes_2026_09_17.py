@@ -87,6 +87,44 @@ def test_get_retry_non_transient_returns_immediately():
     assert client.get.call_count == 1
 
 
+def test_get_retry_429_backoff_and_retry_after():
+    from src.scholar.academic_search import _get_retry
+    client = MagicMock()
+    client.get.side_effect = [_resp(429), _resp(429), _resp(429), _resp(200)]
+    sleeps = []
+    r = _get_retry(client, "https://x/api", attempts=4, sleep=sleeps.append)
+    assert r.status_code == 200
+    assert sleeps == [10.0, 20.0, 40.0]
+
+    r_ra = _resp(429)
+    r_ra.headers = {"Retry-After": "35"}
+    r_cap = _resp(429)
+    r_cap.headers = {"retry-after": "120"}
+    client2 = MagicMock()
+    client2.get.side_effect = [r_ra, r_cap, _resp(200)]
+    sleeps2 = []
+    r2 = _get_retry(client2, "https://x/api", attempts=3, sleep=sleeps2.append)
+    assert r2.status_code == 200
+    assert sleeps2 == [35.0, 60.0]
+
+
+def test_search_arxiv_uses_arxiv_retry_attempts(monkeypatch):
+    from src.scholar import academic_search as AS
+    seen = {}
+
+    def fake_get_retry(client, url, params=None, **kw):
+        seen["attempts"] = kw.get("attempts")
+        return _resp(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")
+
+    monkeypatch.setattr(AS, "_get_retry", fake_get_retry)
+    c = AS.AcademicSearchClient()
+    try:
+        assert c.search_arxiv("all:MNAR", max_results=5, days=8) == []
+    finally:
+        c.close()
+    assert seen["attempts"] == AS._ARXIV_RETRY_ATTEMPTS == 4
+
+
 # ---------------- fulltext._jats_walk 等价性 ----------------
 
 def _old_jats_walk(el, parts, budget):
