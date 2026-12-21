@@ -493,6 +493,24 @@ def test_ingest_notes_gate_helper_and_no_confirm_flag(env, monkeypatch):
     assert '"--no-confirm"' in src and "SCHOLAR_NO_CONFIRM" in src
 
 
+def test_ingest_notes_quiet_pending_suppresses_pending_but_keeps_rebuild_error(env, monkeypatch):
+    m = _import_script("ingest_notes")
+    make_digest(env.dig, n_inc=2, n_maybe=0, n_low=0, n_high=0)
+    segs = _load_segs(env)
+    sent = []
+    monkeypatch.setattr(m, "notify", lambda t, x: sent.append((t, x)))
+    settings = SimpleNamespace(processing=SimpleNamespace(notes_dir=str(env.notes)))
+    args = SimpleNamespace(digest_dir=str(env.dig), list_only=False, dry_run=False, quiet_pending=True)
+    out = m._apply_confirm_gate(segs, settings, args, date(2026, 10, 19), date(2026, 10, 25))
+    assert out == [] and sent == []
+
+    # 真实错误（n_rebuild_failed > 0）即使开了 quiet_pending 仍必须告警
+    fake_gate = SimpleNamespace(segs=[], n_override=0, n_pending=2, n_dropped=0, n_rebuild_failed=1)
+    monkeypatch.setattr(m.C, "gate_segments", lambda *a, **k: fake_gate)
+    m._apply_confirm_gate(segs, settings, args, date(2026, 10, 19), date(2026, 10, 25))
+    assert len(sent) == 1 and "无法从原批次重建" in sent[0][1]
+
+
 # ====================================================================== confirm_ingest 编排
 
 @pytest.fixture

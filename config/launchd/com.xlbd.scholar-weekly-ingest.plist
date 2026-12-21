@@ -33,6 +33,7 @@
         <string>--auto</string>
         <string>--top-n</string>
         <string>5</string>
+        <string>--quiet-pending</string>
     </array>
 
     <key>WorkingDirectory</key>

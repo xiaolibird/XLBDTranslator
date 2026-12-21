@@ -5,6 +5,7 @@ Gmail API 客户端
 参考：https://developers.google.com/workspace/gmail/api/guides
 """
 import os
+import ssl
 import base64
 import fcntl
 import tempfile
@@ -79,6 +80,30 @@ class GmailClient:
             self._service = build('gmail', 'v1', credentials=self._creds)
             logger.info("✅ Gmail API 服务已初始化")
         return self._service
+
+    def _reset_service(self) -> None:
+        svc = self._service
+        self._service = None
+        close = getattr(svc, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    def _execute_with_reconnect(self, call_fn, op_name: str, attempts: int = 3):
+        """执行 Gmail 写请求；遇闲置 TLS/网络断连则重建 service 后重试，HttpError 原样抛出。"""
+        attempts = max(1, attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                return call_fn()
+            except (ssl.SSLError, ConnectionError, TimeoutError, OSError) as e:
+                logger.warning("Gmail {} 瞬态连接错误（第 {}/{} 次）: {}".format(
+                    op_name, attempt, attempts, e))
+                if attempt == attempts:
+                    raise
+                self._reset_service()
+                time.sleep(attempt)
     
     @contextmanager
     def _credentials_lock(self):
@@ -603,10 +628,13 @@ class GmailClient:
                     'removeLabelIds': ['UNREAD']
                 }
                 
-                self.service.users().messages().batchModify(
-                    userId='me',
-                    body=body
-                ).execute()
+                self._execute_with_reconnect(
+                    lambda b=body: self.service.users().messages().batchModify(
+                        userId='me',
+                        body=b
+                    ).execute(),
+                    "mark_as_read",
+                )
                 
             logger.info(f"✅ 已将 {len(message_ids)} 封邮件标记为已读")
             return True
@@ -626,11 +654,14 @@ class GmailClient:
             是否成功
         """
         try:
-            self.service.users().messages().modify(
-                userId='me',
-                id=message_id,
-                body={'removeLabelIds': ['UNREAD']}
-            ).execute()
+            self._execute_with_reconnect(
+                lambda: self.service.users().messages().modify(
+                    userId='me',
+                    id=message_id,
+                    body={'removeLabelIds': ['UNREAD']}
+                ).execute(),
+                "mark_single_as_read",
+            )
             return True
         except HttpError as e:
             logger.error(f"❌ 标记邮件 {message_id} 为已读失败: {e}")

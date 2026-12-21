@@ -111,6 +111,98 @@ def test_openai_none_content_raises_instead_of_returning_none():
     assert client._is_switchable(exc_info.value) is False
 
 
+def test_openai_empty_length_bumps_max_tokens_and_succeeds():
+    """finish_reason=length 空内容时先扩容 max_tokens（≥16384）重试一次。"""
+    client = LLMClient(_settings())
+    seen_mtoks = []
+
+    r_empty = MagicMock(status_code=200)
+    r_empty.raise_for_status.return_value = None
+    r_empty.json.return_value = {
+        'choices': [{'message': {'content': ''}, 'finish_reason': 'length'}]
+    }
+    r_ok = MagicMock(status_code=200)
+    r_ok.raise_for_status.return_value = None
+    r_ok.json.return_value = {
+        'model': 'deepseek-v4-flash',
+        'choices': [{'message': {'content': '{"ok": true}'}, 'finish_reason': 'stop'}]
+    }
+
+    def fake_post(url, headers=None, json=None):
+        seen_mtoks.append(json['max_tokens'])
+        return r_empty if len(seen_mtoks) == 1 else r_ok
+
+    mock_client = MagicMock()
+    mock_client.post.side_effect = fake_post
+    conn = {
+        'client': mock_client, 'base_url': 'http://fake', 'api_key': 'k',
+        'model': 'deepseek-v4-flash', 'provider': 'openai-compatible',
+    }
+    out = client._call_once(conn, "prompt", None, 8000, None, True, max_retries=3)
+    assert out == '{"ok": true}'
+    assert seen_mtoks == [8000, 16384]
+
+
+def test_openai_empty_length_exhausted_switches_fallback_chain():
+    """扩容重试后仍 finish_reason=length 空内容 → _EmptyLengthResponseError 可切链至下一家。"""
+    from src.scholar.llm_client import _EmptyLengthResponseError
+    client = LLMClient(_settings(provider="deepseek", fallback_providers="gemini"))
+
+    r_empty = MagicMock(status_code=200)
+    r_empty.raise_for_status.return_value = None
+    r_empty.json.return_value = {
+        'choices': [{'message': {'content': ''}, 'finish_reason': 'length'}]
+    }
+    mock_openai = MagicMock()
+    mock_openai.post.return_value = r_empty
+    conn_openai = {
+        'name': 'deepseek', 'chain_idx': 0,
+        'client': mock_openai, 'base_url': 'http://fake', 'api_key': 'k',
+        'model': 'deepseek-v4-flash', 'provider': 'openai-compatible',
+    }
+
+    # 单测 _call_once 抛出的异常类型与可切换性
+    with pytest.raises(_EmptyLengthResponseError) as exc_info:
+        client._call_once(conn_openai, "prompt", None, 8000, None, True, max_retries=2)
+    assert isinstance(exc_info.value, RuntimeError)
+    assert client._is_switchable(exc_info.value) is True
+
+    # 端到端 call_with_meta：deepseek 耗尽后切到 gemini 并成功返回
+    mock_gem_resp = MagicMock(text='{"ok": true}', model_version='gemini-3.5-flash')
+    mock_gem = MagicMock()
+    mock_gem.models.generate_content.return_value = mock_gem_resp
+    conn_gem = {
+        'name': 'gemini', 'chain_idx': 1,
+        'client': mock_gem, 'model': 'gemini-3.5-flash', 'provider': 'gemini',
+    }
+    with patch.object(client, '_create', side_effect=[conn_openai, conn_gem]):
+        text, meta = client.call_with_meta("prompt", max_tokens=8000, json_mode=True, max_retries=2)
+    assert text == '{"ok": true}'
+    assert meta.provider == 'gemini' and meta.fell_back is True
+
+
+def test_gemini_max_tokens_empty_is_switchable_while_safety_is_not():
+    from src.scholar.llm_client import _EmptyLengthResponseError
+    client = LLMClient(_settings())
+
+    def _run_with_reason(reason):
+        resp = MagicMock(text=None, candidates=[MagicMock(finish_reason=reason)])
+        mock_c = MagicMock()
+        mock_c.models.generate_content.return_value = resp
+        conn = {'client': mock_c, 'model': 'gemini-3.5-flash', 'provider': 'gemini'}
+        with pytest.raises(RuntimeError) as ei:
+            client._call_once(conn, "prompt", None, None, None, False, max_retries=1)
+        return ei.value
+
+    e_len = _run_with_reason("MAX_TOKENS")
+    assert isinstance(e_len, _EmptyLengthResponseError)
+    assert client._is_switchable(e_len) is True
+
+    e_safe = _run_with_reason("SAFETY")
+    assert not isinstance(e_safe, _EmptyLengthResponseError)
+    assert client._is_switchable(e_safe) is False
+
+
 # ==================== (c) _call_agent 使用传入 conn ====================
 
 def test_call_agent_uses_passed_conn_not_self_conn():

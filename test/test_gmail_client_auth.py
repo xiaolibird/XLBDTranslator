@@ -162,3 +162,66 @@ def test_token_write_is_0600_and_concurrent_writers_never_share_tmp(tmp_path, mo
     assert json.loads(token.read_text(encoding="utf-8"))["token"].startswith("token-")
     assert token.stat().st_mode & 0o777 == 0o600
     assert list(Path(tmp_path).glob("token.json.*.tmp")) == []
+
+
+def test_mark_as_read_reconnects_on_ssl_error_and_does_not_retry_http_error(tmp_path, monkeypatch):
+    import ssl
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+
+    oauth = tmp_path / "credentials.json"
+    token = tmp_path / "token.json"
+    oauth.write_text("{}", encoding="utf-8")
+    token.write_text("{}", encoding="utf-8")
+    settings = SimpleNamespace(gmail=SimpleNamespace(
+        credentials_path=oauth, token_path=token, scopes=["scope"]))
+    client = GC.GmailClient(settings)
+    monkeypatch.setattr(GC.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(client, "_authenticate", lambda: None)
+
+    created = []
+    calls = []
+
+    def _make_svc():
+        idx = len(created)
+        svc = SimpleNamespace(closed=False)
+
+        def _exec():
+            calls.append(idx)
+            if len(calls) == 1:
+                raise ssl.SSLError("[SSL] record layer failure (_ssl.c:2580)")
+            return {}
+
+        svc.close = lambda: setattr(svc, "closed", True)
+        svc.users = lambda: SimpleNamespace(
+            messages=lambda: SimpleNamespace(
+                batchModify=lambda **kw: SimpleNamespace(execute=_exec),
+            )
+        )
+        created.append(svc)
+        return svc
+
+    monkeypatch.setattr(GC, "build", lambda *a, **k: _make_svc())
+    assert client.mark_as_read(["m1", "m2"]) is True
+    assert calls == [0, 1] and len(created) == 2 and created[0].closed is True
+
+    # HttpError 仍直接返回 False，不重置连接也不重试
+    http_calls = []
+
+    def _make_http_err_svc():
+        svc = SimpleNamespace(close=lambda: None)
+
+        def _exec():
+            http_calls.append(1)
+            raise HttpError(Response({"status": "403"}), b"forbidden")
+
+        svc.users = lambda: SimpleNamespace(
+            messages=lambda: SimpleNamespace(
+                batchModify=lambda **kw: SimpleNamespace(execute=_exec),
+            )
+        )
+        return svc
+
+    client._service = _make_http_err_svc()
+    assert client.mark_as_read(["m3"]) is False
+    assert len(http_calls) == 1

@@ -113,6 +113,13 @@ class _NonSwitchableAgentError(RuntimeError):
     """
 
 
+class _EmptyLengthResponseError(RuntimeError):
+    """模型把 max_tokens 耗尽（如思考链模型 reasoning_content 吃满输出预算）导致正文为空。
+
+    并非内容安全拦截，允许扩容重试一次或切到回退链下一家。
+    """
+
+
 # claude CLI headless（走 Claude 订阅，不需要 API key）。DeepSeek 欠费时的主力路径。
 _AGENT_PROVIDERS = {'claude-agent', 'claude_agent', 'claude', 'agent'}
 _AGENT_TIMEOUT = 600
@@ -475,6 +482,8 @@ class LLMClient:
         """该异常是否意味着「当前 provider 不可用，应切换」（而非单次瞬时失败）。"""
         if isinstance(e, _NonSwitchableAgentError):
             return False
+        if isinstance(e, _EmptyLengthResponseError):
+            return True
         # 重试循环耗尽后抛出的瞬时类错误：该 provider 当前不可用
         if isinstance(e, (_RetryableHTTP, httpx.TimeoutException, httpx.TransportError,
                           subprocess.TimeoutExpired)):
@@ -571,6 +580,8 @@ class LLMClient:
             max_tokens = 24576
         temp = self.settings.temperature if temperature is None else temperature
         mtok = self.settings.max_output_tokens if max_tokens is None else max_tokens
+        effective_mtok = mtok
+        length_bumped = False
 
         last_exc = None
         # 防御 max_retries=0：range(0) 不执行会导致静默返回 None 而非抛异常
@@ -601,6 +612,10 @@ class LLMClient:
                             finish_reason = response.candidates[0].finish_reason
                         except Exception:
                             pass
+                        if "max_tokens" in str(finish_reason or "").lower():
+                            raise _EmptyLengthResponseError(
+                                "Gemini 响应内容为空（finish_reason={}），max_output_tokens 不足".format(
+                                    finish_reason))
                         raise RuntimeError(
                             "Gemini 响应内容为空（finish_reason={}），"
                             "可能被安全过滤拦截或 max_output_tokens 不足".format(finish_reason))
@@ -620,7 +635,7 @@ class LLMClient:
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": temp,
-                    "max_tokens": mtok,
+                    "max_tokens": effective_mtok,
                 }
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
@@ -639,6 +654,17 @@ class LLMClient:
                     # 同 gemini 分支：content 在内容过滤 / 空补全时可为 None，
                     # 直接返回违反契约，改为抛出带明确原因的异常。
                     finish_reason = body['choices'][0].get('finish_reason')
+                    if str(finish_reason or '').lower() == 'length':
+                        if not length_bumped and effective_mtok < 32768 and attempt < max_retries - 1:
+                            length_bumped = True
+                            effective_mtok = min(32768, max(effective_mtok * 2, 16384))
+                            logger.warning(
+                                "  ⚠️ OpenAI 兼容响应因 finish_reason=length 内容为空，扩容 max_tokens={} 重试一次".format(
+                                    effective_mtok))
+                            continue
+                        raise _EmptyLengthResponseError(
+                            "OpenAI 兼容响应内容为空（finish_reason={}），可能思考链或长输出耗尽 max_tokens".format(
+                                finish_reason))
                     raise RuntimeError(
                         "OpenAI 兼容响应内容为空（finish_reason={}），"
                         "可能被内容过滤拦截或模型未生成有效输出".format(finish_reason))

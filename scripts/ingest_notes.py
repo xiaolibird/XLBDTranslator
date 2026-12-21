@@ -119,7 +119,7 @@ def _apply_confirm_gate(segs, settings, args, since, until, status_out=None):
     if gate.n_pending:
         msg = "{} 篇论文待确认入库（未确认的不会入库/精读）：python scripts/confirm_ingest.py".format(gate.n_pending)
         print(msg, file=sys.stderr)
-        if not gate.segs and not (args.list_only or args.dry_run):
+        if not gate.segs and not (args.list_only or args.dry_run or getattr(args, "quiet_pending", False)):
             notify("Scholar 周入库", msg)
     return gate.segs
 
@@ -207,6 +207,8 @@ def main() -> int:
     ap.add_argument("--no-confirm", action="store_true",
                     help="跳过入库确认，digest 入选的全部直接入库（旧行为；补跑/测试用。"
                          "环境变量 SCHOLAR_NO_CONFIRM=1 等价）")
+    ap.add_argument("--quiet-pending", action="store_true",
+                    help="有待确认论文挂起时仅落日志/stderr，不弹系统通知（供 09:30 兜底 launchd 任务使用，避免早于 10:00 auto_triage 误报）")
     ap.add_argument("--dry-run", action="store_true", help="走到写盘前停下")
     args = ap.parse_args()
 
